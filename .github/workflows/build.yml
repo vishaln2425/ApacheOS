@@ -1,0 +1,71 @@
+name: Build ApacheOS Image
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARMv7 cross-compiler and boot image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf cpio gzip wget curl python3
+
+      - name: Build static ApacheOS Infotainment UI
+        run: |
+          cd ui
+          make
+          file apacheos-ui
+
+      - name: Download Alpine Linux armv7 minirootfs
+        run: |
+          mkdir -p build/rootfs
+          wget -q "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/armv7/alpine-minirootfs-3.20.3-armv7.tar.gz" -O alpine.tar.gz
+          tar -xzf alpine.tar.gz -C build/rootfs
+
+      - name: Assemble ApacheOS initramfs
+        run: |
+          cp ui/apacheos-ui build/rootfs/usr/bin/apacheos-ui
+          chmod +x build/rootfs/usr/bin/apacheos-ui
+          cp rootfs/init build/rootfs/init
+          chmod +x build/rootfs/init
+          mkdir -p build/rootfs/etc
+          echo "apacheos-rtr" > build/rootfs/etc/hostname
+          cd build/rootfs
+          find . | cpio -H newc -o | gzip -9 > ../initramfs.cpio.gz
+          ls -lh ../initramfs.cpio.gz
+
+      - name: Fetch TB-7305X 4.4.146 kernel and mkbootimg
+        run: |
+          mkdir -p build/boot
+          curl -fsSL "https://raw.githubusercontent.com/mlm-games/twrp_lenovo_7305x_m7_mt8765_P/main/prebuilt/kernel" -o build/boot/kernel
+          curl -fsSL "https://raw.githubusercontent.com/mlm-games/twrp_lenovo_7305x_m7_mt8765_P/main/prebuilt/dtbo.img" -o build/boot/dtbo.img
+          curl -fsSL "https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT" | base64 -d > build/boot/mkbootimg.py
+          chmod +x build/boot/mkbootimg.py
+          ls -lh build/boot/
+
+      - name: Build apacheos-boot.img
+        run: |
+          python3 build/boot/mkbootimg.py \
+            --kernel build/boot/kernel \
+            --ramdisk build/initramfs.cpio.gz \
+            --cmdline "bootopt=64S3,32N2,64N2" \
+            --base 0x40078000 \
+            --pagesize 2048 \
+            --ramdisk_offset 0x04f88000 \
+            --tags_offset 0x03f88000 \
+            --header_version 1 \
+            -o build/apacheos-boot.img
+          ls -lh build/apacheos-boot.img
+
+      - name: Upload ApacheOS Boot Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: apacheos-boot-img
+          path: build/apacheos-boot.img
