@@ -46,11 +46,35 @@ jobs:
           mkdir -p build/boot build/unpacked
           git clone --depth=1 "https://android.googlesource.com/platform/system/tools/mkbootimg" build/mkbootimg-repo
           curl -fSL -A "Mozilla/5.0" "https://mirrors-obs-2.lolinet.com/firmware/lenowow/2019/Tab_M7/TB-7305X/TB-7305X_S100098_210924_ROW.zip" -o build/stock.zip
-          unzip -j build/stock.zip "*boot.img" "*recovery.img" -d build/boot/
+          unzip -l build/stock.zip | head -n 50
+          python3 - << 'EOF'
+          import zipfile, os, io
+          def extract_imgs(zf, prefix=""):
+              found_boot = False
+              for name in zf.namelist():
+                  base = os.path.basename(name).lower()
+                  if base in ("boot.img", "boot-verified.img"):
+                      print(f"Found boot: {prefix}{name}")
+                      with open("build/boot/stock_boot.img", "wb") as f:
+                          f.write(zf.read(name))
+                      found_boot = True
+                  elif base in ("recovery.img", "recovery-verified.img"):
+                      print(f"Found recovery: {prefix}{name}")
+                      with open("build/boot/stock_recovery.img", "wb") as f:
+                          f.write(zf.read(name))
+                  elif base.endswith(".zip"):
+                      print(f"Checking nested zip: {name}")
+                      with zf.open(name) as inner_f:
+                          with zipfile.ZipFile(io.BytesIO(inner_f.read())) as inner_zf:
+                              if extract_imgs(inner_zf, prefix + name + "/"):
+                                  found_boot = True
+              return found_boot
+          with zipfile.ZipFile("build/stock.zip") as zf:
+              if not extract_imgs(zf):
+                  raise RuntimeError("Could not find boot.img inside stock.zip")
+          EOF
           rm -f build/stock.zip
           ls -lh build/boot/
-          mv build/boot/boot.img build/boot/stock_boot.img
-          mv build/boot/recovery.img build/boot/stock_recovery.img
           python3 build/mkbootimg-repo/unpack_bootimg.py --boot_img build/boot/stock_boot.img --out build/unpacked
           file build/unpacked/kernel
 
