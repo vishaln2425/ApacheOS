@@ -46,13 +46,12 @@ jobs:
           mkdir -p build/boot
           curl -fsSL "https://raw.githubusercontent.com/mlm-games/twrp_lenovo_7305x_m7_mt8765_P/main/prebuilt/kernel" -o build/boot/kernel
           curl -fsSL "https://raw.githubusercontent.com/mlm-games/twrp_lenovo_7305x_m7_mt8765_P/main/prebuilt/dtbo.img" -o build/boot/dtbo.img
-          curl -fsSL "https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT" | base64 -d > build/boot/mkbootimg.py
-          chmod +x build/boot/mkbootimg.py
+          git clone --depth=1 "https://android.googlesource.com/platform/system/tools/mkbootimg" build/mkbootimg-repo
           ls -lh build/boot/
 
       - name: Build apacheos-boot.img
         run: |
-          python3 build/boot/mkbootimg.py \
+          python3 build/mkbootimg-repo/mkbootimg.py \
             --kernel build/boot/kernel \
             --ramdisk build/initramfs.cpio.gz \
             --cmdline "bootopt=64S3,32N2,64N2" \
