@@ -15,8 +15,7 @@ jobs:
       - name: Install ARMv7 cross-compiler and boot image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-linux-gnueabihf cpio gzip wget curl python3 python3-pip file
-          pip3 install --break-system-packages remotezip
+          sudo apt-get install -y gcc-arm-linux-gnueabihf cpio gzip wget curl python3 unzip file
 
       - name: Build static ApacheOS Infotainment UI
         run: |
@@ -46,21 +45,12 @@ jobs:
         run: |
           mkdir -p build/boot build/unpacked
           git clone --depth=1 "https://android.googlesource.com/platform/system/tools/mkbootimg" build/mkbootimg-repo
-          python3 - << 'EOF'
-          from remotezip import RemoteZip
-          url = "https://mirrors-obs-2.lolinet.com/firmware/lenowow/2019/Tab_M7/TB-7305X/TB-7305X_S100098_210924_ROW.zip"
-          with RemoteZip(url) as z:
-              for name in z.namelist():
-                  if name.endswith("/boot.img") or name == "boot.img":
-                      print("Extracting", name)
-                      with open("build/boot/stock_boot.img", "wb") as f:
-                          f.write(z.read(name))
-                  elif name.endswith("/recovery.img") or name == "recovery.img":
-                      print("Extracting", name)
-                      with open("build/boot/stock_recovery.img", "wb") as f:
-                          f.write(z.read(name))
-          EOF
+          curl -fSL -A "Mozilla/5.0" "https://mirrors-obs-2.lolinet.com/firmware/lenowow/2019/Tab_M7/TB-7305X/TB-7305X_S100098_210924_ROW.zip" -o build/stock.zip
+          unzip -j build/stock.zip "*boot.img" "*recovery.img" -d build/boot/
+          rm -f build/stock.zip
           ls -lh build/boot/
+          mv build/boot/boot.img build/boot/stock_boot.img
+          mv build/boot/recovery.img build/boot/stock_recovery.img
           python3 build/mkbootimg-repo/unpack_bootimg.py --boot_img build/boot/stock_boot.img --out build/unpacked
           file build/unpacked/kernel
 
