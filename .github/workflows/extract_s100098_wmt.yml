@@ -1,0 +1,35 @@
+name: Extract S100098 WMT Modules & Firmware
+
+on:
+  workflow_dispatch:
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install sparse image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y android-sdk-libsparse-utils curl unzip
+
+      - name: Download S100098 firmware and extract WMT files
+        run: |
+          mkdir -p out mnt
+          curl -fSL -A "Mozilla/5.0" "https://mirrors-obs-2.lolinet.com/firmware/lenowow/2019/Tab_M7/TB-7305X/TB-7305X_S100098_210924_ROW.zip" -o stock.zip
+          VNAME=$(unzip -Z1 stock.zip | grep -iE 'vendor\.img$' | head -n1)
+          echo "Found vendor image: $VNAME"
+          unzip -p stock.zip "$VNAME" > vendor.simg
+          rm -f stock.zip
+          simg2img vendor.simg vendor.raw || mv vendor.simg vendor.raw
+          rm -f vendor.simg
+          sudo mount -o loop,ro vendor.raw mnt
+          cp mnt/lib/modules/wmt_drv.ko mnt/lib/modules/wmt_chrdev_wifi.ko mnt/lib/modules/wlan_drv_gen2.ko mnt/lib/modules/bt_drv.ko out/
+          cp mnt/firmware/ROMv2_lm_patch* mnt/firmware/WMT_SOC.cfg mnt/firmware/WIFI_RAM_CODE_6755 out/
+          sudo umount mnt
+          ls -lh out/
+
+      - name: Upload S100098 WMT bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: s100098-wmt
+          path: out/
