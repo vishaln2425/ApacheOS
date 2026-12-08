@@ -94,7 +94,7 @@ jobs:
             --pagesize 2048 \
             --header_version 1 \
             --os_version 9.0.0 \
-            --os_patch_level 2021-10 \
+            --os_patch_level 2023-01 \
             -o build/apacheos-boot.img
           file build/apacheos-boot.img
           ls -lh build/apacheos-boot.img
