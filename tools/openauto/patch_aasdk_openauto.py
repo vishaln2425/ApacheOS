@@ -34,18 +34,28 @@ def patch_tree(root: pathlib.Path) -> None:
                 extra.append("<boost/asio.hpp>")
             ensure_headers(p, extra)
 
-    # Fix Boost.Asio deprecated/removed io_service or strand issues if present
-    for p in root.rglob("*.cpp"):
-        if any(part in (".git", "build") for part in p.parts):
-            continue
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        orig = text
-        # Boost 1.84 removed boost::asio::io_service::strand in some contexts or requires io_context
-        # Keep io_service if BOOST_ASIO_NO_DEPRECATED is not set, but fix explicit header includes
-        if "boost::asio" in text and "<boost/asio.hpp>" not in text:
-            text = "#include <boost/asio.hpp>\n" + text
-        if text != orig:
-            p.write_text(text, encoding="utf-8")
+    # Fix Boost.Asio deprecated/removed get_io_service() across headers and sources
+    for ext in ("*.hpp", "*.h", "*.cpp"):
+        for p in root.rglob(ext):
+            if any(part in (".git", "build") for part in p.parts):
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            orig = text
+            if "boost::asio" in text and "<boost/asio.hpp>" not in text:
+                text = "#include <boost/asio.hpp>\n" + text
+            if "get_io_service()" in text:
+                text = re.sub(
+                    r"([\w.\->]+)->get_io_service\(\)",
+                    r"static_cast<boost::asio::io_context&>(\1->context())",
+                    text,
+                )
+                text = re.sub(
+                    r"([\w.\->]+)\.get_io_service\(\)",
+                    r"static_cast<boost::asio::io_context&>(\1.context())",
+                    text,
+                )
+            if text != orig:
+                p.write_text(text, encoding="utf-8")
 
     # Patch all CMakeLists.txt: enforce C++17 (required by Alpine 3.20 abseil/protobuf)
     for cmake in root.rglob("CMakeLists.txt"):
