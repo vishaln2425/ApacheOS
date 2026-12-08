@@ -105,7 +105,7 @@ jobs:
           ./scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE
           ./scripts/config --enable CONFIG_USB_CONFIGFS_ECM
           ./scripts/config --disable CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
-          MTK_INCS="-I$(pwd)/drivers/misc/mediatek/base/power/ppm_v3/src/mach/mt6739 -I$(pwd)/drivers/mmc/host/mediatek/ComboA/mt6739 -I$(pwd)/drivers/misc/mediatek/base/power/include/spm_v4 -I$(pwd)/drivers/misc/mediatek/base/power/spm_v4"
+          MTK_INCS=$(find drivers/misc/mediatek drivers/mmc/host/mediatek -type d \( -name "mt6739" -o -name "spm_v4" -o -name "ComboA" -o -name "v3" -o -name "mt6357" \) -printf "-I$(pwd)/%p ")
           make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" MTK_PLATFORM=mt6739 ARCH_MTK_PROJECT=mt8765_GO olddefconfig
           make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" MTK_PLATFORM=mt6739 ARCH_MTK_PROJECT=mt8765_GO KCFLAGS="-w $MTK_INCS" zImage
           cat arch/arm/boot/zImage ../boot/stock.dtb > ../boot/zImage-dtb
