@@ -60,12 +60,17 @@ int main(int argc, char **argv) {
     int chipid = 0;
     if (ioctl(fd, WMT_IOCTL_WMT_QUERY_CHIPID, &chipid) == 0) {
         printf("wmt_init: stpwmt chipid=0x%x\n", chipid);
+    } else {
+        perror("WMT_IOCTL_WMT_QUERY_CHIPID");
     }
 
-    if (ioctl(fd, WMT_IOCTL_SET_STP_MODE, stp_mode) < 0) {
-        perror("WMT_IOCTL_SET_STP_MODE");
+    char cfgbuf[256];
+    memset(cfgbuf, 0, sizeof(cfgbuf));
+    snprintf(cfgbuf, sizeof(cfgbuf), "/vendor/firmware/WMT_SOC.cfg");
+    if (ioctl(fd, 0xc004a015u, cfgbuf) < 0) {
+        perror("WMT_IOCTL_CFG_NAME(0xc004a015)");
     } else {
-        printf("wmt_init: SET_STP_MODE=0x%x OK\n", stp_mode);
+        printf("wmt_init: CFG_NAME OK\n");
     }
 
     char pbuf[256];
@@ -76,6 +81,14 @@ int main(int argc, char **argv) {
     } else {
         printf("wmt_init: SET_PATCH_NAME=%s OK\n", pbuf);
     }
+
+    if (ioctl(fd, WMT_IOCTL_SET_STP_MODE, stp_mode) < 0) {
+        perror("WMT_IOCTL_SET_STP_MODE");
+    } else {
+        printf("wmt_init: SET_STP_MODE=0x%x OK\n", stp_mode);
+    }
+    ioctl(fd, 0x4004a00du, 0);
+    fflush(stdout);
 
     /* Keep /dev/stpwmt open & service kernel events */
     uint8_t buf[512];
