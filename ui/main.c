@@ -526,18 +526,38 @@ static int drag_box(int x, int y, int w, int h) {
     return touch_down && touch_x >= x && touch_x <= (x + w) && touch_y >= y && touch_y <= (y + h);
 }
 
+static int fb_page = 0;
+
 static void present_fb(void) {
     if (!fb_mem) return;
     int portrait_hw = (vinfo.xres == 600 && vinfo.yres == 1024);
+    int swap_rb = (vinfo.red.offset == 0 && vinfo.blue.offset == 16);
+    uint32_t y_off = 0;
+    if (vinfo.yres_virtual >= vinfo.yres * 2) {
+        fb_page = 1 - fb_page;
+        y_off = fb_page * vinfo.yres;
+    }
+
     if (vinfo.bits_per_pixel == 32) {
         uint32_t stride32 = finfo.line_length / 4;
-        uint32_t *dst = (uint32_t *)fb_mem;
+        uint32_t *dst = (uint32_t *)fb_mem + y_off * stride32;
         if (portrait_hw) {
-            for (int ly = 0; ly < H; ly++) {
-                int px = 599 - ly;
-                uint32_t *src_row = &backbuf[ly * W];
-                for (int lx = 0; lx < W; lx++) {
-                    dst[lx * stride32 + px] = src_row[lx];
+            if (swap_rb) {
+                for (int ly = 0; ly < H; ly++) {
+                    int px = 599 - ly;
+                    uint32_t *src_row = &backbuf[ly * W];
+                    for (int lx = 0; lx < W; lx++) {
+                        uint32_t c = src_row[lx];
+                        dst[lx * stride32 + px] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+                    }
+                }
+            } else {
+                for (int ly = 0; ly < H; ly++) {
+                    int px = 599 - ly;
+                    uint32_t *src_row = &backbuf[ly * W];
+                    for (int lx = 0; lx < W; lx++) {
+                        dst[lx * stride32 + px] = src_row[lx];
+                    }
                 }
             }
         } else {
@@ -547,7 +567,7 @@ static void present_fb(void) {
         }
     } else if (vinfo.bits_per_pixel == 16) {
         uint32_t stride16 = finfo.line_length / 2;
-        uint16_t *dst = (uint16_t *)fb_mem;
+        uint16_t *dst = (uint16_t *)fb_mem + y_off * stride16;
         if (portrait_hw) {
             for (int ly = 0; ly < H; ly++) {
                 int px = 599 - ly;
@@ -560,7 +580,7 @@ static void present_fb(void) {
             }
         }
     }
-    vinfo.yoffset = 0;
+    vinfo.yoffset = y_off;
     vinfo.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
     if (ioctl(fb_fd, FBIOPAN_DISPLAY, &vinfo) < 0) {
         ioctl(fb_fd, FBIOPUT_VSCREENINFO, &vinfo);
