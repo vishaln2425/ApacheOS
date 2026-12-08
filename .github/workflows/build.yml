@@ -105,7 +105,11 @@ jobs:
           ./scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE
           ./scripts/config --enable CONFIG_USB_CONFIGFS_ECM
           ./scripts/config --disable CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
-          MTK_INCS=$(find drivers/misc/mediatek drivers/mmc/host/mediatek -type d \( -name "mt6739" -o -name "spm_v4" -o -name "ComboA" -o -name "v3" -o -name "mt6357" -o -name "inc" -o -name "port" -o -name "eccci" \) -not -path "*mt6358*" -not -path "*mt6355*" -not -path "*mt6356*" -not -path "*mt6757*" -not -path "*mt6763*" -not -path "*mt6771*" -not -path "*mt8167*" -not -path "*ppm_v1*" -not -path "*ppm_v2*" -not -path "*spm_v2*" -not -path "*spm_v3*" -not -path "*cmdq/v2*" -printf "-I$(pwd)/%p ")
+          ./scripts/config --disable CONFIG_MTK_ECCCI_DRIVER
+          ./scripts/config --disable CONFIG_MTK_CCCI_DEVICES
+          ./scripts/config --set-str CONFIG_CUSTOM_KERNEL_IMGSENSOR ""
+          ./scripts/config --disable CONFIG_MTK_IMGSENSOR
+          MTK_INCS=$(find drivers/misc/mediatek drivers/mmc/host/mediatek drivers/power/mediatek -type d \( -name "mt6739" -o -name "spm_v4" -o -name "ComboA" -o -name "v3" -o -name "mt6357" -o -name "inc" -o -name "battery" -o -name "charger" -o -name "mt-plat" \) -not -path "*mt6358*" -not -path "*mt6355*" -not -path "*mt6356*" -not -path "*mt6757*" -not -path "*mt6763*" -not -path "*mt6771*" -not -path "*mt8167*" -not -path "*ppm_v1*" -not -path "*ppm_v2*" -not -path "*spm_v2*" -not -path "*spm_v3*" -not -path "*cmdq/v2*" -printf "-I$(pwd)/%p ")
           make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" MTK_PLATFORM=mt6739 ARCH_MTK_PROJECT=mt8765_GO olddefconfig
           make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" MTK_PLATFORM=mt6739 ARCH_MTK_PROJECT=mt8765_GO KCFLAGS="-w $MTK_INCS" zImage
           cat arch/arm/boot/zImage ../boot/stock.dtb > ../boot/zImage-dtb
