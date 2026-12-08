@@ -48,6 +48,9 @@ mkdir -p /src/aasdk/build
 cd /src/aasdk/build
 cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DCMAKE_CXX_STANDARD=17 \
+      -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+      -DCMAKE_CXX_FLAGS="-std=c++17" \
       ..
 make -j"$(nproc)"
 make install
@@ -59,6 +62,9 @@ mkdir -p /src/openauto/build
 cd /src/openauto/build
 cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DCMAKE_CXX_STANDARD=17 \
+      -DCMAKE_CXX_STANDARD_REQUIRED=ON \
+      -DCMAKE_CXX_FLAGS="-std=c++17" \
       -DNOPI=ON \
       -DAASDK_INCLUDE_DIRS=/usr/local/include \
       -DAASDK_LIBRARIES=/usr/local/lib/libaasdk.so \

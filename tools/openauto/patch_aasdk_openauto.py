@@ -41,16 +41,18 @@ def patch_tree(root: pathlib.Path) -> None:
         if text != orig:
             p.write_text(text, encoding="utf-8")
 
-    # CMakeLists.txt: ensure C++17 and allow Boost 1.84 + newer Protobuf
-    cmake = root / "CMakeLists.txt"
-    if cmake.exists():
+    # Patch all CMakeLists.txt: enforce C++17 (required by Alpine 3.20 abseil/protobuf)
+    for cmake in root.rglob("CMakeLists.txt"):
+        if any(part in (".git", "build") for part in cmake.parts):
+            continue
         text = cmake.read_text(encoding="utf-8", errors="ignore")
         orig = text
         text = re.sub(r"set\s*\(\s*CMAKE_CXX_STANDARD\s+\d+\s*\)", "set(CMAKE_CXX_STANDARD 17)", text)
-        if "CMAKE_CXX_STANDARD" not in text:
-            text = "set(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\n" + text
-        # Disable -Werror if present so minor deprecation warnings don't fail the build
+        text = text.replace("-std=c++14", "-std=c++17").replace("-std=c++11", "-std=c++17")
+        text = text.replace("cxx_std_14", "cxx_std_17").replace("cxx_std_11", "cxx_std_17")
         text = text.replace("-Werror", "")
+        if cmake == root / "CMakeLists.txt" and "CMAKE_CXX_STANDARD" not in text:
+            text = "set(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\n" + text
         if text != orig:
             cmake.write_text(text, encoding="utf-8")
 
