@@ -104,8 +104,8 @@ jobs:
           ./scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE
           ./scripts/config --enable CONFIG_USB_CONFIGFS_ECM
           ./scripts/config --disable CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
-          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
-          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- KCFLAGS="-Wno-error" zImage
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" olddefconfig
+          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error" zImage
           cat arch/arm/boot/zImage ../boot/stock.dtb > ../boot/zImage-dtb
           ls -lh ../boot/zImage-dtb
 
