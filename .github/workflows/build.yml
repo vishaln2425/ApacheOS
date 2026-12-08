@@ -84,7 +84,6 @@ jobs:
           python3 build/mkbootimg-repo/mkbootimg.py \
             --kernel build/unpacked/kernel \
             --ramdisk build/initramfs.cpio.gz \
-            --recovery_dtbo build/unpacked/recovery_dtbo \
             --cmdline "bootopt=64S3,32S1,32S1 buildvariant=user veritykeyid=id:7e4333f9bba00adfe0ede979e28ed1920492b40f" \
             --base 0x40000000 \
             --kernel_offset 0x00008000 \
