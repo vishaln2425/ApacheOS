@@ -46,15 +46,22 @@ jobs:
           cp tools/aa_receiver.c tools/aa_shm.h build/rootfs/src/
           sudo chroot build/rootfs /bin/sh -c "
             apk update &&
-            apk add --no-cache gcc musl-dev pkgconf ffmpeg-dev openssl-dev &&
-            gcc -O2 -Wall -I/src /src/aa_receiver.c \$(pkg-config --cflags --libs libavcodec libswscale libavutil openssl) -o /usr/bin/aa_receiver &&
-            apk del gcc musl-dev pkgconf ffmpeg-dev openssl-dev &&
-            apk add --no-cache ffmpeg-libavcodec ffmpeg-libswscale ffmpeg-libavutil libssl3 libcrypto3 &&
-            rm -rf /var/cache/apk/* /src
+            apk add --no-cache gcc musl-dev make pkgconf curl tar xz openssl-dev openssl-libs-static &&
+            cd /src &&
+            curl -fsSL https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz -o ff.tar.xz &&
+            tar -xf ff.tar.xz && cd ffmpeg-6.1.2 &&
+            ./configure --prefix=/usr/local --disable-all --disable-autodetect --disable-programs --disable-doc --enable-avcodec --enable-avutil --enable-swscale --enable-decoder=h264 --enable-parser=h264 --enable-static --disable-shared &&
+            make -j\$(nproc) && make install &&
+            cd /src &&
+            gcc -O2 -static -I/src -I/usr/local/include /src/aa_receiver.c -L/usr/local/lib -lavcodec -lswscale -lavutil -lssl -lcrypto -lpthread -lm -o /usr/bin/aa_receiver &&
+            strip /usr/bin/aa_receiver &&
+            apk del gcc musl-dev make pkgconf curl tar xz openssl-dev openssl-libs-static &&
+            rm -rf /var/cache/apk/* /src /usr/local
           "
           file build/rootfs/usr/bin/aa_receiver | grep -E "ELF 32-bit.*ARM"
+          ls -lh build/rootfs/usr/bin/aa_receiver
           cp ui/apacheos-ui build/rootfs/usr/bin/apacheos-ui
-          chmod +x build/rootfs/usr/bin/apacheos-ui build/rootfs/usr/bin/aa_receiver
+          sudo chmod +x build/rootfs/usr/bin/apacheos-ui build/rootfs/usr/bin/aa_receiver
           cp build/wmt_init build/rootfs/usr/bin/wmt_init
           chmod +x build/rootfs/usr/bin/wmt_init
           cp rootfs/init build/rootfs/init
@@ -158,6 +165,7 @@ jobs:
             -o build/apacheos-boot.img
           file build/apacheos-boot.img
           ls -lh build/apacheos-boot.img
+          test $(stat -c%s build/apacheos-boot.img) -le 16777216
 
       - name: Upload ApacheOS Boot Image
         uses: actions/upload-artifact@v4
