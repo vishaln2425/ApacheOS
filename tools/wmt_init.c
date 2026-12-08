@@ -83,6 +83,16 @@ int main(int argc, char **argv) {
     }
 
     struct {
+        uint32_t dowloadSeq;
+        char name[256];
+        uint32_t add_len;
+    } pinfo;
+    memset(&pinfo, 0, sizeof(pinfo));
+    pinfo.dowloadSeq = 1;
+    snprintf(pinfo.name, sizeof(pinfo.name), "%s", patch_path);
+    pinfo.add_len = 0;
+
+    struct {
         uint32_t type;
         uint32_t add_len;
         char name[256];
@@ -91,8 +101,9 @@ int main(int argc, char **argv) {
     rinfo.type = 1;
     rinfo.add_len = 0xf00a0021u;
     snprintf(rinfo.name, sizeof(rinfo.name), "%s", patch_path);
-    ioctl(fd, 0x4004a01fu, &rinfo);
     ioctl(fd, 0x4004a00eu, 1);
+    ioctl(fd, 0x4004a00fu, &pinfo);
+    ioctl(fd, 0x4004a01fu, &rinfo);
 
     if (ioctl(fd, WMT_IOCTL_SET_STP_MODE, stp_mode) < 0) {
         perror("WMT_IOCTL_SET_STP_MODE");
