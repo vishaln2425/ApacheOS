@@ -108,7 +108,7 @@ jobs:
           EOF
           sed -i 's/: vmlinux/: /' arch/arm/Makefile
           sed -i 's/$(obj)\/Image: vmlinux FORCE/$(obj)\/Image:/' arch/arm/boot/Makefile
-          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" MTK_PLATFORM=mt6739 ARCH_MTK_PROJECT=mt8765_GO zImage
+          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" MTK_PLATFORM=mt6739 ARCH_MTK_PROJECT=mt8765_GO KBSS_SZ=2097152 zImage
           cat arch/arm/boot/zImage ../boot/stock.dtb > ../boot/zImage-dtb
           ls -lh arch/arm/boot/zImage ../boot/zImage-dtb
 
