@@ -91,11 +91,19 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     /* Keep /dev/stpwmt open & service kernel events */
-    uint8_t buf[512];
+    char buf[512];
     while (1) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n <= 0) {
-            sleep(1);
+        memset(buf, 0, sizeof(buf));
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        if (n > 0) {
+            printf("wmt_init: cmd(%zd): '%s'\n", n, buf);
+            fflush(stdout);
+            if (strstr(buf, "srh_patch") || strstr(buf, "srh_rom_patch")) {
+                ioctl(fd, 0x4004a00eu, 1);
+            }
+            write(fd, "ok", 2);
+        } else {
+            usleep(50000);
         }
     }
     return 0;
