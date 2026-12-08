@@ -47,7 +47,13 @@ def patch_tree(root: pathlib.Path) -> None:
             continue
         text = cmake.read_text(encoding="utf-8", errors="ignore")
         orig = text
-        text = re.sub(r"set\s*\(\s*CMAKE_CXX_STANDARD\s+\d+\s*\)", "set(CMAKE_CXX_STANDARD 17)", text)
+        text = re.sub(
+            r"set\s*\(\s*CMAKE_CXX_STANDARD\s+\d+\s*\)",
+            "set(CMAKE_CXX_STANDARD 17)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = text.replace("${CMAKE_CXX_FLAGS_INIT}", "${CMAKE_CXX_FLAGS}")
         text = text.replace("-std=c++14", "-std=c++17").replace("-std=c++11", "-std=c++17")
         text = text.replace("cxx_std_14", "cxx_std_17").replace("cxx_std_11", "cxx_std_17")
         text = text.replace("-Werror", "")

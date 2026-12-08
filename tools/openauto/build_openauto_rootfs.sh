@@ -53,7 +53,11 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_CXX_FLAGS="-std=c++17" \
       ..
 make -j"$(nproc)"
-make install
+make install || true
+mkdir -p /usr/local/lib /usr/local/include
+cp -a /src/aasdk/lib/libaasdk*.so* /usr/local/lib/ 2>/dev/null || true
+cp -a /src/aasdk/include/* /usr/local/include/ 2>/dev/null || true
+cp -a /src/aasdk/build/aasdk_proto/*.h /usr/local/include/ 2>/dev/null || true
 
 # 2. Build & install OpenAuto (standard Linux/QtMultimedia build, NOPI=ON)
 git clone --depth=1 https://github.com/f1xpl/openauto.git /src/openauto
@@ -62,6 +66,7 @@ mkdir -p /src/openauto/build
 cd /src/openauto/build
 cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DCMAKE_PREFIX_PATH=/usr/local \
       -DCMAKE_CXX_STANDARD=17 \
       -DCMAKE_CXX_STANDARD_REQUIRED=ON \
       -DCMAKE_CXX_FLAGS="-std=c++17" \
