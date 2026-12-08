@@ -99,7 +99,20 @@ int main(int argc, char **argv) {
             printf("wmt_init: cmd(%zd): '%s'\n", n, buf);
             fflush(stdout);
             if (strstr(buf, "srh_patch") || strstr(buf, "srh_rom_patch")) {
+                struct {
+                    uint32_t type;
+                    char name[256];
+                } rinfo;
+                memset(&rinfo, 0, sizeof(rinfo));
+                rinfo.type = 1;
+                snprintf(rinfo.name, sizeof(rinfo.name), "%s", patch_path);
+                if (ioctl(fd, 0x4004a01fu, &rinfo) < 0) {
+                    perror("WMT_IOCTL_SET_ROM_PATCH_INFO");
+                } else {
+                    printf("wmt_init: SET_ROM_PATCH_INFO(%u, %s) OK\n", rinfo.type, rinfo.name);
+                }
                 ioctl(fd, 0x4004a00eu, 1);
+                fflush(stdout);
             }
             write(fd, "ok", 2);
         } else {
