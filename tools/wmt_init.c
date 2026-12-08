@@ -21,11 +21,12 @@
 #define WMT_IOCTL_WMT_TELL_CHIPID     _IOW(WMT_IOC_MAGIC, 13, int)
 #define WMT_IOCTL_SET_PATCH_INFO      _IOW(WMT_IOC_MAGIC, 14, void*)
 
-/* /dev/wmtdetect ioctls */
-#define WMT_DETECT_IOC_MAGIC 'W'
-#define COMBO_IOCTL_GET_SOC_CHIP_ID   _IOR(WMT_DETECT_IOC_MAGIC, 3, int)
-#define COMBO_IOCTL_SET_CHIP_ID       _IOW(WMT_DETECT_IOC_MAGIC, 4, int)
-#define COMBO_IOCTL_WMT_INIT          _IOW(WMT_DETECT_IOC_MAGIC, 6, int)
+/* /dev/wmtdetect ioctls (observed from TB-7305X stock wmt_loader dmesg) */
+#define COMBO_IOCTL_GET_SOC_CHIP_ID   0x80048703u
+#define COMBO_IOCTL_SET_CHIP_ID       0x40048701u
+#define COMBO_IOCTL_EXT_CHIP_PWR_ON   0x80048706u
+#define COMBO_IOCTL_GET_CHIP_ID_EXIST 0x80048705u
+#define COMBO_IOCTL_WMT_INIT          0x80048704u
 
 int main(int argc, char **argv) {
     const char *patch_path = (argc > 1) ? argv[1] : "/vendor/firmware/ROMv2_lm_patch_1_1_hdr.bin";
@@ -36,11 +37,13 @@ int main(int argc, char **argv) {
         int dfd = open("/dev/wmtdetect", O_RDWR);
         if (dfd >= 0) {
             int chip = 0x6739;
-            ioctl(dfd, COMBO_IOCTL_GET_SOC_CHIP_ID, &chip);
-            printf("wmt_init: detected SOC chip 0x%x\n", chip);
+            ioctl(dfd, COMBO_IOCTL_EXT_CHIP_PWR_ON, 28);
+            ioctl(dfd, COMBO_IOCTL_GET_SOC_CHIP_ID, 0);
             ioctl(dfd, COMBO_IOCTL_SET_CHIP_ID, chip);
+            ioctl(dfd, COMBO_IOCTL_GET_CHIP_ID_EXIST, chip);
             ioctl(dfd, COMBO_IOCTL_WMT_INIT, chip);
             close(dfd);
+            system("mdev -s");
             sleep(1);
         } else {
             perror("open /dev/wmtdetect");
