@@ -24,7 +24,16 @@ if mount -o ro /dev/mmcblk0p29 /sysroot; then
     cp /usr/bin/apacheos-ui /sysroot/sbin/apacheos-ui
     cp /bin/busybox /sysroot/sbin/busybox
     cp /sbin/apacheos-net.sh /sysroot/sbin/apacheos-net.sh
-    chmod 755 /sysroot/sbin/apacheos-ui /sysroot/sbin/busybox /sysroot/sbin/apacheos-net.sh
+    cat << 'UISH' > /sysroot/sbin/apacheos-ui.sh
+#!/sbin/busybox sh
+i=0
+while [ ! -e /dev/fb0 ] && [ ! -e /dev/graphics/fb0 ] && [ $i -lt 50 ]; do
+    /sbin/busybox sleep 0.2
+    i=$((i + 1))
+done
+exec /sbin/apacheos-ui
+UISH
+    chmod 755 /sysroot/sbin/apacheos-ui /sysroot/sbin/busybox /sysroot/sbin/apacheos-net.sh /sysroot/sbin/apacheos-ui.sh
 
     # 2. Override prop.default (stored inside /sysroot/sbin tmpfs so switch_root won't delete it)
     if [ -f /sysroot/system/etc/prop.default ]; then
@@ -45,12 +54,11 @@ if mount -o ro /dev/mmcblk0p29 /sysroot; then
 
     # Inject ApacheOS headless services
     cat << 'EOF' > /sysroot/system/etc/init/apacheos.rc
-service apacheos_ui /sbin/apacheos-ui
+service apacheos_ui /sbin/busybox sh /sbin/apacheos-ui.sh
     class core
     user root
     group root graphics input audio
     seclabel u:r:init:s0
-    oneshot
 
 service apacheos_net /sbin/busybox sh /sbin/apacheos-net.sh
     class core
@@ -63,6 +71,7 @@ on boot
     stop surfaceflinger
     stop zygote
     stop bootanim
+    setprop persist.sys.usb.config adb
     setprop sys.usb.config adb
     start adbd
     start apacheos_ui
