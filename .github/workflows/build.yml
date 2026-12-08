@@ -23,8 +23,8 @@ jobs:
       - name: Build static ApacheOS Infotainment UI
         run: |
           cd ui
-          make
-          file apacheos-ui
+          make CC=arm-linux-gnueabihf-gcc
+          file apacheos-ui | grep -E "ELF 32-bit.*ARM"
 
       - name: Download Alpine Linux armv7 minirootfs
         run: |

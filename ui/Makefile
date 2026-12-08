@@ -1,4 +1,4 @@
-CC ?= arm-linux-gnueabihf-gcc
+CC := arm-linux-gnueabihf-gcc
 CFLAGS = -O2 -Wall -Wextra -static
 LDFLAGS = -lm
 
