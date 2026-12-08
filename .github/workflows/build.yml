@@ -87,7 +87,7 @@ jobs:
           cd build/kernel-src
           # Fix arch/arm/Makefile and .S #alloc for modern GCC 13/binutils 2.42
           sed -i 's/\$(call cc-option,-march=armv7-a,-march=armv5t -Wa\$(comma)-march=armv7-a)/-march=armv7-a/g' arch/arm/Makefile
-          grep -rl "#alloc" arch/arm/ | xargs -r sed -i 's/, #alloc, #execinstr/, "ax"/g; s/, #alloc/, "a"/g'
+          grep -rl "#alloc" arch/arm/ | xargs -r sed -i 's/,[[:space:]]*#alloc,[[:space:]]*#execinstr/, "ax"/g; s/,[[:space:]]*#alloc/, "a"/g'
           # Bypass skip_initramfs so bootloader cannot force Android system-as-root over our initramfs
           python3 - << 'EOF'
           with open("init/initramfs.c", "r") as f:
