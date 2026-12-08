@@ -83,9 +83,13 @@ jobs:
           idx = kdata.find(b"\xd0\x0d\xfe\xed")
           if idx == -1:
               raise RuntimeError("Could not find appended DTB in stock kernel")
+          dtb = kdata[idx:]
+          if b"wait,verify\x00" in dtb:
+              dtb = dtb.replace(b"wait,verify\x00", b"wait\x00\x00\x00\x00\x00\x00\x00\x00")
+              print("Patched wait,verify -> wait in stock.dtb")
           with open("build/boot/stock.dtb", "wb") as f:
-              f.write(kdata[idx:])
-          print(f"Extracted stock.dtb ({len(kdata) - idx} bytes) from offset {hex(idx)}")
+              f.write(dtb)
+          print(f"Extracted stock.dtb ({len(dtb)} bytes) from offset {hex(idx)}")
           EOF
 
       - name: Patch stock 4.4.146 kernel to bypass skip_initramfs and re-wrap zImage-dtb
@@ -125,7 +129,7 @@ jobs:
           python3 build/mkbootimg-repo/mkbootimg.py \
             --kernel build/boot/zImage-dtb \
             --ramdisk build/initramfs.cpio.gz \
-            --cmdline "bootopt=64S3,32S1,32S1 buildvariant=user console=tty0 veritykeyid=id:7e4333f9bba00adfe0ede979e28ed1920492b40f androidboot.selinux=permissive" \
+            --cmdline "bootopt=64S3,32S1,32S1 buildvariant=user console=tty0 veritykeyid=id:7e4333f9bba00adfe0ede979e28ed1920492b40f androidboot.veritymode=disabled androidboot.selinux=permissive" \
             --base 0x40000000 \
             --kernel_offset 0x00008000 \
             --ramdisk_offset 0x05000000 \
