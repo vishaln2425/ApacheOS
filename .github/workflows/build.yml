@@ -82,9 +82,11 @@ jobs:
 
       - name: Build custom 4.4.146 ARMv7 kernel with FB console + DEVTMPFS + initramfs bypass
         run: |
-          git clone --depth=1 https://github.com/Hadenix/android_kernel_alps-4.4.git build/kernel-src
+          git clone --depth=1 https://github.com/fukehan/kernel-4.4.git build/kernel-src
           cp stock_kernel_config build/kernel-src/.config
           cd build/kernel-src
+          # Fix arch/arm/Makefile for modern GCC 13/binutils 2.42
+          sed -i 's/\$(call cc-option,-march=armv7-a,-march=armv5t -Wa\$(comma)-march=armv7-a)/-march=armv7-a/g' arch/arm/Makefile
           # Bypass skip_initramfs so bootloader cannot force Android system-as-root over our initramfs
           python3 - << 'EOF'
           with open("init/initramfs.c", "r") as f:
@@ -103,10 +105,7 @@ jobs:
           ./scripts/config --enable CONFIG_USB_CONFIGFS_ECM
           ./scripts/config --disable CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
           make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
-          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- \
-            KCFLAGS="-Wa,-march=armv7-a -Wno-error" \
-            KAFLAGS="-Wa,-march=armv7-a" \
-            zImage
+          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- KCFLAGS="-Wno-error" zImage
           cat arch/arm/boot/zImage ../boot/stock.dtb > ../boot/zImage-dtb
           ls -lh ../boot/zImage-dtb
 
