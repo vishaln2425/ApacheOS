@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 #define WMT_IOC_MAGIC 0xa0
-#define WMT_IOCTL_SET_PATCH_NAME      _IOW(WMT_IOC_MAGIC, 7, char*)
+#define WMT_IOCTL_SET_PATCH_NAME      _IOW(WMT_IOC_MAGIC, 4, char*)
 #define WMT_IOCTL_SET_STP_MODE        _IOW(WMT_IOC_MAGIC, 5, int)
 #define WMT_IOCTL_FUNC_ONOFF_CTRL     _IOW(WMT_IOC_MAGIC, 6, int)
 #define WMT_IOCTL_LPBK_POWER_CTRL     _IOW(WMT_IOC_MAGIC, 7, int)
@@ -56,6 +56,12 @@ int main(int argc, char **argv) {
     if (fd < 0) {
         perror("open /dev/stpwmt");
         return 1;
+    }
+
+    if (ioctl(fd, 0x4004a00du, 0x6739) < 0) {
+        perror("WMT_IOCTL_WMT_TELL_CHIPID");
+    } else {
+        printf("wmt_init: TELL_CHIPID=0x6739 OK\n");
     }
 
     int chipid = 0;
@@ -136,11 +142,6 @@ int main(int argc, char **argv) {
         perror("WMT_IOCTL_SET_STP_MODE");
     } else {
         printf("wmt_init: SET_STP_MODE=0x%x OK\n", stp_mode);
-    }
-    if (ioctl(fd, 0x4004a00du, 0x6739) < 0) {
-        perror("WMT_IOCTL_WMT_TELL_CHIPID");
-    } else {
-        printf("wmt_init: TELL_CHIPID=0x6739 OK\n");
     }
     fflush(stdout);
 
