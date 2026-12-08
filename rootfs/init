@@ -7,7 +7,25 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
 mkdir -p /dev/pts /tmp /sysroot
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 
-# Wait for system (/dev/mmcblk0p29) and vendor (/dev/mmcblk0p28) partitions
+# Bring up USB CDC-ACM serial early so we can observe switch_root + Android init kmsg live
+mdev -s
+[ -e /dev/ttyGS0 ] || mknod -m 666 /dev/ttyGS0 c 251 0 2>/dev/null || true
+mount -t configfs none /sys/kernel/config 2>/dev/null || true
+if [ -d /sys/kernel/config/usb_gadget ]; then
+    G=/sys/kernel/config/usb_gadget/g1
+    mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/acm.usb0"
+    echo 0x17ef > "$G/idVendor"
+    echo 0x7a01 > "$G/idProduct"
+    echo "ApacheOS" > "$G/strings/0x409/manufacturer"
+    echo "TB-7305X" > "$G/strings/0x409/product"
+    echo "HA1AD60G" > "$G/strings/0x409/serialnumber"
+    ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/"
+    UDC=$(ls /sys/class/udc | head -n1)
+    [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>/dev/null || true
+    mdev -s
+fi
+
+# Wait for system (/dev/mmcblk0p29)
 i=0
 while [ ! -b /dev/mmcblk0p29 ] && [ $i -lt 40 ]; do
     mdev -s
@@ -22,7 +40,7 @@ if mount -o ro /dev/mmcblk0p29 /sysroot; then
     mount -t tmpfs tmpfs /sysroot/sbin
     cp -a /tmp/s/* /sysroot/sbin/
     cp /usr/bin/apacheos-ui /sysroot/sbin/apacheos-ui
-    cp /bin/busybox /sysroot/sbin/busybox
+    cp /bin/busybox.static /sysroot/sbin/busybox 2>/dev/null || cp /bin/busybox /sysroot/sbin/busybox
     cp /sbin/apacheos-net.sh /sysroot/sbin/apacheos-net.sh
     cat << 'UISH' > /sysroot/sbin/apacheos-ui.sh
 #!/sbin/busybox sh
@@ -98,6 +116,18 @@ on property:vendor.connsys.driver.ready=yes
     start apacheos_net
 EOF
     chmod 644 /sysroot/system/etc/init/apacheos.rc
+
+    # Stream dmesg to /dev/ttyGS0 across switch_root (keep fd open so new /dev tmpfs won't hide it)
+    if [ -e /dev/ttyGS0 ]; then
+        /sysroot/sbin/busybox sh -c '
+            /sysroot/sbin/busybox sleep 2 2>/dev/null || /sbin/busybox sleep 2
+            while true; do
+                /sbin/busybox echo "=== KMSG ==="
+                /sbin/busybox dmesg 2>&1 | /sbin/busybox tail -n 60
+                /sbin/busybox sleep 3
+            done
+        ' </dev/null >/dev/ttyGS0 2>&1 &
+    fi
 
     # Clean up temporary staging in initramfs and switch_root to Android /init
     rm -rf /tmp/s /tmp/i /tmp/v

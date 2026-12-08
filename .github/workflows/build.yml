@@ -29,11 +29,15 @@ jobs:
           mkdir -p build
           arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static -o build/wmt_init tools/wmt_init.c
 
-      - name: Download Alpine Linux armv7 minirootfs
+      - name: Download Alpine Linux armv7 minirootfs and static busybox
         run: |
           mkdir -p build/rootfs
           wget -q "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/armv7/alpine-minirootfs-3.20.3-armv7.tar.gz" -O alpine.tar.gz
           tar -xzf alpine.tar.gz -C build/rootfs
+          APK_URL=$(curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.20/main/armv7/APKINDEX.tar.gz" | tar -xzO APKINDEX | awk '/^P:busybox-static$/{f=1} f && /^V:/{v=substr($0,3); print "https://dl-cdn.alpinelinux.org/alpine/v3.20/main/armv7/busybox-static-"v".apk"; exit}')
+          echo "Downloading $APK_URL"
+          curl -fsSL "$APK_URL" | tar -xz -C build/rootfs bin/busybox.static
+          file build/rootfs/bin/busybox.static | grep -E "statically linked"
 
       - name: Assemble ApacheOS initramfs
         run: |
