@@ -2,6 +2,7 @@
  * Minimal native Linux WMT initializer for MediaTek MT6739/MT8765 (TB-7305X)
  * Replaces Android Bionic wmt_loader + wmt_launcher with zero Android dependencies.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/ioctl.h>
@@ -87,24 +88,49 @@ int main(int argc, char **argv) {
         uint32_t add_len;
         char name[256];
     } pinfo;
-    memset(&pinfo, 0, sizeof(pinfo));
-    pinfo.dowloadSeq = 1;
-    pinfo.add_len = 0;
-    const char *base = strrchr(patch_path, '/');
-    snprintf(pinfo.name, sizeof(pinfo.name), "%s", base ? base + 1 : patch_path);
 
-    struct {
-        uint32_t type;
-        uint32_t add_len;
-        char name[256];
-    } rinfo;
-    memset(&rinfo, 0, sizeof(rinfo));
-    rinfo.type = 1;
-    rinfo.add_len = 0xf00a0021u;
-    snprintf(rinfo.name, sizeof(rinfo.name), "%s", patch_path);
-    ioctl(fd, 0x4004a00eu, 1);
-    ioctl(fd, 0x4004a00fu, &pinfo);
-    ioctl(fd, 0x4004a01fu, &rinfo);
+    /* Scan /vendor/firmware for all ROMv2_lm_patch_*_hdr.bin (or *_patch*) files */
+    const char *fw_dir = "/vendor/firmware";
+    DIR *dir = opendir(fw_dir);
+    int sent_num = 0;
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (!strstr(ent->d_name, "_patch")) continue;
+            char full[512];
+            snprintf(full, sizeof(full), "%s/%s", fw_dir, ent->d_name);
+            int pfd = open(full, O_RDONLY);
+            if (pfd < 0) continue;
+            uint8_t hdr[32];
+            ssize_t r = read(pfd, hdr, sizeof(hdr));
+            close(pfd);
+            if (r < 32) continue;
+
+            uint32_t add_len = (uint32_t)hdr[0x18] |
+                               ((uint32_t)hdr[0x19] << 8) |
+                               ((uint32_t)hdr[0x1a] << 16) |
+                               ((uint32_t)hdr[0x1b] << 24);
+            uint32_t pnum = (hdr[0x18] >> 4) & 0xf;
+            uint32_t pseq = hdr[0x18] & 0xf;
+
+            if (!sent_num && pnum > 0) {
+                ioctl(fd, 0x4004a00eu, pnum);
+                printf("wmt_init: SET_PATCH_NUM=%u\n", pnum);
+                sent_num = 1;
+            }
+            memset(&pinfo, 0, sizeof(pinfo));
+            pinfo.dowloadSeq = pseq;
+            pinfo.add_len = add_len;
+            snprintf(pinfo.name, sizeof(pinfo.name), "%s", ent->d_name);
+            if (ioctl(fd, 0x4004a00fu, &pinfo) < 0) {
+                perror("WMT_IOCTL_SET_PATCH_INFO");
+            } else {
+                printf("wmt_init: SET_PATCH_INFO seq=%u add_len=0x%08x name=%s OK\n",
+                       pinfo.dowloadSeq, pinfo.add_len, pinfo.name);
+            }
+        }
+        closedir(dir);
+    }
 
     if (ioctl(fd, WMT_IOCTL_SET_STP_MODE, stp_mode) < 0) {
         perror("WMT_IOCTL_SET_STP_MODE");
@@ -122,15 +148,6 @@ int main(int argc, char **argv) {
         if (n > 0) {
             printf("wmt_init: cmd(%zd): '%s'\n", n, buf);
             fflush(stdout);
-            if (strstr(buf, "srh_patch") || strstr(buf, "srh_rom_patch")) {
-                if (ioctl(fd, 0x4004a01fu, &rinfo) < 0) {
-                    perror("WMT_IOCTL_SET_ROM_PATCH_INFO");
-                } else {
-                    printf("wmt_init: SET_ROM_PATCH_INFO(%u, %s) OK\n", rinfo.type, rinfo.name);
-                }
-                ioctl(fd, 0x4004a00eu, 1);
-                fflush(stdout);
-            }
             write(fd, "ok", 2);
         } else {
             usleep(50000);
