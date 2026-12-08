@@ -7,7 +7,7 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
 mkdir -p /dev/pts /tmp /sysroot
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 
-# Wait for system partition (/dev/mmcblk0p29)
+# Wait for system (/dev/mmcblk0p29) and vendor (/dev/mmcblk0p28) partitions
 i=0
 while [ ! -b /dev/mmcblk0p29 ] && [ $i -lt 40 ]; do
     mdev -s
@@ -17,7 +17,7 @@ done
 
 if mount -o ro /dev/mmcblk0p29 /sysroot; then
     # 1. Stage writable /sbin overlay on tmpfs inside /sysroot/sbin
-    mkdir -p /tmp/s /tmp/i
+    mkdir -p /tmp/s /tmp/i /tmp/v
     cp -a /sysroot/sbin/* /tmp/s/
     mount -t tmpfs tmpfs /sysroot/sbin
     cp -a /tmp/s/* /sysroot/sbin/
@@ -35,14 +35,24 @@ exec /sbin/apacheos-ui
 UISH
     chmod 755 /sysroot/sbin/apacheos-ui /sysroot/sbin/busybox /sysroot/sbin/apacheos-net.sh /sysroot/sbin/apacheos-ui.sh
 
-    # 2. Override prop.default (stored inside /sysroot/sbin tmpfs so switch_root won't delete it)
+    # 2. Extract and patch /vendor/etc/fstab.mt6739 (strip ,verify and ,recoveryonly)
+    if mount -o ro /dev/mmcblk0p28 /tmp/v 2>/dev/null; then
+        if [ -f /tmp/v/etc/fstab.mt6739 ]; then
+            cp /tmp/v/etc/fstab.mt6739 /sysroot/sbin/.fstab.mt6739
+            sed -i 's/,verify//g; s/,recoveryonly//g' /sysroot/sbin/.fstab.mt6739
+            chmod 644 /sysroot/sbin/.fstab.mt6739
+        fi
+        umount /tmp/v 2>/dev/null || true
+    fi
+
+    # 3. Override prop.default (stored inside /sysroot/sbin tmpfs so switch_root won't delete it)
     if [ -f /sysroot/system/etc/prop.default ]; then
         cp /sysroot/system/etc/prop.default /sysroot/sbin/.prop.default
-        sed -i 's/ro.adb.secure=1/ro.adb.secure=0/g; s/ro.debuggable=0/ro.debuggable=1/g; s/ro.secure=1/ro.secure=0/g' /sysroot/sbin/.prop.default
+        sed -i 's/ro.adb.secure=1/ro.adb.secure=0/g; s/ro.debuggable=0/ro.debuggable=1/g; s/ro.secure=1/ro.secure=0/g; s/persist.sys.usb.config=none/persist.sys.usb.config=adb/g' /sysroot/sbin/.prop.default
         mount --bind /sysroot/sbin/.prop.default /sysroot/system/etc/prop.default
     fi
 
-    # 3. Stage writable /system/etc/init overlay on tmpfs inside /sysroot/system/etc/init
+    # 4. Stage writable /system/etc/init overlay on tmpfs inside /sysroot/system/etc/init
     cp -a /sysroot/system/etc/init/* /tmp/i/
     mount -t tmpfs tmpfs /sysroot/system/etc/init
     cp -a /tmp/i/* /sysroot/system/etc/init/
@@ -52,7 +62,7 @@ UISH
         echo "    disabled" >> /sysroot/system/etc/init/surfaceflinger.rc
     fi
 
-    # Inject ApacheOS headless services
+    # Inject ApacheOS headless services & early-fs fstab bind-mount
     cat << 'EOF' > /sysroot/system/etc/init/apacheos.rc
 service apacheos_ui /sbin/busybox sh /sbin/apacheos-ui.sh
     class core
@@ -66,6 +76,9 @@ service apacheos_net /sbin/busybox sh /sbin/apacheos-net.sh
     group root
     seclabel u:r:init:s0
     oneshot
+
+on early-fs
+    exec u:r:init:s0 root root -- /sbin/busybox mount --bind /sbin/.fstab.mt6739 /vendor/etc/fstab.mt6739
 
 on boot
     stop surfaceflinger
@@ -87,7 +100,7 @@ EOF
     chmod 644 /sysroot/system/etc/init/apacheos.rc
 
     # Clean up temporary staging in initramfs and switch_root to Android /init
-    rm -rf /tmp/s /tmp/i
+    rm -rf /tmp/s /tmp/i /tmp/v
     umount /dev/pts 2>/dev/null || true
     umount /dev 2>/dev/null || true
     umount /sys 2>/dev/null || true
