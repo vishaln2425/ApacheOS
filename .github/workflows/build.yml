@@ -18,7 +18,7 @@ jobs:
           sudo apt-get install -y \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
             bc bison flex libssl-dev libelf-dev dwarves \
-            cpio gzip wget curl python3 unzip file git make qemu-user-binfmt
+            cpio gzip wget curl python3 unzip file git make qemu-user-binfmt e2fsprogs
 
       - name: Build static ApacheOS Infotainment UI
         run: |
@@ -167,11 +167,31 @@ jobs:
           ls -lh build/apacheos-boot.img
           test $(stat -c%s build/apacheos-boot.img) -le 16777216
 
+      - name: Build external OpenAuto + AASDK system partition (apacheos-system.img)
+        run: |
+          mkdir -p build/system-rootfs
+          tar -xzf alpine.tar.gz -C build/system-rootfs
+          cp /etc/resolv.conf build/system-rootfs/etc/resolv.conf
+          mkdir -p build/system-rootfs/src
+          cp tools/openauto/patch_aasdk_openauto.py tools/openauto/build_openauto_rootfs.sh build/system-rootfs/src/
+          chmod +x build/system-rootfs/src/build_openauto_rootfs.sh
+          sudo chroot build/system-rootfs /bin/sh /src/build_openauto_rootfs.sh
+          file build/system-rootfs/usr/local/bin/autoapp | grep -E "ELF 32-bit.*ARM"
+          sudo mkdir -p build/system-rootfs/usr/local/bin build/system-rootfs/root/.openauto/config
+          sudo cp tools/openauto/launch-openauto.sh build/system-rootfs/usr/local/bin/launch-openauto.sh
+          sudo chmod +x build/system-rootfs/usr/local/bin/launch-openauto.sh
+          sudo cp tools/openauto/openauto.ini build/system-rootfs/root/.openauto/config/openauto.ini
+          SYS_MB=$(sudo du -sm build/system-rootfs | awk '{print $1 + 64}')
+          echo "Packing apacheos-system.img (${SYS_MB}M ext4)..."
+          sudo mke2fs -t ext4 -d build/system-rootfs -L apacheos-sys -m 0 build/apacheos-system.img "${SYS_MB}M"
+          ls -lh build/apacheos-system.img
+
       - name: Upload ApacheOS Boot Image
         uses: actions/upload-artifact@v4
         with:
           name: apacheos-boot-img
           path: |
             build/apacheos-boot.img
+            build/apacheos-system.img
             build/boot/stock_recovery.img
             build/boot/stock_boot.img

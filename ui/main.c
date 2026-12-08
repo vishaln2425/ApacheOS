@@ -57,6 +57,8 @@
 #define COL_CARD_BORDER  0xFF1E4C88
 
 static volatile int running = 1;
+static int launch_openauto = 0;
+static int openauto_available = 0;
 static uint32_t backbuf[W * H];
 static uint32_t blurtmp[W * H];
 
@@ -1078,7 +1080,10 @@ static void render_media(void) {
 static void render_apps(void) {
     draw_idrive_3d_card(80, 62, 864, 438, 24, 0xFF0C172B, 0xFF070E1B, 232, COL_BMW_SKY, 2);
     draw_text_sz(116, 86, "BMW iDRIVE X APPLICATIONS", COL_WHITE, 22.0f);
-    const char *app_names[6] = {"Google Maps (AA)", "xDrive Gauges", "Spotify Media", "Vehicle Status", "System Setup", "Cruise Demo"};
+    const char *app_names[6] = {
+        openauto_available ? "OpenAuto (AA)" : "Google Maps (AA)",
+        "xDrive Gauges", "Spotify Media", "Vehicle Status", "System Setup", "Cruise Demo"
+    };
     const int targets[6] = {VIEW_HOME, VIEW_SPORT, VIEW_MEDIA, VIEW_VEHICLE, VIEW_SYSTEM, -1};
     for (int i = 0; i < 6; i++) {
         int col = i % 3, row = i / 3;
@@ -1086,8 +1091,17 @@ static void render_apps(void) {
         draw_idrive_3d_card(ax, ay, 240, 140, 18, 0xFF142A4F, 0xFF0B1933, 225, COL_BMW_SKY, 1);
         draw_text_centered(ax + 120, ay + 58, app_names[i], COL_WHITE, 18.0f);
         if (hit_box(ax, ay, 240, 140)) {
-            if (targets[i] >= 0) current_view = targets[i];
-            else { map_cruise = !map_cruise; current_view = VIEW_HOME; }
+            if (i == 0 && openauto_available) {
+                FILE *f = fopen("/tmp/launch_openauto", "w");
+                if (f) { fputs("1\n", f); fclose(f); }
+                launch_openauto = 1;
+                running = 0;
+            } else if (targets[i] >= 0) {
+                current_view = targets[i];
+            } else {
+                map_cruise = !map_cruise;
+                current_view = VIEW_HOME;
+            }
         }
     }
 }
@@ -1158,6 +1172,7 @@ int main(void) {
     init_inputs();
     init_font();
     init_aa_ipc();
+    openauto_available = (access("/mnt/openauto/usr/local/bin/autoapp", X_OK) == 0);
     write_brightness(225);
 
     int aa_poll_div = 0;
@@ -1217,7 +1232,16 @@ int main(void) {
             else if (current_view == VIEW_VEHICLE) render_vehicle(bat_pct, volt_uv / 1000, curr_ua / 1000, temp_d / 10.0f, uptime_s, free_mb, total_mb);
             else render_system();
 
-            if (aa_live) {
+            if (openauto_available) {
+                draw_frosted_card(748, 14, 124, 34, 17, 0xFF0A2A42, 0xFF071A2E, 225, COL_BMW_SKY, 0);
+                draw_text_centered(810, 24, "OPENAUTO", COL_BMW_GLOW, 13.0f);
+                if (hit_box(748, 14, 124, 34)) {
+                    FILE *f = fopen("/tmp/launch_openauto", "w");
+                    if (f) { fputs("1\n", f); fclose(f); }
+                    launch_openauto = 1;
+                    running = 0;
+                }
+            } else if (aa_live) {
                 draw_frosted_card(748, 14, 124, 34, 17, 0xFF0A2A42, 0xFF071A2E, 225, COL_BMW_SKY, 0);
                 draw_text_centered(810, 24, "AA FULL", COL_BMW_GLOW, 13.0f);
                 if (hit_box(748, 14, 124, 34)) aa_fullscreen = 1;
@@ -1230,8 +1254,10 @@ int main(void) {
     }
 
 #ifndef __APPLE__
+    if (touch_fd >= 0) close(touch_fd);
+    if (kpd_fd >= 0 && kpd_fd != touch_fd) close(kpd_fd);
     if (fb_mem && fb_mem != MAP_FAILED) munmap(fb_mem, fb_size);
     if (fb_fd >= 0) close(fb_fd);
 #endif
-    return 0;
+    return launch_openauto ? 42 : 0;
 }

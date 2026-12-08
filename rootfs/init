@@ -57,13 +57,41 @@ if command -v dropbear >/dev/null 2>&1; then
 fi
 telnetd -l /bin/sh -b 172.16.42.1:23 >/dev/null 2>&1 &
 
-# 6. Launch Android Auto receiver (TCP :5277 -> /tmp/aa_frame)
-if [ -x /usr/bin/aa_receiver ]; then
+# 6. Mount external OpenAuto + AASDK system partition (/dev/mmcblk0p29) if present
+OPENAUTO_READY=0
+i=0
+while [ ! -b /dev/mmcblk0p29 ] && [ "$i" -lt 15 ]; do
+    sleep 0.2
+    i=$((i + 1))
+done
+if [ -b /dev/mmcblk0p29 ]; then
+    mkdir -p /mnt/openauto
+    if mount -t ext4 -o rw,noatime /dev/mmcblk0p29 /mnt/openauto 2>/dev/null || \
+       mount -t ext4 -o ro /dev/mmcblk0p29 /mnt/openauto 2>/dev/null; then
+        if [ -x /mnt/openauto/usr/local/bin/autoapp ]; then
+            for d in dev dev/pts proc sys tmp run; do
+                mkdir -p "/mnt/openauto/$d"
+                mount --bind "/$d" "/mnt/openauto/$d" 2>/dev/null || true
+            done
+            OPENAUTO_READY=1
+            echo "ApacheOS: OpenAuto + AASDK mounted at /mnt/openauto" > /dev/kmsg 2>/dev/null || true
+        fi
+    fi
+fi
+
+# 7. Fallback Android Auto receiver (only when external OpenAuto partition is absent)
+if [ "$OPENAUTO_READY" -eq 0 ] && [ -x /usr/bin/aa_receiver ]; then
     (while true; do /usr/bin/aa_receiver >/var/log/aa_receiver.log 2>&1; sleep 1; done) &
 fi
 
-# 7. Launch ApacheOS BMW iDrive X Infotainment UI
+# 8. Launch ApacheOS BMW iDrive X Infotainment UI (switches to OpenAuto on exit code 42)
 while true; do
+    rm -f /tmp/launch_openauto
     /usr/bin/apacheos-ui >/var/log/apacheos-ui.log 2>&1
+    UI_RC=$?
+    if [ "$OPENAUTO_READY" -eq 1 ] && { [ "$UI_RC" -eq 42 ] || [ -f /tmp/launch_openauto ]; }; then
+        rm -f /tmp/launch_openauto
+        chroot /mnt/openauto /usr/local/bin/launch-openauto.sh >/var/log/openauto.log 2>&1 || true
+    fi
     sleep 1
 done
