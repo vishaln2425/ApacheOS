@@ -26,7 +26,13 @@ def patch_tree(root: pathlib.Path) -> None:
         for p in root.rglob(ext):
             if any(part in (".git", "build") for part in p.parts):
                 continue
-            ensure_headers(p, common_headers)
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            extra = list(common_headers)
+            if "boost::noncopyable" in text:
+                extra.append("<boost/noncopyable.hpp>")
+            if "boost::asio" in text:
+                extra.append("<boost/asio.hpp>")
+            ensure_headers(p, extra)
 
     # Fix Boost.Asio deprecated/removed io_service or strand issues if present
     for p in root.rglob("*.cpp"):
