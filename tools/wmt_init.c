@@ -1,0 +1,86 @@
+/*
+ * Minimal native Linux WMT initializer for MediaTek MT6739/MT8765 (TB-7305X)
+ * Replaces Android Bionic wmt_loader + wmt_launcher with zero Android dependencies.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/ioctl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#define WMT_IOC_MAGIC 0xa0
+#define WMT_IOCTL_SET_PATCH_NAME      _IOW(WMT_IOC_MAGIC, 4, char*)
+#define WMT_IOCTL_SET_STP_MODE        _IOW(WMT_IOC_MAGIC, 5, int)
+#define WMT_IOCTL_FUNC_ONOFF_CTRL     _IOW(WMT_IOC_MAGIC, 6, int)
+#define WMT_IOCTL_LPBK_POWER_CTRL     _IOW(WMT_IOC_MAGIC, 7, int)
+#define WMT_IOCTL_WMT_QUERY_CHIPID    _IOR(WMT_IOC_MAGIC, 12, int)
+#define WMT_IOCTL_WMT_TELL_CHIPID     _IOW(WMT_IOC_MAGIC, 13, int)
+#define WMT_IOCTL_SET_PATCH_INFO      _IOW(WMT_IOC_MAGIC, 14, void*)
+
+/* /dev/wmtdetect ioctls */
+#define WMT_DETECT_IOC_MAGIC 'W'
+#define COMBO_IOCTL_GET_SOC_CHIP_ID   _IOR(WMT_DETECT_IOC_MAGIC, 3, int)
+#define COMBO_IOCTL_SET_CHIP_ID       _IOW(WMT_DETECT_IOC_MAGIC, 4, int)
+#define COMBO_IOCTL_WMT_INIT          _IOW(WMT_DETECT_IOC_MAGIC, 6, int)
+
+int main(int argc, char **argv) {
+    const char *patch_path = (argc > 1) ? argv[1] : "/vendor/firmware/ROMv2_lm_patch_1_1_hdr.bin";
+    int stp_mode = (argc > 2) ? atoi(argv[2]) : 0x33; /* BTIF full + FM */
+
+    /* 1. Trigger WMT SOC detection if /dev/stpwmt doesn't exist yet */
+    if (access("/dev/stpwmt", F_OK) != 0) {
+        int dfd = open("/dev/wmtdetect", O_RDWR);
+        if (dfd >= 0) {
+            int chip = 0x6739;
+            ioctl(dfd, COMBO_IOCTL_GET_SOC_CHIP_ID, &chip);
+            printf("wmt_init: detected SOC chip 0x%x\n", chip);
+            ioctl(dfd, COMBO_IOCTL_SET_CHIP_ID, chip);
+            ioctl(dfd, COMBO_IOCTL_WMT_INIT, chip);
+            close(dfd);
+            sleep(1);
+        } else {
+            perror("open /dev/wmtdetect");
+        }
+    }
+
+    /* 2. Open /dev/stpwmt and configure STP mode + patch path */
+    int fd = open("/dev/stpwmt", O_RDWR | O_NOCTTY);
+    if (fd < 0) {
+        perror("open /dev/stpwmt");
+        return 1;
+    }
+
+    int chipid = 0;
+    if (ioctl(fd, WMT_IOCTL_WMT_QUERY_CHIPID, &chipid) == 0) {
+        printf("wmt_init: stpwmt chipid=0x%x\n", chipid);
+    }
+
+    if (ioctl(fd, WMT_IOCTL_SET_STP_MODE, stp_mode) < 0) {
+        perror("WMT_IOCTL_SET_STP_MODE");
+    } else {
+        printf("wmt_init: SET_STP_MODE=0x%x OK\n", stp_mode);
+    }
+
+    char pbuf[256];
+    memset(pbuf, 0, sizeof(pbuf));
+    snprintf(pbuf, sizeof(pbuf), "%s", patch_path);
+    if (ioctl(fd, WMT_IOCTL_SET_PATCH_NAME, pbuf) < 0) {
+        perror("WMT_IOCTL_SET_PATCH_NAME");
+    } else {
+        printf("wmt_init: SET_PATCH_NAME=%s OK\n", pbuf);
+    }
+
+    /* Keep /dev/stpwmt open & service kernel events */
+    uint8_t buf[512];
+    while (1) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) {
+            sleep(1);
+        }
+    }
+    return 0;
+}

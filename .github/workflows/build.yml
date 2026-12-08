@@ -25,6 +25,8 @@ jobs:
           cd ui
           make CC=arm-linux-gnueabihf-gcc
           file apacheos-ui | grep -E "ELF 32-bit.*ARM"
+          cd ..
+          arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static -o build/wmt_init tools/wmt_init.c
 
       - name: Download Alpine Linux armv7 minirootfs
         run: |
@@ -36,6 +38,8 @@ jobs:
         run: |
           cp ui/apacheos-ui build/rootfs/usr/bin/apacheos-ui
           chmod +x build/rootfs/usr/bin/apacheos-ui
+          cp build/wmt_init build/rootfs/usr/bin/wmt_init
+          chmod +x build/rootfs/usr/bin/wmt_init
           cp rootfs/init build/rootfs/init
           chmod +x build/rootfs/init
           mkdir -p build/rootfs/etc
