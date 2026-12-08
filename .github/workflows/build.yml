@@ -88,7 +88,6 @@ jobs:
           # Fix arch/arm/Makefile and .S #alloc for modern GCC 13/binutils 2.42
           sed -i 's/\$(call cc-option,-march=armv7-a,-march=armv5t -Wa\$(comma)-march=armv7-a)/-march=armv7-a/g' arch/arm/Makefile
           grep -rl "#alloc" arch/arm/ | xargs -r sed -i 's/, #alloc, #execinstr/, "ax"/g; s/, #alloc/, "a"/g'
-          sed -i 's/ -Werror\b/ -Wno-error/g' Makefile kernel/Makefile drivers/misc/mediatek/Makefile 2>/dev/null || true
           # Bypass skip_initramfs so bootloader cannot force Android system-as-root over our initramfs
           python3 - << 'EOF'
           with open("init/initramfs.c", "r") as f:
@@ -107,7 +106,7 @@ jobs:
           ./scripts/config --enable CONFIG_USB_CONFIGFS_ECM
           ./scripts/config --disable CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
           make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" olddefconfig
-          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error" zImage
+          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error -Wno-error=stringop-overflow -Wno-error=array-bounds" zImage
           cat arch/arm/boot/zImage ../boot/stock.dtb > ../boot/zImage-dtb
           ls -lh ../boot/zImage-dtb
 
