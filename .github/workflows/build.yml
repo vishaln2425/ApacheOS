@@ -79,7 +79,7 @@ jobs:
           ls -la build/unpacked/
           file build/unpacked/kernel
 
-      - name: Build apacheos-boot.img
+      - name: Build apacheos-boot.img and apacheos-recovery.img
         run: |
           python3 build/mkbootimg-repo/mkbootimg.py \
             --kernel build/unpacked/kernel \
@@ -95,8 +95,23 @@ jobs:
             --os_version 9.0.0 \
             --os_patch_level 2023-01 \
             -o build/apacheos-boot.img
-          file build/apacheos-boot.img
-          ls -lh build/apacheos-boot.img
+          python3 build/mkbootimg-repo/mkbootimg.py \
+            --kernel build/unpacked/kernel \
+            --ramdisk build/initramfs.cpio.gz \
+            --recovery_dtbo build/unpacked/recovery_dtbo \
+            --cmdline "bootopt=64S3,32S1,32S1 buildvariant=user veritykeyid=id:7e4333f9bba00adfe0ede979e28ed1920492b40f" \
+            --base 0x40000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x05000000 \
+            --second_offset 0x00f00000 \
+            --tags_offset 0x04000000 \
+            --pagesize 2048 \
+            --header_version 1 \
+            --os_version 9.0.0 \
+            --os_patch_level 2023-01 \
+            -o build/apacheos-recovery.img
+          file build/apacheos-boot.img build/apacheos-recovery.img
+          ls -lh build/apacheos-boot.img build/apacheos-recovery.img
 
       - name: Upload ApacheOS Boot Image
         uses: actions/upload-artifact@v4
@@ -104,5 +119,6 @@ jobs:
           name: apacheos-boot-img
           path: |
             build/apacheos-boot.img
+            build/apacheos-recovery.img
             build/boot/stock_recovery.img
             build/boot/stock_boot.img

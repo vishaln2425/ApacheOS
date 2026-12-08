@@ -25,7 +25,7 @@ mdev -s
 echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null || true
 echo 200 > /sys/class/leds/lcd-backlight/brightness 2>/dev/null || true
 
-# 4. USB RNDIS Gadget Networking (172.16.42.1) for SSH debugging
+# 4. USB Gadget: CDC-ACM Serial (/dev/ttyGS0 -> macOS /dev/cu.usbmodem*) + RNDIS
 mount -t configfs none /sys/kernel/config 2>/dev/null || true
 if [ -d /sys/kernel/config/usb_gadget ]; then
     G=/sys/kernel/config/usb_gadget/g1
@@ -37,8 +37,10 @@ if [ -d /sys/kernel/config/usb_gadget ]; then
     echo "ApacheOS" > "$G/strings/0x409/manufacturer"
     echo "Lenovo Tab M7 Cockpit" > "$G/strings/0x409/product"
     mkdir -p "$G/configs/c.1/strings/0x409"
-    echo "RNDIS" > "$G/configs/c.1/strings/0x409/configuration"
+    echo "ACM+RNDIS" > "$G/configs/c.1/strings/0x409/configuration"
+    mkdir -p "$G/functions/acm.usb0"
     mkdir -p "$G/functions/rndis.usb0"
+    ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/"
     ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/"
     UDC=$(ls /sys/class/udc | head -n1)
     [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>/dev/null || true
@@ -46,7 +48,9 @@ if [ -d /sys/kernel/config/usb_gadget ]; then
     ip addr add 172.16.42.1/24 dev usb0 2>/dev/null || ifconfig usb0 172.16.42.1 netmask 255.255.255.0 2>/dev/null || true
 fi
 
-# 5. Start SSH (dropbear) if present, plus telnetd fallback on USB
+# 5. Start interactive shell on USB CDC-ACM serial (/dev/ttyGS0) + SSH/Telnet
+mdev -s
+[ -e /dev/ttyGS0 ] && (while true; do /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1; sleep 1; done) &
 if command -v dropbear >/dev/null 2>&1; then
     mkdir -p /etc/dropbear
     dropbear -R -B -p 22 >/var/log/dropbear.log 2>&1 &

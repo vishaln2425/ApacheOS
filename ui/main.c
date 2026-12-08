@@ -312,8 +312,11 @@ static void present_fb(void) {
             }
         }
     }
-    vinfo.activate = FB_ACTIVATE_VBL;
-    ioctl(fb_fd, FBIOPAN_DISPLAY, &vinfo);
+    vinfo.yoffset = 0;
+    vinfo.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+    if (ioctl(fb_fd, FBIOPAN_DISPLAY, &vinfo) < 0) {
+        ioctl(fb_fd, FBIOPUT_VSCREENINFO, &vinfo);
+    }
 }
 
 static void draw_header(int bat_pct, const char *bat_status, float temp_c) {
