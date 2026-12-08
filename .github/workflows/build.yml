@@ -107,6 +107,7 @@ jobs:
           ./scripts/config --disable CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
           ./scripts/config --disable CONFIG_MTK_ECCCI_DRIVER
           ./scripts/config --disable CONFIG_MTK_CCCI_DEVICES
+          ./scripts/config --disable CONFIG_MTK_CONN_MD
           ./scripts/config --set-str CONFIG_CUSTOM_KERNEL_IMGSENSOR ""
           ./scripts/config --disable CONFIG_MTK_IMGSENSOR
           MTK_INCS=$(find drivers/misc/mediatek drivers/mmc/host/mediatek drivers/power/mediatek -type d \( -name "mt6739" -o -name "spm_v4" -o -name "ComboA" -o -name "v3" -o -name "mt6357" -o -name "inc" -o -name "battery" -o -name "charger" -o -name "mt-plat" \) -not -path "*mt6358*" -not -path "*mt6355*" -not -path "*mt6356*" -not -path "*mt6757*" -not -path "*mt6763*" -not -path "*mt6771*" -not -path "*mt8167*" -not -path "*ppm_v1*" -not -path "*ppm_v2*" -not -path "*spm_v2*" -not -path "*spm_v3*" -not -path "*cmdq/v2*" -printf "-I$(pwd)/%p ")
