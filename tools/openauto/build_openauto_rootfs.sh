@@ -50,7 +50,7 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/usr/local \
       -DCMAKE_CXX_STANDARD=17 \
       -DCMAKE_CXX_STANDARD_REQUIRED=ON \
-      -DCMAKE_CXX_FLAGS="-std=c++17" \
+      -DCMAKE_CXX_FLAGS="-std=c++17 -fpermissive" \
       ..
 make -j"$(nproc)"
 make install || true
@@ -69,7 +69,7 @@ cmake -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_PREFIX_PATH=/usr/local \
       -DCMAKE_CXX_STANDARD=17 \
       -DCMAKE_CXX_STANDARD_REQUIRED=ON \
-      -DCMAKE_CXX_FLAGS="-std=c++17" \
+      -DCMAKE_CXX_FLAGS="-std=c++17 -fpermissive" \
       -DNOPI=ON \
       -DAASDK_INCLUDE_DIRS=/usr/local/include \
       -DAASDK_LIBRARIES=/usr/local/lib/libaasdk.so \
