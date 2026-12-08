@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
     if (dir) {
         struct dirent *ent;
         while ((ent = readdir(dir)) != NULL) {
-            if (!strstr(ent->d_name, "_patch")) continue;
+            if (!strstr(ent->d_name, "ROMv2_lm_patch")) continue;
             char full[512];
             snprintf(full, sizeof(full), "%s/%s", fw_dir, ent->d_name);
             int pfd = open(full, O_RDONLY);
@@ -137,7 +137,11 @@ int main(int argc, char **argv) {
     } else {
         printf("wmt_init: SET_STP_MODE=0x%x OK\n", stp_mode);
     }
-    ioctl(fd, 0x4004a00du, 0);
+    if (ioctl(fd, 0x4004a00du, 0x6739) < 0) {
+        perror("WMT_IOCTL_WMT_TELL_CHIPID");
+    } else {
+        printf("wmt_init: TELL_CHIPID=0x6739 OK\n");
+    }
     fflush(stdout);
 
     /* Keep /dev/stpwmt open & service kernel events */
