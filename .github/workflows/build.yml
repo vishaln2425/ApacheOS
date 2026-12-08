@@ -18,7 +18,7 @@ jobs:
           sudo apt-get install -y \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
             bc bison flex libssl-dev libelf-dev dwarves \
-            cpio gzip wget curl python3 unzip file git make
+            cpio gzip wget curl python3 unzip file git make qemu-user-static
 
       - name: Build static ApacheOS Infotainment UI
         run: |
@@ -41,8 +41,21 @@ jobs:
 
       - name: Assemble ApacheOS initramfs
         run: |
+          cp /usr/bin/qemu-arm-static build/rootfs/usr/bin/
+          cp /etc/resolv.conf build/rootfs/etc/resolv.conf
+          mkdir -p build/rootfs/src
+          cp tools/aa_receiver.c tools/aa_shm.h build/rootfs/src/
+          sudo chroot build/rootfs /bin/sh -c "
+            apk update &&
+            apk add --no-cache gcc musl-dev pkgconf ffmpeg-dev openssl-dev &&
+            gcc -O2 -Wall -I/src /src/aa_receiver.c \$(pkg-config --cflags --libs libavcodec libswscale libavutil openssl) -o /usr/bin/aa_receiver &&
+            apk del gcc musl-dev pkgconf ffmpeg-dev openssl-dev &&
+            apk add --no-cache ffmpeg-libavcodec ffmpeg-libswscale ffmpeg-libavutil libssl3 libcrypto3 &&
+            rm -rf /var/cache/apk/* /src /usr/bin/qemu-arm-static
+          "
+          file build/rootfs/usr/bin/aa_receiver | grep -E "ELF 32-bit.*ARM"
           cp ui/apacheos-ui build/rootfs/usr/bin/apacheos-ui
-          chmod +x build/rootfs/usr/bin/apacheos-ui
+          chmod +x build/rootfs/usr/bin/apacheos-ui build/rootfs/usr/bin/aa_receiver
           cp build/wmt_init build/rootfs/usr/bin/wmt_init
           chmod +x build/rootfs/usr/bin/wmt_init
           cp rootfs/init build/rootfs/init

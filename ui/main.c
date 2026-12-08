@@ -8,14 +8,17 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #ifndef __APPLE__
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/reboot.h>
 #include <sys/sysinfo.h>
 #endif
+#include "../tools/aa_shm.h"
 #include <math.h>
 #include <signal.h>
 #include <stdint.h>
@@ -79,6 +82,39 @@ static int touch_just_pressed = 0;
 static int prev_touch_down = 0;
 static int prev_touch_x = 0, prev_touch_y = 0;
 static int touch_x = 0, touch_y = 0;
+
+/* Android Auto live H.264 shared frame + touch socket */
+static aa_shm_t *aa_shm = NULL;
+static int aa_sock = -1;
+static struct sockaddr_un aa_sock_addr;
+static int aa_fullscreen = 0;
+
+static void init_aa_ipc(void) {
+    if (!aa_shm) {
+        int sfd = open(AA_SHM_PATH, O_RDONLY);
+        if (sfd >= 0) {
+            void *p = mmap(NULL, sizeof(aa_shm_t), PROT_READ, MAP_SHARED, sfd, 0);
+            close(sfd);
+            if (p != MAP_FAILED) aa_shm = (aa_shm_t *)p;
+        }
+    }
+    if (aa_sock < 0) {
+        aa_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (aa_sock >= 0) {
+            memset(&aa_sock_addr, 0, sizeof(aa_sock_addr));
+            aa_sock_addr.sun_family = AF_UNIX;
+            snprintf(aa_sock_addr.sun_path, sizeof(aa_sock_addr.sun_path), "%s", AA_CTRL_SOCK);
+        }
+    }
+}
+
+static void aa_send_touch(uint8_t type, int x, int y) {
+    if (aa_sock < 0) return;
+    aa_touch_pkt_t pkt = { .type = type, .pad = {0,0,0},
+                           .x = (uint32_t)(x < 0 ? 0 : (x >= W ? W - 1 : x)),
+                           .y = (uint32_t)(y < 0 ? 0 : (y >= H ? H - 1 : y)) };
+    sendto(aa_sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&aa_sock_addr, sizeof(aa_sock_addr));
+}
 
 /* Views */
 enum {
@@ -601,6 +637,12 @@ static void draw_3d_building(float wx, float wy, float bw, float bd, float bh) {
 }
 
 static void render_idrive_x_map(void) {
+    /* If Android Auto H.264 projection is active, blit live 1024x600 BGRA frame */
+    if (aa_shm && aa_shm->magic == AA_SHM_MAGIC && aa_shm->active == 1) {
+        memcpy(backbuf, aa_shm->pixels, (size_t)W * H * sizeof(uint32_t));
+        return;
+    }
+
     /* Deep Mediterranean sea on left + dark slate terrain on right */
     for (int y = 0; y < H; y++) {
         float fy = (float)y / (float)H;
@@ -1115,9 +1157,12 @@ int main(void) {
     if (init_fb() < 0) return 1;
     init_inputs();
     init_font();
+    init_aa_ipc();
     write_brightness(225);
 
+    int aa_poll_div = 0;
     while (running) {
+        if (!aa_shm && (++aa_poll_div % 30) == 0) init_aa_ipc();
         poll_inputs();
         anim_phase += 0.033f;
         if (map_cruise) map_cam_y -= 1.2f;
@@ -1148,17 +1193,38 @@ int main(void) {
         long uptime_s = si.uptime;
 #endif
 
+        int aa_live = (aa_shm && aa_shm->magic == AA_SHM_MAGIC && aa_shm->active == 1);
         render_idrive_x_map();
-        draw_top_status(bat_pct, temp_d / 10.0f);
 
-        if (current_view == VIEW_HOME) render_home(bat_pct, free_mb, total_mb);
-        else if (current_view == VIEW_SPORT) render_sport(temp_d / 10.0f);
-        else if (current_view == VIEW_MEDIA) render_media();
-        else if (current_view == VIEW_APPS) render_apps();
-        else if (current_view == VIEW_VEHICLE) render_vehicle(bat_pct, volt_uv / 1000, curr_ua / 1000, temp_d / 10.0f, uptime_s, free_mb, total_mb);
-        else render_system();
+        if (aa_live && aa_fullscreen) {
+            /* Fullscreen Android Auto with floating BMW return pill */
+            if (hit_box(884, 14, 126, 36)) {
+                aa_fullscreen = 0;
+            } else {
+                if (touch_just_pressed) aa_send_touch(0, touch_x, touch_y);
+                else if (touch_down && (touch_x != prev_touch_x || touch_y != prev_touch_y)) aa_send_touch(2, touch_x, touch_y);
+                else if (!touch_down && prev_touch_down) aa_send_touch(1, touch_x, touch_y);
+            }
+            draw_frosted_card(884, 14, 126, 36, 18, 0xFF0A1D42, 0xFF06122B, 220, COL_BMW_SKY, 0);
+            draw_text_centered(947, 25, "BMW iDrive", COL_WHITE, 13.5f);
+        } else {
+            draw_top_status(bat_pct, temp_d / 10.0f);
 
-        draw_bottom_dock();
+            if (current_view == VIEW_HOME) render_home(bat_pct, free_mb, total_mb);
+            else if (current_view == VIEW_SPORT) render_sport(temp_d / 10.0f);
+            else if (current_view == VIEW_MEDIA) render_media();
+            else if (current_view == VIEW_APPS) render_apps();
+            else if (current_view == VIEW_VEHICLE) render_vehicle(bat_pct, volt_uv / 1000, curr_ua / 1000, temp_d / 10.0f, uptime_s, free_mb, total_mb);
+            else render_system();
+
+            if (aa_live) {
+                draw_frosted_card(748, 14, 124, 34, 17, 0xFF0A2A42, 0xFF071A2E, 225, COL_BMW_SKY, 0);
+                draw_text_centered(810, 24, "AA FULL", COL_BMW_GLOW, 13.0f);
+                if (hit_box(748, 14, 124, 34)) aa_fullscreen = 1;
+            }
+
+            draw_bottom_dock();
+        }
         present_fb();
         usleep(33000);
     }
