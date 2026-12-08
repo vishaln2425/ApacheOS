@@ -84,13 +84,14 @@ int main(int argc, char **argv) {
 
     struct {
         uint32_t dowloadSeq;
-        char name[256];
         uint32_t add_len;
+        char name[256];
     } pinfo;
     memset(&pinfo, 0, sizeof(pinfo));
     pinfo.dowloadSeq = 1;
-    snprintf(pinfo.name, sizeof(pinfo.name), "%s", patch_path);
     pinfo.add_len = 0;
+    const char *base = strrchr(patch_path, '/');
+    snprintf(pinfo.name, sizeof(pinfo.name), "%s", base ? base + 1 : patch_path);
 
     struct {
         uint32_t type;
