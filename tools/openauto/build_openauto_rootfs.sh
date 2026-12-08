@@ -14,7 +14,7 @@ apk add --no-cache \
     protobuf libusb openssl \
     qt5-qtbase qt5-qtmultimedia qt5-qtconnectivity \
     gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav \
-    rtaudio alsa-lib alsa-utils \
+    alsa-lib alsa-utils \
     eudev libinput ttf-dejavu \
     wpa_supplicant wireless-tools bluez dbus
 
@@ -23,10 +23,23 @@ apk add --no-cache --virtual .build-deps \
     git cmake make g++ gcc pkgconf python3 \
     boost1.84-dev protobuf-dev protoc libusb-dev openssl-dev \
     qt5-qtbase-dev qt5-qtmultimedia-dev qt5-qtconnectivity-dev \
-    rtaudio-dev alsa-lib-dev eudev-dev
+    alsa-lib-dev eudev-dev
 
 mkdir -p /src
 cd /src
+
+# 0. Build & install RtAudio 5.2.0 (ALSA backend, matches OpenAuto API)
+git clone --depth=1 --branch 5.2.0 https://github.com/thestk/rtaudio.git /src/rtaudio
+mkdir -p /src/rtaudio/build
+cd /src/rtaudio/build
+cmake -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DRTAUDIO_API_ALSA=ON \
+      -DRTAUDIO_BUILD_STATIC_LIBS=OFF \
+      -DBUILD_TESTING=OFF \
+      ..
+make -j"$(nproc)"
+make install
 
 # 1. Build & install AASDK
 git clone --depth=1 https://github.com/f1xpl/aasdk.git /src/aasdk
