@@ -54,6 +54,8 @@ def patch_tree(root: pathlib.Path) -> None:
                     r"static_cast<boost::asio::io_context&>(\1.context())",
                     text,
                 )
+            if "FIPS_mode_set(" in text:
+                text = re.sub(r"FIPS_mode_set\s*\([^)]*\)\s*;", "/* FIPS_mode_set removed in OpenSSL 3.0 */", text)
             if text != orig:
                 p.write_text(text, encoding="utf-8")
 
