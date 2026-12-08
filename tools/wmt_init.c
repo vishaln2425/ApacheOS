@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 #define WMT_IOC_MAGIC 0xa0
-#define WMT_IOCTL_SET_PATCH_NAME      _IOW(WMT_IOC_MAGIC, 4, char*)
+#define WMT_IOCTL_SET_PATCH_NAME      _IOW(WMT_IOC_MAGIC, 7, char*)
 #define WMT_IOCTL_SET_STP_MODE        _IOW(WMT_IOC_MAGIC, 5, int)
 #define WMT_IOCTL_FUNC_ONOFF_CTRL     _IOW(WMT_IOC_MAGIC, 6, int)
 #define WMT_IOCTL_LPBK_POWER_CTRL     _IOW(WMT_IOC_MAGIC, 7, int)
@@ -21,12 +21,12 @@
 #define WMT_IOCTL_WMT_TELL_CHIPID     _IOW(WMT_IOC_MAGIC, 13, int)
 #define WMT_IOCTL_SET_PATCH_INFO      _IOW(WMT_IOC_MAGIC, 14, void*)
 
-/* /dev/wmtdetect ioctls (observed from TB-7305X stock wmt_loader dmesg) */
-#define COMBO_IOCTL_GET_SOC_CHIP_ID   0x80048703u
-#define COMBO_IOCTL_SET_CHIP_ID       0x40048701u
-#define COMBO_IOCTL_EXT_CHIP_PWR_ON   0x80048706u
-#define COMBO_IOCTL_GET_CHIP_ID_EXIST 0x80048705u
-#define COMBO_IOCTL_WMT_INIT          0x80048704u
+/* /dev/wmtdetect ioctls ('w' = 0x77, observed from TB-7305X stock wmt_loader dmesg) */
+#define COMBO_IOCTL_GET_SOC_CHIP_ID   0x80047703u
+#define COMBO_IOCTL_SET_CHIP_ID       0x40047701u
+#define COMBO_IOCTL_EXT_CHIP_PWR_ON   0x80047706u
+#define COMBO_IOCTL_GET_CHIP_ID_EXIST 0x80047705u
+#define COMBO_IOCTL_WMT_INIT          0x80047704u
 
 int main(int argc, char **argv) {
     const char *patch_path = (argc > 1) ? argv[1] : "/vendor/firmware/ROMv2_lm_patch_1_1_hdr.bin";
