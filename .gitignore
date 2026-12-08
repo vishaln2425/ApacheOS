@@ -1,0 +1,6 @@
+build/
+tools/
+backup/
+*.img
+*.tar.gz
+*.cpio.gz
