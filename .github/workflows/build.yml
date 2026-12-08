@@ -175,7 +175,11 @@ jobs:
           mkdir -p build/system-rootfs/src
           cp tools/openauto/patch_aasdk_openauto.py tools/openauto/build_openauto_rootfs.sh build/system-rootfs/src/
           chmod +x build/system-rootfs/src/build_openauto_rootfs.sh
+          sudo mount --bind /dev build/system-rootfs/dev
+          sudo mount -t proc proc build/system-rootfs/proc
           sudo chroot build/system-rootfs /bin/sh /src/build_openauto_rootfs.sh
+          sudo umount build/system-rootfs/proc
+          sudo umount build/system-rootfs/dev
           file build/system-rootfs/usr/local/bin/autoapp | grep -E "ELF 32-bit.*ARM"
           sudo mkdir -p build/system-rootfs/usr/local/bin build/system-rootfs/root/.openauto/config
           sudo cp tools/openauto/launch-openauto.sh build/system-rootfs/usr/local/bin/launch-openauto.sh
