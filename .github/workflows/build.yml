@@ -103,7 +103,10 @@ jobs:
           ./scripts/config --enable CONFIG_USB_CONFIGFS_ECM
           ./scripts/config --disable CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
           make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- olddefconfig
-          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- zImage
+          make -j$(nproc) ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- \
+            KCFLAGS="-Wa,-march=armv7-a -Wno-error" \
+            KAFLAGS="-Wa,-march=armv7-a" \
+            zImage
           cat arch/arm/boot/zImage ../boot/stock.dtb > ../boot/zImage-dtb
           ls -lh ../boot/zImage-dtb
 
