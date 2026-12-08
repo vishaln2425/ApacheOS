@@ -1,5 +1,5 @@
 /*
- * ApacheOS - BMW iDrive 8.5 / Motorrad M-Sport Infotainment UI
+ * ApacheOS - BMW Panoramic iDrive X Infotainment UI
  * Target: Lenovo Tab M7 LTE (TB-7305X) - 600x1024 portrait fb0 -> 1024x600 landscape
  * Pure Linux Framebuffer (/dev/fb0) + Evdev (/dev/input/event3) + stb_truetype
  * Zero external runtime dependencies, static ARMv7 binary.
@@ -27,98 +27,105 @@
 #include "stb_truetype.h"
 #include "font_ttf.h"
 
-/* Landscape virtual resolution */
 #define W 1024
 #define H 600
 
-/* BMW iDrive 8.5 / M Motorsport Color Palette (ARGB32) */
-#define COL_BG_DEEP      0xFF050811
-#define COL_CARD_TOP     0xFF151B2C
-#define COL_CARD_BOT     0xFF0C101B
-#define COL_CARD_BORDER  0xFF25304A
+/* BMW iDrive X Color Palette (ARGB32; auto-converted to RGBA_8888 in present_fb) */
+#define COL_MAP_GROUND   0xFF131D2B
+#define COL_MAP_WATER    0xFF0A2438
+#define COL_MAP_PARK     0xFF102833
+#define COL_MAP_ROAD     0xFFB4C3D4
+#define COL_MAP_ROAD_SEC 0xFF475B73
+#define COL_MAP_BLD_TOP  0xFF285585
+#define COL_MAP_BLD_FRT  0xFF163252
+#define COL_MAP_BLD_SID  0xFF0F233B
 #define COL_BMW_SKY      0xFF00A8FF
-#define COL_BMW_BLUE     0xFF0055D4
-#define COL_BMW_NAVY     0xFF002E7A
+#define COL_BMW_BLUE     0xFF005CE6
 #define COL_M_RED        0xFFE21B22
-#define COL_M_RED_DARK   0xFF5A0B12
-#define COL_WHITE        0xFFF4F7FF
-#define COL_SILVER       0xFFA6B1C8
-#define COL_MUTED        0xFF5E6982
-#define COL_GREEN        0xFF10E88A
+#define COL_WHITE        0xFFF5F8FF
+#define COL_SILVER       0xFFB0BCD0
+#define COL_MUTED        0xFF6B7994
+#define COL_GREEN        0xFF1ED760
 #define COL_AMBER        0xFFFFA514
-#define COL_CYAN         0xFF28E0FF
+#define COL_CYAN         0xFF33E1FF
+#define COL_CARD_BORDER  0xFF24436E
 
 static volatile int running = 1;
 static uint32_t backbuf[W * H];
-static uint32_t bg_cache[W * H];
 
 static int fb_fd = -1;
 static uint8_t *fb_mem = NULL;
 static struct fb_var_screeninfo vinfo;
 static struct fb_fix_screeninfo finfo;
 static size_t fb_size = 0;
+static int fb_page = 0;
 
-/* Touch & keypad state (landscape coordinates) */
+/* Touch & keypad state */
 static int touch_fd = -1;
 static int kpd_fd = -1;
 static int touch_raw_x = 0, touch_raw_y = 0;
 static int touch_down = 0;
 static int touch_just_pressed = 0;
+static int prev_touch_down = 0;
+static int prev_touch_x = 0, prev_touch_y = 0;
 static int touch_x = 0, touch_y = 0;
 
-/* Navigation & UI state */
+/* Views */
 enum {
-    TAB_HOME = 0,
-    TAB_SPORT = 1,
-    TAB_MEDIA = 2,
-    TAB_VEHICLE = 3,
-    TAB_SYSTEM = 4
+    VIEW_HOME = 0,
+    VIEW_SPORT = 1,
+    VIEW_MEDIA = 2,
+    VIEW_APPS = 3,
+    VIEW_VEHICLE = 4,
+    VIEW_SYSTEM = 5
 };
-static int current_tab = TAB_HOME;
-static int brightness_level = 210;
+static int current_view = VIEW_HOME;
+static int brightness_level = 215;
 
 enum { MODE_RAIN = 0, MODE_ROAD = 1, MODE_DYNAMIC = 2, MODE_RACE = 3 };
 static int ride_mode = MODE_DYNAMIC;
 static const char *mode_names[4] = {"RAIN", "ROAD", "DYNAMIC", "RACE"};
 static const uint32_t mode_colors[4] = {COL_CYAN, COL_BMW_SKY, COL_AMBER, COL_M_RED};
 
-static int demo_sweep = 1;
+/* Map camera & cruise state */
+static float map_cam_x = 0.0f;
+static float map_cam_y = 0.0f;
+static float map_zoom = 1.0f;
+static int map_cruise = 1;
 static float anim_phase = 0.0f;
+
+/* Media state */
 static int media_playing = 1;
 static int media_track = 0;
-static float media_progress = 0.34f;
+static float media_progress = 0.36f;
 static const char *tracks[4] = {
-    "Midnight Autobahn - Synthwave",
-    "M-Power Horizon - Hans Drive",
-    "Apex Telemetry - Night Run",
-    "Bavarian Dusk - Chill Mix"
+    "Easy On Me",
+    "Midnight Autobahn",
+    "M-Power Horizon",
+    "Bavarian Dusk"
 };
 static const char *artists[4] = {
-    "BMW Soundscape  |  FLAC",
-    "Motorrad Studio |  320k",
-    "ApacheOS Audio  |  Hi-Res",
-    "Night Rider FM  |  Live"
+    "Adele",
+    "Synthwave Drive",
+    "Hans Zimmer",
+    "Night Rider FM"
 };
 
 static int lap_running = 0;
 static int lap_ms = 0;
 
-/* TrueType font + glyph cache */
+/* Font cache */
 static stbtt_fontinfo font_info;
 static int font_ready = 0;
-
 #define NUM_FONT_SIZES 6
-static const float font_sizes[NUM_FONT_SIZES] = {13.0f, 16.0f, 20.0f, 26.0f, 38.0f, 76.0f};
+static const float font_sizes[NUM_FONT_SIZES] = {13.0f, 15.0f, 18.0f, 24.0f, 34.0f, 68.0f};
 typedef struct {
     uint8_t *bmp;
     int w, h, xoff, yoff, advance;
 } CachedGlyph;
 static CachedGlyph glyph_cache[NUM_FONT_SIZES][96];
 
-static void sig_handler(int s) {
-    (void)s;
-    running = 0;
-}
+static void sig_handler(int s) { (void)s; running = 0; }
 
 static inline uint32_t lerp_col(uint32_t c1, uint32_t c2, float t) {
     if (t <= 0.0f) return c1;
@@ -134,10 +141,7 @@ static inline uint32_t lerp_col(uint32_t c1, uint32_t c2, float t) {
 
 static inline void blend_px(int x, int y, uint32_t col, uint8_t a) {
     if ((unsigned)x >= W || (unsigned)y >= H || a == 0) return;
-    if (a == 255) {
-        backbuf[y * W + x] = col;
-        return;
-    }
+    if (a == 255) { backbuf[y * W + x] = col; return; }
     uint32_t dst = backbuf[y * W + x];
     uint32_t inv = 255 - a;
     uint32_t r = ((((col >> 16) & 0xFF) * a) + (((dst >> 16) & 0xFF) * inv)) >> 8;
@@ -147,42 +151,49 @@ static inline void blend_px(int x, int y, uint32_t col, uint8_t a) {
 }
 
 static void fill_rect(int x, int y, int w, int h, uint32_t col) {
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > W ? W : (x + w);
-    int y1 = (y + h) > H ? H : (y + h);
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = (x + w) > W ? W : (x + w), y1 = (y + h) > H ? H : (y + h);
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = &backbuf[yy * W];
-        for (int xx = x0; xx < x1; xx++) {
-            row[xx] = col;
-        }
+        for (int xx = x0; xx < x1; xx++) row[xx] = col;
     }
 }
 
 static void fill_rect_alpha(int x, int y, int w, int h, uint32_t col, uint8_t a) {
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > W ? W : (x + w);
-    int y1 = (y + h) > H ? H : (y + h);
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = (x + w) > W ? W : (x + w), y1 = (y + h) > H ? H : (y + h);
     for (int yy = y0; yy < y1; yy++) {
-        for (int xx = x0; xx < x1; xx++) {
-            blend_px(xx, yy, col, a);
+        for (int xx = x0; xx < x1; xx++) blend_px(xx, yy, col, a);
+    }
+}
+
+static void draw_line_aa(int x0, int y0, int x1, int y1, int thickness, uint32_t col, uint8_t alpha) {
+    int steps = abs(x1 - x0) > abs(y1 - y0) ? abs(x1 - x0) : abs(y1 - y0);
+    if (steps == 0) return;
+    int r = thickness / 2;
+    for (int i = 0; i <= steps; i++) {
+        float t = (float)i / (float)steps;
+        int px = x0 + (int)((x1 - x0) * t);
+        int py = y0 + (int)((y1 - y0) * t);
+        for (int dy = -r; dy <= r; dy++) {
+            for (int dx = -r; dx <= r; dx++) {
+                blend_px(px + dx, py + dy, col, alpha);
+            }
         }
     }
 }
 
-/* Anti-aliased rounded glass card with vertical gradient & 1px specular border */
-static void draw_glass_card(int x, int y, int w, int h, int r,
-                            uint32_t top_col, uint32_t bot_col, uint32_t border_col) {
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > W ? W : (x + w);
-    int y1 = (y + h) > H ? H : (y + h);
+/* Translucent Frosted Glass Card with BMW Azure Internal Glow */
+static void draw_frosted_card(int x, int y, int w, int h, int r,
+                              uint32_t tint_top, uint32_t tint_bot,
+                              uint8_t bg_alpha, uint32_t border_col, int azure_glow) {
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = (x + w) > W ? W : (x + w), y1 = (y + h) > H ? H : (y + h);
     float fr = (float)r;
 
     for (int yy = y0; yy < y1; yy++) {
         float fy = (float)(yy - y) / (float)(h > 1 ? h - 1 : 1);
-        uint32_t fill_c = lerp_col(top_col, bot_col, fy);
+        uint32_t tint = lerp_col(tint_top, tint_bot, fy);
         for (int xx = x0; xx < x1; xx++) {
             int dx = 0, dy = 0;
             if (xx < x + r) dx = (x + r) - xx;
@@ -193,34 +204,35 @@ static void draw_glass_card(int x, int y, int w, int h, int r,
             if (dx > 0 && dy > 0) {
                 float d = sqrtf((float)(dx * dx + dy * dy));
                 if (d > fr + 0.8f) continue;
-                if (d > fr - 1.2f) {
-                    float a = 1.0f - (d - (fr - 1.2f)) / 2.0f;
+                if (d > fr - 1.3f) {
+                    float a = 1.0f - (d - (fr - 1.3f)) / 2.1f;
                     if (a < 0.0f) a = 0.0f;
                     if (a > 1.0f) a = 1.0f;
-                    blend_px(xx, yy, border_col, (uint8_t)(a * 255.0f));
-                } else {
-                    backbuf[yy * W + xx] = fill_c;
+                    blend_px(xx, yy, border_col, (uint8_t)(a * 230.0f));
+                    continue;
                 }
-            } else {
-                if (yy == y || yy == y + h - 1 || xx == x || xx == x + w - 1) {
-                    if (yy == y) {
-                        blend_px(xx, yy, COL_WHITE, 26);
-                    } else {
-                        backbuf[yy * W + xx] = border_col;
-                    }
-                } else {
-                    backbuf[yy * W + xx] = fill_c;
+            } else if (yy == y || yy == y + h - 1 || xx == x || xx == x + w - 1) {
+                blend_px(xx, yy, yy == y ? COL_BMW_SKY : border_col, yy == y ? 160 : 210);
+                continue;
+            }
+
+            uint32_t c = tint;
+            if (azure_glow) {
+                float gx = (float)(xx - (x + w * 0.42f)) / (w * 0.55f);
+                float gy = (float)(yy - (y + h * 0.48f)) / (h * 0.65f);
+                float g2 = gx * gx + gy * gy;
+                if (g2 < 1.0f) {
+                    c = lerp_col(c, 0xFF1982DB, (1.0f - g2) * (1.0f - g2) * 0.58f);
                 }
             }
+            blend_px(xx, yy, c, bg_alpha);
         }
     }
 }
 
 static void fill_rounded_pill(int x, int y, int w, int h, int r, uint32_t col, uint8_t alpha) {
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > W ? W : (x + w);
-    int y1 = (y + h) > H ? H : (y + h);
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = (x + w) > W ? W : (x + w), y1 = (y + h) > H ? H : (y + h);
     float fr = (float)r;
     for (int yy = y0; yy < y1; yy++) {
         for (int xx = x0; xx < x1; xx++) {
@@ -244,19 +256,15 @@ static void fill_rounded_pill(int x, int y, int w, int h, int r, uint32_t col, u
     }
 }
 
-/* Smooth anti-aliased gradient arc */
 static void draw_aa_arc(int cx, int cy, int r_outer, int thickness,
                         float start_deg, float end_deg,
                         uint32_t c_start, uint32_t c_end, uint8_t alpha) {
     if (end_deg <= start_deg) return;
     int r_inner = r_outer - thickness;
     int pad = r_outer + 2;
-    int x0 = cx - pad < 0 ? 0 : cx - pad;
-    int y0 = cy - pad < 0 ? 0 : cy - pad;
-    int x1 = cx + pad >= W ? W - 1 : cx + pad;
-    int y1 = cy + pad >= H ? H - 1 : cy + pad;
+    int x0 = cx - pad < 0 ? 0 : cx - pad, y0 = cy - pad < 0 ? 0 : cy - pad;
+    int x1 = cx + pad >= W ? W - 1 : cx + pad, y1 = cy + pad >= H ? H - 1 : cy + pad;
     float span = end_deg - start_deg;
-
     for (int yy = y0; yy <= y1; yy++) {
         int dy = yy - cy;
         for (int xx = x0; xx <= x1; xx++) {
@@ -264,52 +272,30 @@ static void draw_aa_arc(int cx, int cy, int r_outer, int thickness,
             float dist2 = (float)(dx * dx + dy * dy);
             if (dist2 > (float)((r_outer + 1) * (r_outer + 1)) ||
                 dist2 < (float)((r_inner - 1) * (r_inner - 1))) continue;
-
             float deg = atan2f((float)dy, (float)dx) * 180.0f / 3.14159265f;
             if (deg < 0.0f) deg += 360.0f;
-            /* Normalize relative to start_deg (supports wrap past 360) */
             float rel = deg - start_deg;
             if (rel < -90.0f) rel += 360.0f;
             if (rel < 0.0f || rel > span) continue;
-
-            float dist = sqrtf(dist2);
-            float cov = 1.0f;
-            if (dist > (float)r_outer - 0.8f) {
-                cov = (float)r_outer + 0.5f - dist;
-            } else if (dist < (float)r_inner + 0.8f) {
-                cov = dist - ((float)r_inner - 0.5f);
-            }
+            float dist = sqrtf(dist2), cov = 1.0f;
+            if (dist > (float)r_outer - 0.8f) cov = (float)r_outer + 0.5f - dist;
+            else if (dist < (float)r_inner + 0.8f) cov = dist - ((float)r_inner - 0.5f);
             if (cov <= 0.0f) continue;
             if (cov > 1.0f) cov = 1.0f;
-
             uint32_t col = (c_start == c_end) ? c_start : lerp_col(c_start, c_end, rel / span);
             blend_px(xx, yy, col, (uint8_t)(cov * alpha));
         }
     }
 }
 
-static void draw_line_aa(int x0, int y0, int x1, int y1, int thickness, uint32_t col) {
-    int steps = abs(x1 - x0) > abs(y1 - y0) ? abs(x1 - x0) : abs(y1 - y0);
-    if (steps == 0) return;
-    for (int i = 0; i <= steps; i++) {
-        float t = (float)i / (float)steps;
-        int px = x0 + (int)((x1 - x0) * t);
-        int py = y0 + (int)((y1 - y0) * t);
-        fill_rect(px - thickness / 2, py - thickness / 2, thickness, thickness, col);
-    }
-}
-
-/* Font Initialization & Cached Rendering */
+/* Font */
 static void init_font(void) {
-    if (stbtt_InitFont(&font_info, ui_font_ttf, stbtt_GetFontOffsetForIndex(ui_font_ttf, 0))) {
-        font_ready = 1;
-    }
+    if (stbtt_InitFont(&font_info, ui_font_ttf, stbtt_GetFontOffsetForIndex(ui_font_ttf, 0))) font_ready = 1;
     memset(glyph_cache, 0, sizeof(glyph_cache));
 }
 
 static int size_idx_for_px(float px) {
-    int best = 0;
-    float best_d = 9999.0f;
+    int best = 0; float best_d = 9999.0f;
     for (int i = 0; i < NUM_FONT_SIZES; i++) {
         float d = fabsf(font_sizes[i] - px);
         if (d < best_d) { best_d = d; best = i; }
@@ -327,11 +313,7 @@ static CachedGlyph *get_glyph(int sidx, char c) {
         stbtt_GetCodepointHMetrics(&font_info, c, &adv, &lsb);
         g->advance = (int)(adv * scale + 0.5f);
         g->bmp = stbtt_GetCodepointBitmap(&font_info, 0, scale, c, &g->w, &g->h, &g->xoff, &g->yoff);
-        if (!g->bmp) {
-            /* Space or empty glyph */
-            g->bmp = (uint8_t *)calloc(1, 1);
-            g->w = 0; g->h = 0;
-        }
+        if (!g->bmp) { g->bmp = (uint8_t *)calloc(1, 1); g->w = 0; g->h = 0; }
     }
     return g;
 }
@@ -364,45 +346,143 @@ static int measure_text_w(const char *s, float px_size) {
     if (!font_ready || !s) return 0;
     int sidx = size_idx_for_px(px_size);
     int w = 0;
-    while (*s) {
-        w += get_glyph(sidx, *s)->advance;
-        s++;
-    }
+    while (*s) { w += get_glyph(sidx, *s)->advance; s++; }
     return w;
 }
 
 static void draw_text_centered(int cx, int y, const char *s, uint32_t col, float px_size) {
-    int w = measure_text_w(s, px_size);
-    draw_text_sz(cx - w / 2, y, s, col, px_size);
+    draw_text_sz(cx - measure_text_w(s, px_size) / 2, y, s, col, px_size);
 }
 
-/* Pre-render atmospheric BMW iDrive 8.5 ambient background once */
-static void build_bg_cache(void) {
-    for (int y = 0; y < H; y++) {
-        float fy = (float)y / (float)H;
-        uint32_t base = lerp_col(0xFF060A15, 0xFF03050B, fy);
-        for (int x = 0; x < W; x++) {
-            float dx1 = (float)(x - 310) / 360.0f;
-            float dy1 = (float)(y - 310) / 280.0f;
-            float d1 = dx1 * dx1 + dy1 * dy1;
-            uint32_t c = base;
-            if (d1 < 1.0f) {
-                float g = (1.0f - d1) * (1.0f - d1) * 0.35f;
-                c = lerp_col(c, 0xFF0C3A7A, g);
-            }
-            float dx2 = (float)(x - 860) / 340.0f;
-            float dy2 = (float)(y - 160) / 260.0f;
-            float d2 = dx2 * dx2 + dy2 * dy2;
-            if (d2 < 1.0f) {
-                float g = (1.0f - d2) * (1.0f - d2) * 0.22f;
-                c = lerp_col(c, 0xFF420E1D, g);
-            }
-            bg_cache[y * W + x] = c;
-        }
+/* =========================================================================
+ * BMW iDRIVE X 3D-PERSPECTIVE FULL-SCREEN NAVIGATION MAP ENGINE
+ * ========================================================================= */
+static inline int project_map(float wx, float wy, float wz, int *sx, int *sy) {
+    float rx = (wx - map_cam_x) * map_zoom;
+    float ry = (wy - map_cam_y) * map_zoom;
+    float depth = 260.0f - ry * 0.65f;
+    if (depth < 40.0f) return 0;
+    float persp = 320.0f / depth;
+    *sx = 610 + (int)(rx * persp);
+    *sy = 330 + (int)((ry * 0.72f - wz) * persp);
+    return 1;
+}
+
+static void draw_3d_building(float wx, float wy, float bw, float bd, float bh) {
+    int x0, y0, x1, y1, x2, y2, x3, y3;
+    int tx0, ty0, tx1, ty1, tx2, ty2, tx3, ty3;
+    if (!project_map(wx, wy, 0.0f, &x0, &y0)) return;
+    if (!project_map(wx + bw, wy, 0.0f, &x1, &y1)) return;
+    if (!project_map(wx + bw, wy + bd, 0.0f, &x2, &y2)) return;
+    if (!project_map(wx, wy + bd, 0.0f, &x3, &y3)) return;
+    if (!project_map(wx, wy, bh, &tx0, &ty0)) return;
+    if (!project_map(wx + bw, wy, bh, &tx1, &ty1)) return;
+    if (!project_map(wx + bw, wy + bd, bh, &tx2, &ty2)) return;
+    if (!project_map(wx, wy + bd, bh, &tx3, &ty3)) return;
+
+    /* Quick bounds reject */
+    int minx = x0 < x3 ? x0 : x3, maxx = x1 > x2 ? x1 : x2;
+    int miny = ty0 < ty1 ? ty0 : ty1, maxy = y2 > y3 ? y2 : y3;
+    if (maxx < 0 || minx >= W || maxy < 0 || miny >= H) return;
+
+    /* Front face (south edge y2..y3 -> ty2..ty3) */
+    int fx0 = tx3 < x3 ? tx3 : x3;
+    int fx1 = tx2 > x2 ? tx2 : x2;
+    int fy_top = (ty3 + ty2) / 2;
+    int fy_bot = (y3 + y2) / 2;
+    if (fy_bot > fy_top && fx1 > fx0) {
+        fill_rect(fx0, fy_top, fx1 - fx0, fy_bot - fy_top, COL_MAP_BLD_FRT);
+    }
+    /* Side wall */
+    if (x2 > x1) {
+        fill_rect(x1, ty1, x2 - x1 + 2, y2 - ty1, COL_MAP_BLD_SID);
+    }
+    /* Roof face (trapezoid approx) */
+    int rx_l = (tx0 + tx3) / 2;
+    int rx_r = (tx1 + tx2) / 2;
+    if (ty3 > ty0 && rx_r > rx_l) {
+        fill_rect(rx_l, ty0, rx_r - rx_l, ty3 - ty0, COL_MAP_BLD_TOP);
+        fill_rect(rx_l, ty0, rx_r - rx_l, 1, 0xFF3A73AD);
     }
 }
 
-/* Sysfs & Hardware Helpers */
+static void render_idrive_x_map(void) {
+    /* Horizon sky-to-map gradient + ocean/coastline on left */
+    for (int y = 0; y < H; y++) {
+        float fy = (float)y / (float)H;
+        uint32_t row_c = lerp_col(0xFF0A121E, COL_MAP_GROUND, fy);
+        int coast_x = 395 - (int)(120.0f * sinf(fy * 2.1f + 0.4f));
+        uint32_t *row = &backbuf[y * W];
+        for (int x = 0; x < W; x++) {
+            if (x < coast_x) {
+                row[x] = lerp_col(0xFF071A2B, COL_MAP_WATER, fy);
+            } else {
+                row[x] = row_c;
+            }
+        }
+    }
+
+    /* Subtle map grid streets */
+    for (int gx = -400; gx <= 600; gx += 90) {
+        int sx0, sy0, sx1, sy1;
+        if (project_map((float)gx, -320.0f, 0.0f, &sx0, &sy0) &&
+            project_map((float)gx, 260.0f, 0.0f, &sx1, &sy1)) {
+            draw_line_aa(sx0, sy0, sx1, sy1, 2, COL_MAP_ROAD_SEC, 180);
+        }
+    }
+    for (int gy = -300; gy <= 240; gy += 80) {
+        int sx0, sy0, sx1, sy1;
+        if (project_map(-420.0f, (float)gy, 0.0f, &sx0, &sy0) &&
+            project_map(620.0f, (float)gy, 0.0f, &sx1, &sy1)) {
+            draw_line_aa(sx0, sy0, sx1, sy1, 2, COL_MAP_ROAD_SEC, 180);
+        }
+    }
+
+    /* Winding main arterial highway + glowing active BMW navigation route */
+    float prev_x = -9999.0f, prev_y = -9999.0f;
+    for (int i = -18; i <= 18; i++) {
+        float wy = (float)i * 18.0f;
+        float wx = 40.0f + 85.0f * sinf((wy + map_cam_y) * 0.008f) + 25.0f * cosf(wy * 0.015f);
+        int sx, sy;
+        if (project_map(wx, wy, 0.0f, &sx, &sy)) {
+            if (prev_x > -9000.0f) {
+                draw_line_aa((int)prev_x, (int)prev_y, sx, sy, 8, COL_MAP_ROAD, 235);
+                if (wy <= 95.0f) {
+                    draw_line_aa((int)prev_x, (int)prev_y, sx, sy, 4, COL_BMW_SKY, 240);
+                }
+            }
+            prev_x = (float)sx;
+            prev_y = (float)sy;
+        }
+    }
+
+    /* 3D Extruded Blue-Slate City Blocks (sorted far-to-near) */
+    for (int row = -3; row <= 3; row++) {
+        float wy = (float)row * 75.0f + fmodf(map_cam_y, 75.0f);
+        for (int col = -2; col <= 5; col++) {
+            float wx = -40.0f + (float)col * 82.0f;
+            /* Leave highway corridor clear */
+            float road_x = 40.0f + 85.0f * sinf((wy + map_cam_y) * 0.008f);
+            if (fabsf(wx - road_x) < 55.0f) continue;
+            float bh = 18.0f + (float)(((abs(row * 7 + col * 13)) % 5) * 9);
+            draw_3d_building(wx, wy, 48.0f, 44.0f, bh);
+        }
+    }
+
+    /* Street label pill (like "Cote d'Azur" in BMW iDrive X) */
+    fill_rounded_pill(636, 98, 128, 22, 8, 0xFF0A1422, 210);
+    draw_text_centered(700, 102, "NH-48 COASTAL", COL_SILVER, 13.0f);
+
+    /* Glowing BMW Blue 3D Navigation Arrow */
+    int ax = 668, ay = 418;
+    fill_rounded_pill(ax - 28, ay - 22, 56, 48, 24, COL_BMW_SKY, 48);
+    draw_line_aa(ax, ay - 18, ax - 16, ay + 14, 5, COL_BMW_SKY, 255);
+    draw_line_aa(ax, ay - 18, ax + 16, ay + 14, 5, COL_BMW_SKY, 255);
+    draw_line_aa(ax - 14, ay + 12, ax, ay + 4, 4, COL_WHITE, 255);
+    draw_line_aa(ax + 14, ay + 12, ax, ay + 4, 4, COL_WHITE, 255);
+}
+
+/* Sysfs & Hardware */
 static int read_sysfs_str(const char *path, char *buf, size_t len) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
@@ -476,6 +556,10 @@ static void init_inputs(void) {
 
 static void poll_inputs(void) {
     touch_just_pressed = 0;
+    prev_touch_down = touch_down;
+    prev_touch_x = touch_x;
+    prev_touch_y = touch_y;
+
     struct input_event ev;
     if (touch_fd >= 0) {
         while (read(touch_fd, &ev, sizeof(ev)) == sizeof(ev)) {
@@ -526,8 +610,6 @@ static int drag_box(int x, int y, int w, int h) {
     return touch_down && touch_x >= x && touch_x <= (x + w) && touch_y >= y && touch_y <= (y + h);
 }
 
-static int fb_page = 0;
-
 static void present_fb(void) {
     if (!fb_mem) return;
     int portrait_hw = (vinfo.xres == 600 && vinfo.yres == 1024);
@@ -555,28 +637,12 @@ static void present_fb(void) {
                 for (int ly = 0; ly < H; ly++) {
                     int px = 599 - ly;
                     uint32_t *src_row = &backbuf[ly * W];
-                    for (int lx = 0; lx < W; lx++) {
-                        dst[lx * stride32 + px] = src_row[lx];
-                    }
+                    for (int lx = 0; lx < W; lx++) dst[lx * stride32 + px] = src_row[lx];
                 }
             }
         } else {
             for (int ly = 0; ly < H && ly < (int)vinfo.yres; ly++) {
                 memcpy(&dst[ly * stride32], &backbuf[ly * W], W * 4);
-            }
-        }
-    } else if (vinfo.bits_per_pixel == 16) {
-        uint32_t stride16 = finfo.line_length / 2;
-        uint16_t *dst = (uint16_t *)fb_mem + y_off * stride16;
-        if (portrait_hw) {
-            for (int ly = 0; ly < H; ly++) {
-                int px = 599 - ly;
-                for (int lx = 0; lx < W; lx++) {
-                    uint32_t c = backbuf[ly * W + lx];
-                    dst[lx * stride16 + px] = (uint16_t)((((c >> 16) & 0xF8) << 8) |
-                                                         (((c >> 8) & 0xFC) << 3) |
-                                                         ((c & 0xF8) >> 3));
-                }
             }
         }
     }
@@ -587,457 +653,276 @@ static void present_fb(void) {
     }
 }
 
-/* BMW M-Sport Top Status Bar */
-static void draw_header(int bat_pct, const char *bat_status, float temp_c) {
-    /* M Motorsport Tricolor Top Glow Strip */
-    fill_rect(0, 0, 341, 4, COL_BMW_SKY);
-    fill_rect(341, 0, 342, 4, COL_BMW_BLUE);
-    fill_rect(683, 0, 341, 4, COL_M_RED);
+/* Top-Right Floating BMW iDrive X Status Pill */
+static void draw_top_status(int bat_pct, float temp_c) {
+    /* Subtle top M-tricolor hairline */
+    fill_rect(0, 0, 341, 3, COL_BMW_SKY);
+    fill_rect(341, 0, 342, 3, COL_BMW_BLUE);
+    fill_rect(683, 0, 341, 3, COL_M_RED);
 
-    fill_rect_alpha(0, 4, W, 54, 0xFF070B16, 220);
-    fill_rect(0, 58, W, 1, COL_CARD_BORDER);
-
-    /* Slanted BMW M-style accent bars + Brand */
-    for (int i = 0; i < 3; i++) {
-        uint32_t mc = (i == 0) ? COL_BMW_SKY : (i == 1 ? COL_BMW_BLUE : COL_M_RED);
-        int bx = 24 + i * 10;
-        draw_line_aa(bx, 40, bx + 8, 22, 6, mc);
-    }
-    draw_text_sz(64, 19, "APACHEOS", COL_WHITE, 26.0f);
-    draw_text_sz(206, 24, "iDRIVE 8.5  |  RTR 160 4V", COL_MUTED, 16.0f);
-
-    /* Tappable Ride Mode Pill */
-    fill_rounded_pill(474, 14, 166, 34, 12, mode_colors[ride_mode], 38);
-    draw_glass_card(474, 14, 166, 34, 12, 0xFF1A2236, 0xFF101624, mode_colors[ride_mode]);
-    draw_text_centered(557, 23, mode_names[ride_mode], mode_colors[ride_mode], 16.0f);
-    if (hit_box(474, 14, 166, 34)) {
-        ride_mode = (ride_mode + 1) % 4;
-    }
-
-    /* Right Telemetry: Time, Temp, Battery */
+    fill_rounded_pill(646, 12, 362, 32, 16, 0xFF070C16, 185);
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
-    char clk[64];
-    snprintf(clk, sizeof(clk), "%.1f C   %02d:%02d",
-             temp_c, tm ? tm->tm_hour : 12, tm ? tm->tm_min : 0);
-    draw_text_sz(686, 23, clk, COL_SILVER, 16.0f);
-
-    /* Battery Pill */
-    uint32_t bcol = bat_pct < 20 ? COL_M_RED : (strstr(bat_status, "Charging") ? COL_CYAN : COL_GREEN);
-    draw_glass_card(866, 15, 134, 32, 10, 0xFF141B2D, 0xFF0D121F, COL_CARD_BORDER);
-    int fill_w = (bat_pct * 24) / 100;
-    if (fill_w < 2) fill_w = 2;
-    fill_rect(880, 25, 28, 12, 0xFF202A42);
-    fill_rect(882, 27, fill_w, 8, bcol);
-    fill_rect(908, 28, 3, 6, COL_SILVER);
-    char bstr[16];
-    snprintf(bstr, sizeof(bstr), "%d%%", bat_pct);
-    draw_text_sz(922, 23, bstr, bcol, 16.0f);
+    char s[64];
+    snprintf(s, sizeof(s), "%.0fC   USB   BAT %d%%   %02d:%02d",
+             temp_c, bat_pct, tm ? tm->tm_hour : 10, tm ? tm->tm_min : 59);
+    draw_text_centered(827, 20, s, COL_WHITE, 15.0f);
 }
 
-/* BMW iDrive Left Vertical Dock */
-static void draw_dock_icon(int idx, int cx, int cy, uint32_t col) {
-    if (idx == 0) {
-        /* Home / Cockpit icon */
-        draw_line_aa(cx - 12, cy + 2, cx, cy - 11, 2, col);
-        draw_line_aa(cx, cy - 11, cx + 12, cy + 2, 2, col);
-        fill_rect(cx - 9, cy + 2, 2, 10, col);
-        fill_rect(cx + 7, cy + 2, 2, 10, col);
-        fill_rect(cx - 9, cy + 11, 18, 2, col);
-    } else if (idx == 1) {
-        /* Sport Gauges icon */
-        draw_aa_arc(cx, cy + 2, 13, 2, 135.0f, 405.0f, col, col, 255);
-        draw_line_aa(cx, cy + 2, cx + 7, cy - 5, 2, COL_M_RED);
-    } else if (idx == 2) {
-        /* Media icon */
-        fill_rect(cx - 9, cy + 3, 5, 6, col);
-        fill_rect(cx + 3, cy + 1, 5, 6, col);
-        fill_rect(cx - 5, cy - 9, 2, 15, col);
-        fill_rect(cx + 7, cy - 11, 2, 15, col);
-        draw_line_aa(cx - 5, cy - 9, cx + 8, cy - 11, 3, col);
-    } else if (idx == 3) {
-        /* Vehicle / Telemetry icon */
-        fill_rect(cx - 11, cy - 8, 22, 16, col);
-        fill_rect(cx - 9, cy - 6, 18, 12, 0xFF0E1320);
-        draw_line_aa(cx - 7, cy + 2, cx - 2, cy - 3, 2, COL_CYAN);
-        draw_line_aa(cx - 2, cy - 3, cx + 2, cy + 3, 2, COL_CYAN);
-        draw_line_aa(cx + 2, cy + 3, cx + 7, cy - 4, 2, COL_CYAN);
-    } else {
-        /* System / Settings sliders icon */
-        fill_rect(cx - 11, cy - 6, 22, 2, col);
-        fill_rect(cx - 11, cy, 22, 2, col);
-        fill_rect(cx - 11, cy + 6, 22, 2, col);
-        fill_rect(cx - 5, cy - 9, 5, 8, COL_BMW_SKY);
-        fill_rect(cx + 3, cy - 3, 5, 8, COL_M_RED);
-        fill_rect(cx - 2, cy + 3, 5, 8, COL_BMW_SKY);
+/* Bottom Floating iDrive X Dock Bar (matches photo) */
+static void draw_bottom_dock(void) {
+    /* Bottom gradient fade */
+    for (int y = 504; y < H; y++) {
+        uint8_t a = (uint8_t)(165 + ((y - 504) * 85) / (H - 504));
+        fill_rect_alpha(0, y, W, 1, 0xFF050810, a);
     }
-}
 
-static void draw_idrive_dock(void) {
-    draw_glass_card(14, 74, 74, 510, 20, 0xFF111625, 0xFF0A0E18, COL_CARD_BORDER);
-    const char *names[5] = {"HOME", "SPORT", "MEDIA", "BIKE", "SYS"};
-    for (int i = 0; i < 5; i++) {
-        int bx = 21;
-        int by = 92 + i * 96;
-        int bw = 60, bh = 80;
-        int active = (current_tab == i);
+    /* Left: Ride Mode Control (- DYNAMIC +) with blue-to-red bar */
+    draw_text_sz(44, 536, "-", COL_SILVER, 24.0f);
+    draw_text_centered(140, 539, mode_names[ride_mode], mode_colors[ride_mode], 18.0f);
+    draw_text_sz(222, 536, "+", COL_SILVER, 24.0f);
+    fill_rect(72, 574, 70, 3, COL_BMW_SKY);
+    fill_rect(142, 574, 70, 3, COL_M_RED);
+    if (hit_box(34, 524, 50, 54)) ride_mode = (ride_mode + 3) % 4;
+    if (hit_box(204, 524, 50, 54)) ride_mode = (ride_mode + 1) % 4;
+
+    /* Center: 6 iDrive X Icons */
+    const char *icons[6] = {"MAP", "SPT", "MED", "APP", "BIK", "SYS"};
+    int start_x = 308;
+    for (int i = 0; i < 6; i++) {
+        int ix = start_x + i * 70;
+        int iy = 524;
+        int active = (current_view == i);
         if (active) {
-            fill_rounded_pill(bx, by, bw, bh, 14, COL_BMW_BLUE, 70);
-            fill_rect(14, by + 16, 4, bh - 32, COL_BMW_SKY);
+            fill_rounded_pill(ix, iy, 56, 48, 14, COL_BMW_SKY, 55);
+            fill_rect(ix + 14, iy + 46, 28, 3, COL_BMW_SKY);
         }
-        draw_dock_icon(i, bx + 30, by + 28, active ? COL_WHITE : COL_SILVER);
-        draw_text_centered(bx + 30, by + 54, names[i], active ? COL_WHITE : COL_MUTED, 13.0f);
-        if (hit_box(bx - 4, by - 4, bw + 8, bh + 8)) {
-            current_tab = i;
-        }
+        draw_text_centered(ix + 28, iy + 15, icons[i], active ? COL_WHITE : COL_SILVER, 15.0f);
+        if (hit_box(ix - 4, iy - 4, 64, 56)) current_view = i;
     }
+
+    /* Right: Display Brightness Control (- 84% +) with blue-to-red bar */
+    draw_text_sz(766, 536, "-", COL_SILVER, 24.0f);
+    char bstr[16];
+    snprintf(bstr, sizeof(bstr), "%d%%", (brightness_level * 100) / 255);
+    draw_text_centered(862, 539, bstr, COL_WHITE, 18.0f);
+    draw_text_sz(944, 536, "+", COL_SILVER, 24.0f);
+    fill_rect(794, 574, 70, 3, COL_BMW_SKY);
+    fill_rect(864, 574, 70, 3, COL_M_RED);
+    if (hit_box(756, 524, 50, 54)) write_brightness(brightness_level - 35);
+    if (hit_box(926, 524, 50, 54)) write_brightness(brightness_level + 35);
 }
 
-/* Compute animated or idle speed/RPM values */
-static void get_cluster_values(float *speed_out, float *rpm_out, const char **gear_out) {
-    if (demo_sweep) {
-        float s = 0.5f + 0.5f * sinf(anim_phase * 0.9f);
-        float s2 = 0.5f + 0.5f * sinf(anim_phase * 1.4f + 0.8f);
-        *rpm_out = 1.4f + s * 9.8f;
-        *speed_out = 18.0f + s2 * 116.0f;
-        int g = 1 + (int)(*speed_out / 24.0f);
-        if (g > 5) g = 5;
-        static const char *gears[6] = {"N", "1", "2", "3", "4", "5"};
-        *gear_out = gears[g];
-    } else {
-        *speed_out = 0.0f;
-        *rpm_out = 1.3f;
-        *gear_out = "N";
+/* HOME VIEW: Full-screen 3D Map + Left Frosted Floating Cards */
+static void render_home(int bat_pct, unsigned long free_mb, unsigned long total_mb) {
+    /* Allow touching/dragging on the right-side map to pan */
+    if (touch_down && prev_touch_down && touch_x > 400 && touch_y < 510) {
+        map_cruise = 0;
+        map_cam_x -= (float)(touch_x - prev_touch_x) * 0.8f;
+        map_cam_y -= (float)(touch_y - prev_touch_y) * 0.8f;
     }
-}
 
-/* 0. HOME: BMW iDrive 8.5 Curved Live Cockpit + Widgets */
-static void render_home(int bat_pct, int volt_mv, int curr_ma, float temp_c,
-                        unsigned long free_mb, unsigned long total_mb) {
-    float speed = 0.0f, rpm = 0.0f;
-    const char *gear = "N";
-    get_cluster_values(&speed, &rpm, &gear);
+    /* Map zoom +/- floating buttons on right edge */
+    draw_frosted_card(954, 154, 48, 48, 12, 0xFF101C30, 0xFF0A1220, 195, COL_CARD_BORDER, 0);
+    draw_text_centered(978, 165, "+", COL_WHITE, 24.0f);
+    if (hit_box(954, 154, 48, 48)) { map_zoom += 0.18f; if (map_zoom > 1.8f) map_zoom = 1.8f; }
 
-    /* Left Hero Card: Live Cockpit Cluster */
-    draw_glass_card(106, 74, 456, 510, 22, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(130, 96, "BMW LIVE COCKPIT", COL_SILVER, 16.0f);
+    draw_frosted_card(954, 212, 48, 48, 12, 0xFF101C30, 0xFF0A1220, 195, COL_CARD_BORDER, 0);
+    draw_text_centered(978, 223, "-", COL_WHITE, 24.0f);
+    if (hit_box(954, 212, 48, 48)) { map_zoom -= 0.18f; if (map_zoom < 0.6f) map_zoom = 0.6f; }
 
-    /* Demo Sweep Toggle Pill */
-    draw_glass_card(426, 90, 114, 28, 10, 0xFF1A2338, 0xFF101624, demo_sweep ? COL_BMW_SKY : COL_CARD_BORDER);
-    draw_text_centered(483, 97, demo_sweep ? "LIVE DEMO" : "IDLE", demo_sweep ? COL_BMW_SKY : COL_MUTED, 13.0f);
-    if (hit_box(426, 90, 114, 28)) demo_sweep = !demo_sweep;
+    draw_frosted_card(954, 270, 48, 48, 12, 0xFF101C30, 0xFF0A1220, 195, map_cruise ? COL_BMW_SKY : COL_CARD_BORDER, 0);
+    draw_text_centered(978, 286, "NAV", map_cruise ? COL_BMW_SKY : COL_MUTED, 13.0f);
+    if (hit_box(954, 270, 48, 48)) map_cruise = !map_cruise;
 
-    /* Main Radial Tachometer Arc */
-    int cx = 334, cy = 304, r = 166;
-    draw_aa_arc(cx, cy, r, 22, 135.0f, 405.0f, 0xFF1B2338, 0xFF1B2338, 255);
-    float rpm_frac = rpm / 12.0f;
-    if (rpm_frac > 1.0f) rpm_frac = 1.0f;
-    float sweep_end = 135.0f + rpm_frac * 270.0f;
-    uint32_t arc_end_col = rpm > 9.0f ? COL_M_RED : (rpm > 6.5f ? COL_AMBER : COL_BMW_SKY);
-    draw_aa_arc(cx, cy, r, 22, 135.0f, sweep_end, COL_BMW_BLUE, arc_end_col, 255);
-
-    /* Inner subtle ring */
-    draw_aa_arc(cx, cy, r - 30, 2, 135.0f, 405.0f, 0xFF24304A, 0xFF24304A, 180);
-
-    /* Center Speed Readout */
+    /* Floating Card 1 (Top-Left): Glowing Blue Ride / Speed / Assist Card */
+    draw_frosted_card(44, 118, 336, 154, 18, 0xFF0E2C59, 0xFF0A1D3D, 205, COL_BMW_SKY, 1);
+    float spd = map_cruise ? (38.0f + 26.0f * sinf(anim_phase * 0.8f)) : 0.0f;
     char sp_str[16];
-    snprintf(sp_str, sizeof(sp_str), "%d", (int)(speed + 0.5f));
-    draw_text_centered(cx, cy - 48, sp_str, COL_WHITE, 76.0f);
-    draw_text_centered(cx, cy + 36, "KM/H", COL_SILVER, 16.0f);
+    snprintf(sp_str, sizeof(sp_str), "%d", (int)spd);
+    draw_text_sz(68, 132, sp_str, COL_WHITE, 68.0f);
+    draw_text_sz(166, 174, "km/h", COL_SILVER, 18.0f);
 
-    /* Gear + RPM badge inside bottom of gauge */
-    draw_glass_card(cx - 72, cy + 72, 144, 42, 12, 0xFF1A2338, 0xFF101624, mode_colors[ride_mode]);
-    char gr_str[32];
-    snprintf(gr_str, sizeof(gr_str), "GEAR %s  |  %.1fk", gear, rpm);
-    draw_text_centered(cx, cy + 85, gr_str, COL_WHITE, 16.0f);
-
-    /* Bottom Cluster Stats Strip */
-    fill_rect(130, 502, 408, 1, COL_CARD_BORDER);
-    draw_text_sz(134, 520, "ODO  12,480 KM", COL_SILVER, 16.0f);
-    draw_text_sz(348, 520, "RANGE  245 KM", COL_GREEN, 16.0f);
-    draw_text_sz(134, 548, "ABS: ON   TC: DYNAMIC", COL_MUTED, 13.0f);
-
-    /* Top-Right Card: Navigation Preview */
-    draw_glass_card(580, 74, 428, 222, 22, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(604, 96, "NAVIGATION  |  ROUTE PREVIEW", COL_BMW_SKY, 16.0f);
-
-    /* Vector turn arrow graphic */
-    draw_glass_card(604, 132, 92, 92, 16, 0xFF10203E, 0xFF0A1428, COL_BMW_BLUE);
-    fill_rect(646, 160, 8, 44, COL_WHITE);
-    fill_rect(646, 160, 26, 8, COL_WHITE);
-    draw_line_aa(664, 150, 676, 164, 4, COL_BMW_SKY);
-    draw_line_aa(664, 178, 676, 164, 4, COL_BMW_SKY);
-
-    draw_text_sz(714, 138, "350 m", COL_WHITE, 38.0f);
-    draw_text_sz(714, 184, "Turn Right onto Coastal Hwy", COL_SILVER, 16.0f);
-    draw_text_sz(714, 208, "ETA 11:24  |  18.4 KM", COL_GREEN, 16.0f);
-
-    /* GPS link status pill */
-    fill_rounded_pill(604, 244, 380, 34, 10, COL_BMW_BLUE, 45);
-    draw_text_sz(620, 254, "GPS / PHONE LINK READY  (172.16.42.1)", COL_CYAN, 13.0f);
-
-    /* Bottom-Right Left Card: Media Mini-Widget */
-    draw_glass_card(580, 314, 206, 270, 22, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(600, 336, "MEDIA", COL_SILVER, 16.0f);
-
-    /* Animated Equalizer Bars */
-    for (int b = 0; b < 5; b++) {
-        int bh = media_playing ? (10 + (int)(18.0f * fabsf(sinf(anim_phase * 3.0f + b * 1.1f)))) : 6;
-        fill_rect(726 + b * 8, 354 - bh, 5, bh, COL_BMW_SKY);
-    }
-
-    draw_text_sz(600, 376, tracks[media_track], COL_WHITE, 16.0f);
-    draw_text_sz(600, 404, artists[media_track], COL_MUTED, 13.0f);
-
-    /* Progress bar */
-    fill_rect(600, 444, 166, 6, 0xFF1E273E);
-    fill_rect(600, 444, (int)(166 * media_progress), 6, COL_BMW_SKY);
-
-    /* Play/Pause & Next buttons */
-    draw_glass_card(600, 474, 76, 46, 12, 0xFF1A243B, 0xFF101728, COL_BMW_SKY);
-    draw_text_centered(638, 490, media_playing ? "PAUSE" : "PLAY", COL_WHITE, 13.0f);
-    if (hit_box(600, 474, 76, 46)) media_playing = !media_playing;
-
-    draw_glass_card(690, 474, 76, 46, 12, 0xFF1A243B, 0xFF101728, COL_CARD_BORDER);
-    draw_text_centered(728, 490, "NEXT", COL_SILVER, 13.0f);
-    if (hit_box(690, 474, 76, 46)) { media_track = (media_track + 1) % 4; media_progress = 0.05f; }
-
-    /* Bottom-Right Right Card: Power & Bike Telemetry */
-    draw_glass_card(802, 314, 206, 270, 22, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(822, 336, "POWER & OS", COL_M_RED, 16.0f);
-
-    char l1[40], l2[40], l3[40], l4[40];
-    snprintf(l1, sizeof(l1), "BAT  %d%%", bat_pct);
-    snprintf(l2, sizeof(l2), "%d mV", volt_mv);
-    snprintf(l3, sizeof(l3), "%d mA  |  %.1fC", curr_ma, temp_c);
+    draw_text_sz(68, 214, "350m  Turn Right onto NH-48", COL_WHITE, 15.0f);
     unsigned long used_mb = total_mb > free_mb ? (total_mb - free_mb) : 0;
-    snprintf(l4, sizeof(l4), "RAM %lu/%luM", used_mb, total_mb);
+    char st_str[64];
+    snprintf(st_str, sizeof(st_str), "RTR 160 4V  |  BAT %d%%  |  %luM RAM", bat_pct, used_mb);
+    draw_text_sz(68, 240, st_str, COL_CYAN, 13.0f);
+    if (hit_box(44, 118, 336, 154)) current_view = VIEW_SPORT;
 
-    draw_text_sz(822, 374, l1, COL_GREEN, 26.0f);
-    draw_text_sz(822, 412, l2, COL_WHITE, 16.0f);
-    draw_text_sz(822, 440, l3, COL_SILVER, 13.0f);
-    draw_text_sz(822, 480, l4, COL_CYAN, 16.0f);
+    /* Floating Card 2 (Bottom-Left): Spotify / Media Frosted Glass Card */
+    draw_frosted_card(44, 290, 336, 168, 18, 0xFF0E2448, 0xFF09162E, 212, COL_BMW_BLUE, 1);
+    /* Green Spotify dot + label */
+    fill_rounded_pill(68, 310, 12, 12, 6, COL_GREEN, 255);
+    draw_text_sz(88, 308, "Spotify", COL_SILVER, 15.0f);
 
-    /* RAM Usage Bar */
-    fill_rect(822, 512, 166, 8, 0xFF1E273E);
-    int rfill = total_mb > 0 ? (int)((used_mb * 166) / total_mb) : 8;
-    if (rfill < 6) rfill = 6;
-    fill_rect(822, 512, rfill, 8, COL_CYAN);
-    draw_text_sz(822, 534, "ALPINE 3.20  ARMv7", COL_MUTED, 13.0f);
+    draw_text_sz(68, 338, tracks[media_track], COL_WHITE, 24.0f);
+    draw_text_sz(68, 370, artists[media_track], COL_SILVER, 15.0f);
+
+    /* Album Art Square on right */
+    draw_frosted_card(276, 308, 86, 86, 12, 0xFFD99A4E, 0xFF3E2920, 235, COL_CARD_BORDER, 0);
+    draw_text_centered(319, 340, "M", COL_WHITE, 24.0f);
+
+    /* Media Controls */
+    draw_text_centered(94, 414, "|<", COL_WHITE, 18.0f);
+    draw_text_centered(158, 414, media_playing ? "||" : ">", COL_WHITE, 18.0f);
+    draw_text_centered(222, 414, ">|", COL_WHITE, 18.0f);
+    if (hit_box(66, 404, 56, 40)) { media_track = (media_track + 3) % 4; media_progress = 0.0f; }
+    if (hit_box(130, 404, 56, 40)) media_playing = !media_playing;
+    if (hit_box(194, 404, 56, 40)) { media_track = (media_track + 1) % 4; media_progress = 0.0f; }
 }
 
-/* 1. SPORT: M-Sport Dual-Pod Cluster + Lap Timer */
+/* SPORT VIEW: Dual-Pod M-Sport Cluster */
 static void render_sport(float temp_c) {
-    float speed = 0.0f, rpm = 0.0f;
-    const char *gear = "N";
-    get_cluster_values(&speed, &rpm, &gear);
+    draw_frosted_card(44, 62, 936, 442, 24, 0xFF0B1426, 0xFF070D19, 225, COL_CARD_BORDER, 0);
+    draw_text_sz(76, 84, "M-SPORT TELEMETRY CLUSTER", COL_M_RED, 18.0f);
 
-    draw_glass_card(106, 74, 902, 510, 24, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(134, 96, "M-SPORT DUAL TELEMETRY CLUSTER", COL_M_RED, 20.0f);
+    float spd = map_cruise ? (38.0f + 78.0f * (0.5f + 0.5f * sinf(anim_phase * 0.9f))) : 0.0f;
+    float rpm = map_cruise ? (1.8f + 9.2f * (0.5f + 0.5f * sinf(anim_phase * 1.1f))) : 1.3f;
 
-    /* Left Pod: Speedometer */
-    int lx = 310, ly = 286;
-    draw_aa_arc(lx, ly, 148, 20, 135.0f, 405.0f, 0xFF1B2338, 0xFF1B2338, 255);
-    float sp_end = 135.0f + (speed / 160.0f) * 270.0f;
-    if (sp_end > 405.0f) sp_end = 405.0f;
-    draw_aa_arc(lx, ly, 148, 20, 135.0f, sp_end, COL_BMW_SKY, COL_CYAN, 255);
-    char sbuf[16];
-    snprintf(sbuf, sizeof(sbuf), "%d", (int)(speed + 0.5f));
-    draw_text_centered(lx, ly - 44, sbuf, COL_WHITE, 76.0f);
-    draw_text_centered(lx, ly + 36, "KM / H", COL_SILVER, 16.0f);
+    int lx = 266, ly = 264;
+    draw_aa_arc(lx, ly, 134, 18, 135.0f, 405.0f, 0xFF1B263B, 0xFF1B263B, 255);
+    draw_aa_arc(lx, ly, 134, 18, 135.0f, 135.0f + (spd / 160.0f) * 270.0f, COL_BMW_SKY, COL_CYAN, 255);
+    char sb[16]; snprintf(sb, sizeof(sb), "%d", (int)spd);
+    draw_text_centered(lx, ly - 40, sb, COL_WHITE, 68.0f);
+    draw_text_centered(lx, ly + 36, "KM/H", COL_SILVER, 15.0f);
 
-    /* Right Pod: Tachometer */
-    int rx = 794, ry = 286;
-    draw_aa_arc(rx, ry, 148, 20, 135.0f, 405.0f, 0xFF1B2338, 0xFF1B2338, 255);
-    float rp_end = 135.0f + (rpm / 12.0f) * 270.0f;
-    if (rp_end > 405.0f) rp_end = 405.0f;
-    draw_aa_arc(rx, ry, 148, 20, 135.0f, rp_end, COL_BMW_BLUE, rpm > 9.0f ? COL_M_RED : COL_AMBER, 255);
-    char rbuf[16];
-    snprintf(rbuf, sizeof(rbuf), "%.1f", rpm);
-    draw_text_centered(rx, ry - 44, rbuf, COL_WHITE, 76.0f);
-    draw_text_centered(rx, ry + 36, "x1000 RPM", COL_SILVER, 16.0f);
+    int rx = 758, ry = 264;
+    draw_aa_arc(rx, ry, 134, 18, 135.0f, 405.0f, 0xFF1B263B, 0xFF1B263B, 255);
+    draw_aa_arc(rx, ry, 134, 18, 135.0f, 135.0f + (rpm / 12.0f) * 270.0f, COL_BMW_BLUE, rpm > 9.0f ? COL_M_RED : COL_AMBER, 255);
+    char rb[16]; snprintf(rb, sizeof(rb), "%.1f", rpm);
+    draw_text_centered(rx, ry - 40, rb, COL_WHITE, 68.0f);
+    draw_text_centered(rx, ry + 36, "x1000 RPM", COL_SILVER, 15.0f);
 
-    /* Center Gear & Lean Card */
-    draw_glass_card(490, 164, 124, 152, 18, 0xFF182238, 0xFF0E1422, mode_colors[ride_mode]);
-    draw_text_centered(552, 178, "GEAR", COL_SILVER, 16.0f);
-    draw_text_centered(552, 204, gear, COL_WHITE, 76.0f);
-    char lean_s[32];
-    int lean_deg = demo_sweep ? (int)(26.0f * sinf(anim_phase * 0.7f)) : 0;
-    snprintf(lean_s, sizeof(lean_s), "LEAN %+d DEG", lean_deg);
-    draw_text_centered(552, 286, lean_s, COL_CYAN, 13.0f);
+    int gear = 1 + (int)(spd / 26.0f); if (gear > 5) gear = 5;
+    char gb[8]; snprintf(gb, sizeof(gb), "%d", map_cruise ? gear : 0);
+    draw_frosted_card(458, 160, 108, 134, 18, 0xFF122342, 0xFF0A1428, 220, mode_colors[ride_mode], 1);
+    draw_text_centered(512, 174, "GEAR", COL_SILVER, 15.0f);
+    draw_text_centered(512, 200, map_cruise ? gb : "N", COL_WHITE, 68.0f);
 
-    /* Bottom Lap Timer & Engine Temp Bar */
-    draw_glass_card(134, 466, 846, 94, 16, 0xFF121828, 0xFF0A0E19, COL_CARD_BORDER);
+    /* Lap Timer Bar */
     int secs = lap_ms / 1000;
-    int mins = secs / 60;
-    char lstr[32];
-    snprintf(lstr, sizeof(lstr), "LAP  %02d:%02d.%02d", mins, secs % 60, (lap_ms % 1000) / 10);
-    draw_text_sz(160, 496, lstr, COL_WHITE, 26.0f);
-
-    char tstr[32];
-    snprintf(tstr, sizeof(tstr), "TEMP %.1f C", temp_c);
-    draw_text_sz(454, 502, tstr, COL_GREEN, 20.0f);
-
-    draw_glass_card(650, 484, 140, 56, 14, 0xFF19243D, 0xFF101829, lap_running ? COL_M_RED : COL_GREEN);
-    draw_text_centered(720, 504, lap_running ? "STOP LAP" : "START LAP", COL_WHITE, 16.0f);
-    if (hit_box(650, 484, 140, 56)) lap_running = !lap_running;
-
-    draw_glass_card(810, 484, 140, 56, 14, 0xFF19243D, 0xFF101829, COL_CARD_BORDER);
-    draw_text_centered(880, 504, "RESET", COL_SILVER, 16.0f);
-    if (hit_box(810, 484, 140, 56)) { lap_running = 0; lap_ms = 0; }
+    char lstr[32]; snprintf(lstr, sizeof(lstr), "LAP %02d:%02d.%02d   TEMP %.1fC", secs / 60, secs % 60, (lap_ms % 1000) / 10, temp_c);
+    draw_text_sz(80, 444, lstr, COL_WHITE, 24.0f);
+    draw_frosted_card(650, 430, 140, 50, 14, 0xFF132647, 0xFF0B162B, 220, lap_running ? COL_M_RED : COL_GREEN, 0);
+    draw_text_centered(720, 446, lap_running ? "STOP" : "START LAP", COL_WHITE, 15.0f);
+    if (hit_box(650, 430, 140, 50)) lap_running = !lap_running;
+    draw_frosted_card(810, 430, 130, 50, 14, 0xFF132647, 0xFF0B162B, 220, COL_CARD_BORDER, 0);
+    draw_text_centered(875, 446, "RESET", COL_SILVER, 15.0f);
+    if (hit_box(810, 430, 130, 50)) { lap_running = 0; lap_ms = 0; }
 }
 
-/* 2. MEDIA: Full BMW Audio Interface */
+/* MEDIA VIEW */
 static void render_media(void) {
-    draw_glass_card(106, 74, 902, 510, 24, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(138, 98, "BMW CONNECTED MEDIA", COL_BMW_SKY, 20.0f);
-
-    /* Album Art Vinyl Visual */
-    draw_glass_card(144, 152, 260, 260, 24, 0xFF132446, 0xFF0A1120, COL_BMW_BLUE);
-    draw_aa_arc(274, 282, 92, 12, 0.0f, 359.0f, COL_BMW_BLUE, COL_BMW_SKY, 220);
-    draw_aa_arc(274, 282, 52, 8, 0.0f, 359.0f, COL_M_RED, COL_BMW_SKY, 200);
-    draw_text_centered(274, 272, "M", COL_WHITE, 26.0f);
-
-    /* Track Metadata & Spectrum */
-    draw_text_sz(440, 166, tracks[media_track], COL_WHITE, 26.0f);
-    draw_text_sz(440, 206, artists[media_track], COL_SILVER, 16.0f);
-
+    draw_frosted_card(44, 62, 936, 442, 24, 0xFF0B1426, 0xFF070D19, 225, COL_CARD_BORDER, 0);
+    draw_text_sz(80, 88, "BMW CONNECTED MEDIA", COL_BMW_SKY, 18.0f);
+    draw_frosted_card(90, 136, 240, 240, 22, 0xFFD99A4E, 0xFF3E2920, 235, COL_BMW_BLUE, 0);
+    draw_text_centered(210, 234, "SPOTIFY", COL_WHITE, 24.0f);
+    draw_text_sz(372, 148, tracks[media_track], COL_WHITE, 34.0f);
+    draw_text_sz(372, 196, artists[media_track], COL_SILVER, 18.0f);
     for (int b = 0; b < 24; b++) {
-        int bh = media_playing ? (14 + (int)(64.0f * fabsf(sinf(anim_phase * 3.4f + b * 0.55f)))) : 10;
-        uint32_t bc = lerp_col(COL_BMW_BLUE, COL_BMW_SKY, (float)b / 24.0f);
-        if (b > 18) bc = COL_M_RED;
-        fill_rect(440 + b * 22, 336 - bh, 14, bh, bc);
+        int bh = media_playing ? (12 + (int)(58.0f * fabsf(sinf(anim_phase * 3.4f + b * 0.55f)))) : 10;
+        fill_rect(372 + b * 23, 314 - bh, 14, bh, b > 18 ? COL_M_RED : COL_BMW_SKY);
     }
-
-    /* Progress Bar */
-    fill_rect(440, 368, 520, 10, 0xFF1D2740);
-    fill_rect(440, 368, (int)(520 * media_progress), 10, COL_BMW_SKY);
-
-    /* Controls */
-    draw_glass_card(440, 412, 150, 68, 16, 0xFF19243D, 0xFF101728, COL_CARD_BORDER);
-    draw_text_centered(515, 437, "PREV", COL_WHITE, 20.0f);
-    if (hit_box(440, 412, 150, 68)) { media_track = (media_track + 3) % 4; media_progress = 0.0f; }
-
-    draw_glass_card(614, 412, 170, 68, 16, 0xFF0E387A, 0xFF08214A, COL_BMW_SKY);
-    draw_text_centered(699, 437, media_playing ? "PAUSE" : "PLAY", COL_WHITE, 20.0f);
-    if (hit_box(614, 412, 170, 68)) media_playing = !media_playing;
-
-    draw_glass_card(808, 412, 152, 68, 16, 0xFF19243D, 0xFF101728, COL_CARD_BORDER);
-    draw_text_centered(884, 437, "NEXT", COL_WHITE, 20.0f);
-    if (hit_box(808, 412, 152, 68)) { media_track = (media_track + 1) % 4; media_progress = 0.0f; }
+    fill_rect(372, 340, 540, 8, 0xFF1D2940);
+    fill_rect(372, 340, (int)(540 * media_progress), 8, COL_BMW_SKY);
+    draw_frosted_card(372, 378, 160, 64, 16, 0xFF142442, 0xFF0B162A, 220, COL_CARD_BORDER, 0);
+    draw_text_centered(452, 400, "PREV", COL_WHITE, 18.0f);
+    if (hit_box(372, 378, 160, 64)) { media_track = (media_track + 3) % 4; media_progress = 0.0f; }
+    draw_frosted_card(558, 378, 172, 64, 16, 0xFF0E387A, 0xFF08214A, 225, COL_BMW_SKY, 1);
+    draw_text_centered(644, 400, media_playing ? "PAUSE" : "PLAY", COL_WHITE, 18.0f);
+    if (hit_box(558, 378, 172, 64)) media_playing = !media_playing;
+    draw_frosted_card(754, 378, 158, 64, 16, 0xFF142442, 0xFF0B162A, 220, COL_CARD_BORDER, 0);
+    draw_text_centered(833, 400, "NEXT", COL_WHITE, 18.0f);
+    if (hit_box(754, 378, 158, 64)) { media_track = (media_track + 1) % 4; media_progress = 0.0f; }
 }
 
-/* 3. VEHICLE: Live Hardware & Kernel Diagnostics */
+/* APPS LAUNCHER OVERLAY (AAOS Style Grid) */
+static void render_apps(void) {
+    draw_frosted_card(80, 66, 864, 434, 24, 0xFF0C172B, 0xFF070E1B, 232, COL_BMW_BLUE, 1);
+    draw_text_sz(116, 92, "APACHEOS APPLICATIONS", COL_WHITE, 24.0f);
+    const char *app_names[6] = {"Navigation", "Sport Gauges", "Spotify Media", "Bike Telemetry", "System Setup", "Cruise Demo"};
+    const int targets[6] = {VIEW_HOME, VIEW_SPORT, VIEW_MEDIA, VIEW_VEHICLE, VIEW_SYSTEM, -1};
+    for (int i = 0; i < 6; i++) {
+        int col = i % 3, row = i / 3;
+        int ax = 122 + col * 268, ay = 148 + row * 164;
+        draw_frosted_card(ax, ay, 240, 140, 18, 0xFF142A4F, 0xFF0B1933, 225, COL_BMW_SKY, 1);
+        draw_text_centered(ax + 120, ay + 58, app_names[i], COL_WHITE, 18.0f);
+        if (hit_box(ax, ay, 240, 140)) {
+            if (targets[i] >= 0) current_view = targets[i];
+            else { map_cruise = !map_cruise; current_view = VIEW_HOME; }
+        }
+    }
+}
+
+/* VEHICLE TELEMETRY VIEW */
 static void render_vehicle(int bat_pct, int volt_mv, int curr_ma, float temp_c,
                            long uptime_s, unsigned long free_mb, unsigned long total_mb) {
-    draw_glass_card(106, 74, 442, 246, 22, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(130, 96, "POWER & CHARGING (BQ2560X)", COL_M_RED, 16.0f);
-    char buf[128];
-    snprintf(buf, sizeof(buf), "CHARGE:    %d %%", bat_pct);
-    draw_text_sz(130, 140, buf, COL_GREEN, 26.0f);
-    snprintf(buf, sizeof(buf), "VOLTAGE:   %d mV", volt_mv);
-    draw_text_sz(130, 186, buf, COL_WHITE, 20.0f);
-    snprintf(buf, sizeof(buf), "CURRENT:   %d mA", curr_ma);
-    draw_text_sz(130, 224, buf, COL_SILVER, 20.0f);
-    snprintf(buf, sizeof(buf), "BATTERY T: %.1f C", temp_c);
-    draw_text_sz(130, 262, buf, COL_CYAN, 20.0f);
-
-    draw_glass_card(566, 74, 442, 246, 22, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(590, 96, "LINUX KERNEL & MEMORY", COL_BMW_SKY, 16.0f);
+    draw_frosted_card(44, 62, 936, 442, 24, 0xFF0B1426, 0xFF070D19, 225, COL_CARD_BORDER, 0);
+    draw_text_sz(80, 86, "VEHICLE & KERNEL DIAGNOSTICS", COL_BMW_SKY, 18.0f);
+    char b[128];
     unsigned long used_mb = total_mb > free_mb ? (total_mb - free_mb) : 0;
-    snprintf(buf, sizeof(buf), "RAM USED:  %lu / %lu MB", used_mb, total_mb);
-    draw_text_sz(590, 140, buf, COL_WHITE, 26.0f);
-    snprintf(buf, sizeof(buf), "KERNEL:    4.4.146+ armv7l");
-    draw_text_sz(590, 186, buf, COL_SILVER, 20.0f);
-    snprintf(buf, sizeof(buf), "ROOTFS:    Alpine Linux 3.20.3");
-    draw_text_sz(590, 224, buf, COL_SILVER, 20.0f);
-    snprintf(buf, sizeof(buf), "UPTIME:    %ld sec", uptime_s);
-    draw_text_sz(590, 262, buf, COL_GREEN, 20.0f);
-
-    draw_glass_card(106, 338, 902, 246, 22, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(130, 362, "HARDWARE INTERFACES & EVDEV", COL_BMW_SKY, 16.0f);
-    snprintf(buf, sizeof(buf), "DISPLAY:   1024x600 Landscape (mtkfb 32bpp, 0%% Android)");
-    draw_text_sz(130, 404, buf, COL_WHITE, 20.0f);
-    snprintf(buf, sizeof(buf), "TOUCH:     %s   |   KEYPAD: %s",
-             touch_fd >= 0 ? "gt9xx Active" : "Missing",
-             kpd_fd >= 0 ? "mtk-kpd Active" : "Missing");
-    draw_text_sz(130, 444, buf, COL_SILVER, 20.0f);
-    snprintf(buf, sizeof(buf), "USB LINK:  CDC-ACM Serial (/dev/ttyGS0) + RNDIS (172.16.42.1)");
-    draw_text_sz(130, 484, buf, COL_CYAN, 20.0f);
-    snprintf(buf, sizeof(buf), "LAST TAP:  X=%d  Y=%d", touch_x, touch_y);
-    draw_text_sz(130, 524, buf, COL_AMBER, 20.0f);
+    snprintf(b, sizeof(b), "BATTERY:  %d%%  |  %d mV  |  %d mA  |  %.1f C", bat_pct, volt_mv, curr_ma, temp_c);
+    draw_text_sz(80, 144, b, COL_GREEN, 24.0f);
+    snprintf(b, sizeof(b), "RAM USED: %lu MB / %lu MB   (Alpine Linux 3.20.3 ARMv7)", used_mb, total_mb);
+    draw_text_sz(80, 196, b, COL_WHITE, 18.0f);
+    snprintf(b, sizeof(b), "KERNEL:   4.4.146+ armv7l   |   UPTIME: %ld sec", uptime_s);
+    draw_text_sz(80, 242, b, COL_SILVER, 18.0f);
+    snprintf(b, sizeof(b), "DISPLAY:  1024x600 RGBA_8888 Double-Buffered (mtkfb)");
+    draw_text_sz(80, 288, b, COL_SILVER, 18.0f);
+    snprintf(b, sizeof(b), "INPUTS:   %s   |   %s", touch_fd >= 0 ? "gt9xx Touch" : "No Touch", kpd_fd >= 0 ? "mtk-kpd Keys" : "No Keys");
+    draw_text_sz(80, 334, b, COL_CYAN, 18.0f);
+    snprintf(b, sizeof(b), "USB LINK: CDC-ACM (/dev/ttyGS0) + RNDIS (172.16.42.1)");
+    draw_text_sz(80, 380, b, COL_SILVER, 18.0f);
+    snprintf(b, sizeof(b), "AUDIO:    mt-snd-card (/dev/snd/pcmC0D0p)");
+    draw_text_sz(80, 426, b, COL_AMBER, 18.0f);
 }
 
-/* 4. SYSTEM: Brightness Slider, Ride Modes, Power Controls */
+/* SYSTEM SETTINGS VIEW */
 static void render_system(void) {
-    draw_glass_card(106, 74, 902, 510, 24, COL_CARD_TOP, COL_CARD_BOT, COL_CARD_BORDER);
-    draw_text_sz(138, 98, "iDRIVE SYSTEM & DISPLAY CONTROLS", COL_BMW_SKY, 20.0f);
+    draw_frosted_card(44, 62, 936, 442, 24, 0xFF0B1426, 0xFF070D19, 225, COL_CARD_BORDER, 0);
+    draw_text_sz(80, 86, "iDRIVE X SYSTEM SETTINGS", COL_BMW_SKY, 18.0f);
+    char bbuf[64]; snprintf(bbuf, sizeof(bbuf), "DISPLAY BRIGHTNESS: %d%%", (brightness_level * 100) / 255);
+    draw_text_sz(80, 138, bbuf, COL_WHITE, 18.0f);
+    int sx = 80, sy = 176, sw = 864, sh = 44;
+    draw_frosted_card(sx, sy, sw, sh, 12, 0xFF0F192B, 0xFF09101C, 220, COL_CARD_BORDER, 0);
+    int fill = ((brightness_level - 20) * (sw - 8)) / (255 - 20); if (fill < 16) fill = 16;
+    fill_rounded_pill(sx + 4, sy + 4, fill, sh - 8, 10, COL_BMW_SKY, 230);
+    if (drag_box(sx, sy - 12, sw, sh + 24)) write_brightness(20 + ((touch_x - sx) * (255 - 20)) / sw);
 
-    /* Touch-Draggable Brightness Slider */
-    char bbuf[64];
-    snprintf(bbuf, sizeof(bbuf), "DISPLAY BRIGHTNESS:  %d%%", (brightness_level * 100) / 255);
-    draw_text_sz(138, 148, bbuf, COL_WHITE, 20.0f);
-
-    int sx = 138, sy = 188, sw = 838, sh = 46;
-    draw_glass_card(sx, sy, sw, sh, 14, 0xFF0E1422, 0xFF090D17, COL_CARD_BORDER);
-    int fill = ((brightness_level - 20) * (sw - 8)) / (255 - 20);
-    if (fill < 16) fill = 16;
-    fill_rounded_pill(sx + 4, sy + 4, fill, sh - 8, 10, COL_BMW_SKY, 220);
-    if (drag_box(sx, sy - 10, sw, sh + 20)) {
-        int val = 20 + ((touch_x - sx) * (255 - 20)) / sw;
-        write_brightness(val);
-    }
-
-    /* Ride Mode Buttons */
-    draw_text_sz(138, 262, "RIDE MODE PROFILE", COL_SILVER, 16.0f);
+    draw_text_sz(80, 250, "RIDE MODE", COL_SILVER, 15.0f);
     for (int m = 0; m < 4; m++) {
-        int mx = 138 + m * 214;
-        int my = 294;
+        int mx = 80 + m * 220, my = 280;
         int active = (ride_mode == m);
-        draw_glass_card(mx, my, 198, 72, 16,
-                        active ? 0xFF162747 : 0xFF131928,
-                        active ? 0xFF0C162B : 0xFF0B0F1A,
-                        active ? mode_colors[m] : COL_CARD_BORDER);
-        draw_text_centered(mx + 99, my + 26, mode_names[m],
-                           active ? mode_colors[m] : COL_SILVER, 20.0f);
-        if (hit_box(mx, my, 198, 72)) ride_mode = m;
+        draw_frosted_card(mx, my, 204, 68, 16, 0xFF132442, 0xFF0B162A, 220, active ? mode_colors[m] : COL_CARD_BORDER, active);
+        draw_text_centered(mx + 102, my + 24, mode_names[m], active ? mode_colors[m] : COL_SILVER, 18.0f);
+        if (hit_box(mx, my, 204, 68)) ride_mode = m;
     }
 
-    /* Power Controls */
-    draw_glass_card(138, 434, 260, 84, 18, 0xFF10316B, 0xFF0A1D42, COL_BMW_SKY);
-    draw_text_centered(268, 466, "REBOOT SYSTEM", COL_WHITE, 20.0f);
-    if (hit_box(138, 434, 260, 84)) {
-        sync();
-        reboot(RB_AUTOBOOT);
-    }
+    draw_frosted_card(80, 392, 260, 74, 16, 0xFF10316B, 0xFF0A1D42, 230, COL_BMW_SKY, 0);
+    draw_text_centered(210, 419, "REBOOT SYSTEM", COL_WHITE, 18.0f);
+    if (hit_box(80, 392, 260, 74)) { sync(); reboot(RB_AUTOBOOT); }
 
-    draw_glass_card(422, 434, 260, 84, 18, COL_M_RED_DARK, 0xFF33060A, COL_M_RED);
-    draw_text_centered(552, 466, "POWER OFF", COL_WHITE, 20.0f);
-    if (hit_box(422, 434, 260, 84)) {
-        sync();
-        reboot(RB_POWER_OFF);
-    }
+    draw_frosted_card(364, 392, 260, 74, 16, 0xFF5A0B12, 0xFF33060A, 230, COL_M_RED, 0);
+    draw_text_centered(494, 419, "POWER OFF", COL_WHITE, 18.0f);
+    if (hit_box(364, 392, 260, 74)) { sync(); reboot(RB_POWER_OFF); }
 }
 
 int main(void) {
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
-
     if (init_fb() < 0) return 1;
     init_inputs();
     init_font();
-    build_bg_cache();
-    write_brightness(210);
+    write_brightness(215);
 
     while (running) {
         poll_inputs();
         anim_phase += 0.033f;
+        if (map_cruise) map_cam_y -= 1.4f;
         if (media_playing) {
             media_progress += 0.0015f;
-            if (media_progress > 1.0f) {
-                media_progress = 0.0f;
-                media_track = (media_track + 1) % 4;
-            }
+            if (media_progress > 1.0f) { media_progress = 0.0f; media_track = (media_track + 1) % 4; }
         }
         if (lap_running) lap_ms += 33;
 
@@ -1045,30 +930,24 @@ int main(void) {
         int volt_uv = read_sysfs_int("/sys/class/power_supply/battery/voltage_now", 0);
         int curr_ua = read_sysfs_int("/sys/class/power_supply/battery/current_now", 0);
         int temp_d = read_sysfs_int("/sys/class/power_supply/battery/temp", 300);
-        char bat_status[32] = "IDLE";
-        read_sysfs_str("/sys/class/power_supply/battery/status", bat_status, sizeof(bat_status));
 
         struct sysinfo si;
         sysinfo(&si);
         unsigned long total_mb = (si.totalram * si.mem_unit) / (1024 * 1024);
         unsigned long free_mb = ((si.freeram + si.bufferram) * si.mem_unit) / (1024 * 1024);
 
-        memcpy(backbuf, bg_cache, sizeof(backbuf));
-        draw_header(bat_pct, bat_status, temp_d / 10.0f);
-        draw_idrive_dock();
+        /* Always render the live 3D map as the BMW iDrive X backdrop */
+        render_idrive_x_map();
+        draw_top_status(bat_pct, temp_d / 10.0f);
 
-        if (current_tab == TAB_HOME) {
-            render_home(bat_pct, volt_uv / 1000, curr_ua / 1000, temp_d / 10.0f, free_mb, total_mb);
-        } else if (current_tab == TAB_SPORT) {
-            render_sport(temp_d / 10.0f);
-        } else if (current_tab == TAB_MEDIA) {
-            render_media();
-        } else if (current_tab == TAB_VEHICLE) {
-            render_vehicle(bat_pct, volt_uv / 1000, curr_ua / 1000, temp_d / 10.0f, si.uptime, free_mb, total_mb);
-        } else {
-            render_system();
-        }
+        if (current_view == VIEW_HOME) render_home(bat_pct, free_mb, total_mb);
+        else if (current_view == VIEW_SPORT) render_sport(temp_d / 10.0f);
+        else if (current_view == VIEW_MEDIA) render_media();
+        else if (current_view == VIEW_APPS) render_apps();
+        else if (current_view == VIEW_VEHICLE) render_vehicle(bat_pct, volt_uv / 1000, curr_ua / 1000, temp_d / 10.0f, si.uptime, free_mb, total_mb);
+        else render_system();
 
+        draw_bottom_dock();
         present_fb();
         usleep(33000);
     }
