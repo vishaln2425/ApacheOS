@@ -23,6 +23,7 @@
 #include "../tools/link_shm.h"
 #include "../tools/mirror_shm.h"
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -397,6 +398,31 @@ static inline uint32_t mix_px(uint32_t dst, uint32_t col, uint32_t a) {
     uint32_t g = ((((col >> 8) & 0xFF) * a) + (((dst >> 8) & 0xFF) * inv)) >> 8;
     uint32_t b = (((col & 0xFF) * a) + ((dst & 0xFF) * inv)) >> 8;
     return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static float ease_out_quart(float t) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    float u = 1.0f - t;
+    return 1.0f - u * u * u * u;
+}
+
+/* Split a loop over [0, n) across the four Cortex-A53 cores (the caller runs the last slice). */
+typedef void (*par_fn)(int i0, int i1, void *ctx);
+typedef struct { par_fn fn; int i0, i1; void *ctx; } par_job;
+static void *par_entry(void *p) { par_job *j = (par_job *)p; j->fn(j->i0, j->i1, j->ctx); return NULL; }
+static void par_for(int n, par_fn fn, void *ctx) {
+    enum { NT = 4 };
+    pthread_t th[NT - 1];
+    par_job jobs[NT];
+    int started[NT - 1];
+    for (int k = 0; k < NT; k++) { jobs[k].fn = fn; jobs[k].ctx = ctx; jobs[k].i0 = n * k / NT; jobs[k].i1 = n * (k + 1) / NT; }
+    for (int k = 0; k < NT - 1; k++) started[k] = pthread_create(&th[k], NULL, par_entry, &jobs[k]) == 0;
+    fn(jobs[NT - 1].i0, jobs[NT - 1].i1, ctx);
+    for (int k = 0; k < NT - 1; k++) {
+        if (started[k]) pthread_join(th[k], NULL);
+        else fn(jobs[k].i0, jobs[k].i1, ctx);
+    }
 }
 
 static inline void blend_px(int x, int y, uint32_t col, uint8_t a) {
@@ -1111,14 +1137,45 @@ static void poll_inputs(void) {
  * valid once both pages hold the same full frame, so the first present after a full one is widened. */
 static int fb_other_page_stale = 0;
 
+/* Rotate in tiles so each framebuffer row is written front to back: the panel memory is
+ * write-combined, and a column-at-a-time loop scatters every write 2.4 KB apart. */
+typedef struct { uint32_t *dst; uint32_t stride32; int x0, y0, y1, swap_rb; } rot_job;
+static void rotate_cols(int i0, int i1, void *ctx) {
+    const rot_job *r = (const rot_job *)ctx;
+    for (int ty = r->y0; ty < r->y1; ty += 64) {
+        int ty1 = ty + 64 < r->y1 ? ty + 64 : r->y1;
+        for (int lx = r->x0 + i0; lx < r->x0 + i1; lx++) {
+            uint32_t *drow = &r->dst[lx * r->stride32];
+            const uint32_t *src = &backbuf[lx];
+            if (r->swap_rb) {
+                for (int ly = ty1 - 1; ly >= ty; ly--) {
+                    uint32_t c = src[ly * W];
+                    drow[599 - ly] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+                }
+            } else {
+                for (int ly = ty1 - 1; ly >= ty; ly--) drow[599 - ly] = src[ly * W];
+            }
+        }
+    }
+}
+
 static void present_fb_region(int x0, int y0, int x1, int y1) {
     if (!fb_mem) return;
     int portrait_hw = (vinfo.xres == 600 && vinfo.yres == 1024);
     int swap_rb = (vinfo.red.offset == 0 && vinfo.blue.offset == 16);
     int flipping = vinfo.yres_virtual >= vinfo.yres * 2;
-    int full = (x0 <= 0 && y0 <= 0 && x1 >= W && y1 >= H);
-    if (!full && flipping && fb_other_page_stale) { x0 = 0; y0 = 0; x1 = W; y1 = H; fb_other_page_stale = 0; }
-    else if (full) fb_other_page_stale = flipping;
+    /* With page flipping the page being written last saw the frame before the previous one, so it
+     * also needs whatever the previous present changed: write this region united with the last. */
+    static int lx0 = 0, ly0 = 0, lx1 = W, ly1 = H;
+    int rx0 = x0, ry0 = y0, rx1 = x1, ry1 = y1;
+    if (flipping) {
+        if (fb_other_page_stale) { x0 = 0; y0 = 0; x1 = W; y1 = H; fb_other_page_stale = 0; }
+        if (lx0 < x0) x0 = lx0;
+        if (ly0 < y0) y0 = ly0;
+        if (lx1 > x1) x1 = lx1;
+        if (ly1 > y1) y1 = ly1;
+    }
+    lx0 = rx0; ly0 = ry0; lx1 = rx1; ly1 = ry1;
     uint32_t y_off = 0;
     if (flipping) {
         fb_page = 1 - fb_page;
@@ -1128,18 +1185,9 @@ static void present_fb_region(int x0, int y0, int x1, int y1) {
         uint32_t stride32 = finfo.line_length / 4;
         uint32_t *dst = (uint32_t *)fb_mem + y_off * stride32;
         if (portrait_hw) {
-            for (int ly = y0; ly < y1; ly++) {
-                int px = 599 - ly;
-                uint32_t *src_row = &backbuf[ly * W];
-                if (swap_rb) {
-                    for (int lx = x0; lx < x1; lx++) {
-                        uint32_t c = src_row[lx];
-                        dst[lx * stride32 + px] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
-                    }
-                } else {
-                    for (int lx = x0; lx < x1; lx++) dst[lx * stride32 + px] = src_row[lx];
-                }
-            }
+            rot_job rj = {dst, stride32, x0, y0, y1, swap_rb};
+            if ((x1 - x0) * (y1 - y0) > 40000) par_for(x1 - x0, rotate_cols, &rj);
+            else rotate_cols(0, x1 - x0, &rj);
         } else {
             for (int ly = y0; ly < y1 && ly < (int)vinfo.yres; ly++) {
                 memcpy(&dst[ly * stride32 + x0], &backbuf[ly * W + x0], (size_t)(x1 - x0) * 4);
@@ -1844,7 +1892,12 @@ static void build_view_bg(int media) {
     }
 }
 
-static void draw_climate_group(int x0, float temp, int right_side, float *target) {
+static void climate_hits(int x0, float *target) {
+    if (hit_box(x0 - 8, 518, 44, 78)) { *target -= 0.5f; if (*target < 16.0f) *target = 16.0f; }
+    if (hit_box(x0 + 140, 518, 44, 78)) { *target += 0.5f; if (*target > 28.0f) *target = 28.0f; }
+}
+
+static void draw_climate_group(int x0, float temp, int right_side) {
     const int cy = 552;
     draw_line_f(x0 + 8, cy, x0 + 18, cy, 1.6f, COL_WHITE, 220);
     char t[16];
@@ -1860,8 +1913,6 @@ static void draw_climate_group(int x0, float temp, int right_side, float *target
     /* Blue (cool) under the set-point, red (warm) under the seat, as on iDrive */
     fill_rounded_pill(x0 + 4, 570, 84, 3, 1, COL_CLIM_BLUE, 255);
     fill_rounded_pill(x0 + 92, 570, 80, 3, 1, COL_CLIM_RED, 255);
-    if (hit_box(x0 - 8, 518, 44, 78)) { *target -= 0.5f; if (*target < 16.0f) *target = 16.0f; }
-    if (hit_box(x0 + 140, 518, 44, 78)) { *target += 0.5f; if (*target > 28.0f) *target = 28.0f; }
 }
 
 static void request_projection(int aa_live) {
@@ -1875,8 +1926,29 @@ static void request_projection(int aa_live) {
     }
 }
 
-static void draw_dock(void) {
-    /* Black glass floor with a blue rim, then the control strip */
+/* Dock: rendered into a cache only when its state changes (it used to cost 16 ms a frame); the
+ * active-screen indicator is drawn on top and glides between icons. */
+#define DOCK_H (H - 512)
+static uint32_t dock_cache[PW * DOCK_H * SS];
+static uint32_t dock_key = 0;
+static float dock_ind_x = -1.0f;
+static uint64_t dock_ind_ms = 0;
+
+static int dock_target(int i) {
+    switch (i) {
+        case 0: return VIEW_MEDIA;
+        case 1: return VIEW_HOME;
+        case 2: return VIEW_PHONE;
+        case 3: return current_view == VIEW_HOME ? VIEW_APPS : VIEW_HOME;
+        case 4: return VIEW_SYSTEM;
+        case 5: return VIEW_VEHICLE;
+        default: return VIEW_SPORT;
+    }
+}
+static int dock_active(int i) { return current_view == dock_target(i) && i != 1 && i != 3; }
+#define DOCK_ICON_X(i) (316 + (i) * 66)
+
+static void dock_render(void) {
     for (int y = 512 * SS; y < PH; y++) {
         uint32_t c = lerp_col(0xFF05070D, 0xFF02030A, (float)(y - 512 * SS) / (PH - 512 * SS));
         uint32_t *row = &backbuf[y * PW];
@@ -1888,34 +1960,69 @@ static void draw_dock(void) {
     for (int k = 0; k < 4; k++) fill_rounded_pill(57, 523, 910, 28 - k * 6, 21, COL_WHITE, 4);
     stroke_rounded(56.5f, 522.5f, 911.0f, 63.0f, 21.5f, 1.0f, COL_WHITE, 26);
     fill_rect_alpha(78, 523, 868, 1, COL_WHITE, 50);
-
     ico_seat((float)26, 552.0f, 0.9f, COL_WHITE, 225);
-    draw_climate_group(70, climate_left, 0, &climate_left);
-
-    const int cy = 552;
+    draw_climate_group(70, climate_left, 0);
     for (int i = 0; i < 7; i++) {
-        int cx = 316 + i * 66, target, icon = -1;
+        int cx = DOCK_ICON_X(i), icon = -1;
         switch (i) {
-            case 0: target = VIEW_MEDIA; icon = ICON_DOCK_MUSIC; break;
-            case 1: target = VIEW_HOME; icon = ICON_DOCK_NAV; break;
-            case 2: target = VIEW_PHONE; icon = ICON_DOCK_PHONE; break;
-            case 3: target = current_view == VIEW_HOME ? VIEW_APPS : VIEW_HOME;
-                    icon = current_view == VIEW_HOME ? ICON_DOCK_APPS : ICON_DOCK_HOME; break;
-            case 4: target = VIEW_SYSTEM; icon = ICON_DOCK_FAN; break;
-            case 5: target = VIEW_VEHICLE; icon = ICON_DOCK_CAR; break;
-            default: target = VIEW_SPORT; break;
+            case 0: icon = ICON_DOCK_MUSIC; break;
+            case 1: icon = ICON_DOCK_NAV; break;
+            case 2: icon = ICON_DOCK_PHONE; break;
+            case 3: icon = current_view == VIEW_HOME ? ICON_DOCK_APPS : ICON_DOCK_HOME; break;
+            case 4: icon = ICON_DOCK_FAN; break;
+            case 5: icon = ICON_DOCK_CAR; break;
         }
-        int active = current_view == target && i != 1 && i != 3;
-        uint32_t col = active ? COL_SEL : COL_WHITE;
-        if (icon >= 0) draw_icon(icon, (float)cx, (float)cy, col, 240);
-        else for (int b = 0; b < 3; b++) fill_rounded_pill(cx - 14 + b * 10, cy - 3, 8, 7, 2, col, 235);
-        if (hit_box(cx - 30, 516, 60, 84)) {
-            current_view = target;
+        uint32_t col = dock_active(i) ? COL_SEL : COL_WHITE;
+        if (icon >= 0) draw_icon(icon, (float)cx, 552.0f, col, 240);
+        else for (int b = 0; b < 3; b++) fill_rounded_pill(cx - 14 + b * 10, 549, 8, 7, 2, col, 235);
+    }
+    draw_climate_group(782, climate_right, 1);
+}
+
+/* Draws the dock (from cache when unchanged) and its sliding indicator. */
+static void dock_paint(void) {
+    uint32_t key = 2166136261u;
+    int k[4] = {current_view, (int)(climate_left * 10.0f), (int)(climate_right * 10.0f), current_view == VIEW_HOME};
+    for (int i = 0; i < 4; i++) key = (key ^ (uint32_t)k[i]) * 16777619u;
+    if (key != dock_key) {
+        dock_render();
+        memcpy(dock_cache, &backbuf[512 * SS * PW], sizeof(dock_cache));
+        dock_key = key;
+    } else {
+        memcpy(&backbuf[512 * SS * PW], dock_cache, sizeof(dock_cache));
+    }
+    float target = -1.0f;
+    for (int i = 0; i < 7; i++) if (dock_active(i)) target = (float)DOCK_ICON_X(i);
+    float dt = dock_ind_ms ? (float)(frame_ms - dock_ind_ms) / 1000.0f : 0.016f;
+    if (dt > 0.1f) dt = 0.1f;
+    dock_ind_ms = frame_ms;
+    if (target < 0.0f) { dock_ind_x = -1.0f; return; }
+    if (dock_ind_x < 0.0f) dock_ind_x = target;
+    dock_ind_x += (target - dock_ind_x) * (1.0f - expf(-dt * 16.0f));
+    if (fabsf(target - dock_ind_x) < 0.3f) dock_ind_x = target;
+    int ix = (int)lroundf(dock_ind_x);
+    for (int g = 3; g >= 1; g--) fill_rounded_pill(ix - 12 - g * 3, 576 - g, 24 + g * 6, 3 + g * 2, 3 + g, COL_SEL, (uint8_t)(14 * (4 - g)));
+    fill_rounded_pill(ix - 12, 576, 24, 3, 1, COL_SEL, 255);
+}
+static int dock_indicator_moving(void) {
+    for (int i = 0; i < 7; i++) if (dock_active(i)) return fabsf((float)DOCK_ICON_X(i) - dock_ind_x) > 0.3f;
+    return 0;
+}
+
+static void dock_hits(void) {
+    climate_hits(70, &climate_left);
+    climate_hits(782, &climate_right);
+    for (int i = 0; i < 7; i++) {
+        if (hit_box(DOCK_ICON_X(i) - 30, 516, 60, 84)) {
+            current_view = dock_target(i);
             if (i == 1) map_full = 0;
         }
     }
+}
 
-    draw_climate_group(782, climate_right, 1, &climate_right);
+static void draw_dock(void) {
+    dock_paint();
+    dock_hits();
 }
 
 /* Suggestion app tile (rounded gradient square + white glyph) */
@@ -1996,6 +2103,8 @@ static void ico_track(float cx, float cy, int dir, uint32_t col, uint8_t a) {
 }
 
 static int nav_banner_live(void);
+static void ov_present(int rx0, int ry0, int rx1, int ry1);
+static int force_full = 0;
 
 /* Live-map control: gestures on the tablet move the phone's Google camera. Sent as short text
  * datagrams to the phone (the mirror sender) on UDP :5303: "drag dx dy" in stream pixels,
@@ -2694,7 +2803,7 @@ static void wg_fast_frame(void) {
     wg_scroll_update();
     wg_compose();
     wg_rail();
-    present_fb_region(WG_RX0, 44, WG_RX1, 512);
+    ov_present(WG_RX0, 44, WG_RX1, 512);
 }
 
 static void render_home(int aa_live) {
@@ -3555,10 +3664,9 @@ static void render_notifs(void) {
 static int toast_visible(void) { return toast_until > frame_ms; }
 
 static void draw_toast(void) {
-    float t = (float)(frame_ms - toast_start) / 220.0f;
-    if (t > 1.0f) t = 1.0f;
-    float out = (float)(toast_until - frame_ms) / 300.0f;
-    if (out < 1.0f) t = out < 0.0f ? 0.0f : out;
+    float t = ease_out_quart((float)(frame_ms - toast_start) / 420.0f);
+    float out = (float)(toast_until - frame_ms) / 320.0f;
+    if (out < 1.0f) t = ease_out_quart(out < 0.0f ? 0.0f : out);
     int y = 48 - (int)((1.0f - t) * 30.0f);
     uint8_t a = (uint8_t)(t * 245.0f);
     draw_idrive_3d_card(262, y, 500, 76, 18, 0xFF15213A, 0xFF0C1426, a, COL_BMW_SKY, 1);
@@ -3599,6 +3707,147 @@ static void draw_incoming_call(void) {
     draw_circle_f(624.0f, (float)CALL_BTN_Y, 36.0f, 0xFF16A34A, 255);
     ico_phone(624.0f, (float)CALL_BTN_Y, COL_WHITE, 255);
     draw_text_centered(624, CALL_BTN_Y + 44, "Answer", COL_TEXT_2, 13.0f);
+}
+
+/* =========================================================================
+ * Animation: screen changes run on two snapshots (old and new screen) composited with an ease-out
+ * glide and cross-fade, never full redraws; the touch ripple and the notification toast are
+ * overlays drawn over a saved clean copy of their area, so they animate at display rate on top of
+ * whatever path drew the frame.
+ * ========================================================================= */
+static uint32_t snap_old[PW * PH], snap_new[PW * PH], ov_base[PW * PH];
+static int trans_active = 0, trans_dir = 1, trans_fade_only = 0, trans_dock_live = 0;
+static uint64_t trans_t0 = 0;
+#define TRANS_MS 360
+
+
+static inline uint32_t mix256(uint32_t a, uint32_t b, uint32_t t) {
+    uint32_t it = 256 - t;
+    uint32_t rb = (((a & 0xFF00FFu) * it + (b & 0xFF00FFu) * t) >> 8) & 0xFF00FFu;
+    uint32_t g = (((a & 0x00FF00u) * it + (b & 0x00FF00u) * t) >> 8) & 0x00FF00u;
+    return 0xFF000000u | rb | g;
+}
+
+typedef struct { int y0, off_old, off_new; uint32_t t; } comp_job;
+static void compose_slice(int i0, int i1, void *ctx) {
+    const comp_job *c = (const comp_job *)ctx;
+    int off_old = c->off_old, off_new = c->off_new;
+    uint32_t t = c->t;
+    for (int y = c->y0 + i0; y < c->y0 + i1; y++) {
+        const uint32_t *o = &snap_old[y * PW], *n = &snap_new[y * PW];
+        uint32_t *d = &backbuf[y * PW];
+        for (int x = 0; x < PW; x++) {
+            int ox = x - off_old, nx = x - off_new;
+            if (ox < 0) ox = 0; else if (ox >= PW) ox = PW - 1;
+            if (nx < 0) nx = 0; else if (nx >= PW) nx = PW - 1;
+            d[x] = mix256(o[ox], n[nx], t);
+        }
+    }
+}
+static void compose_rows(int y0, int y1, int off_old, int off_new, uint32_t t) {
+    comp_job c = {y0, off_old, off_new, t};
+    par_for(y1 - y0, compose_slice, &c);
+}
+
+/* p: linear progress 0..1. Content glides in from the side it belongs to while the old screen
+ * drifts the other way and fades; status bar cross-fades in place; the dock stays live. */
+static void trans_compose(float p) {
+    float e = ease_out_quart(p);
+    float fade = ease_out_quart(p * 1.15f);
+    uint32_t t = (uint32_t)(fade * 256.0f);
+    int on = trans_fade_only ? 0 : (int)lroundf((1.0f - e) * 64.0f * SS) * trans_dir;
+    int oo = trans_fade_only ? 0 : -(int)lroundf(e * 24.0f * SS) * trans_dir;
+    int content_end = trans_dock_live ? 512 * SS : PH;
+    compose_rows(0, 44 * SS, 0, 0, t);
+    compose_rows(44 * SS, content_end, oo, on, t);
+    if (trans_dock_live) dock_paint();
+}
+
+/* ---- Overlays (0: touch ripple, 1: toast) ---- */
+typedef struct { int on, dirty, x0, y0, x1, y1; } ov_t;
+static ov_t ov[2];
+static int rp_x, rp_y;
+static uint64_t rp_t0;
+#define RIPPLE_MS 420
+
+static void ov_capture(ov_t *b) {
+    for (int y = b->y0 * SS; y < b->y1 * SS; y++)
+        memcpy(&ov_base[y * PW + b->x0 * SS], &backbuf[y * PW + b->x0 * SS], (size_t)(b->x1 - b->x0) * SS * 4);
+}
+
+static void ripple_start(int x, int y) {
+    ov_t *b = &ov[0];
+    if (b->on || b->dirty) {
+        for (int yy = b->y0 * SS; yy < b->y1 * SS; yy++)
+            memcpy(&backbuf[yy * PW + b->x0 * SS], &ov_base[yy * PW + b->x0 * SS], (size_t)(b->x1 - b->x0) * SS * 4);
+    }
+    rp_x = x; rp_y = y; rp_t0 = frame_ms;
+    b->x0 = x - 64 < 0 ? 0 : x - 64; b->y0 = y - 64 < 0 ? 0 : y - 64;
+    b->x1 = x + 64 > W ? W : x + 64; b->y1 = y + 64 > H ? H : y + 64;
+    ov_capture(b);
+    b->on = 1; b->dirty = 1;
+}
+
+static void toast_overlay_sync(void) {
+    ov_t *b = &ov[1];
+    int vis = toast_visible();
+    if (vis && !b->on) {
+        b->x0 = 250; b->y0 = 8; b->x1 = 776; b->y1 = 140;
+        ov_capture(b);
+        b->on = 1; b->dirty = 1;
+    } else if (!vis && b->on) {
+        b->on = 0; /* stays dirty for one clean-up present */
+    }
+}
+
+static void draw_ripple(void) {
+    float p = (float)(frame_ms - rp_t0) / (float)RIPPLE_MS;
+    if (p >= 1.0f || press_moved) { ov[0].on = 0; return; }
+    float e = ease_out_quart(p), r = 14.0f + 40.0f * e, fade = (1.0f - p) * (1.0f - p);
+    float cx = rp_x * SS, cy = rp_y * SS, R = r * SS;
+    int x0 = ov[0].x0 * SS, y0 = ov[0].y0 * SS, x1 = ov[0].x1 * SS, y1 = ov[0].y1 * SS;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            float dx = x + 0.5f - cx, dy = y + 0.5f - cy, d = sqrtf(dx * dx + dy * dy);
+            if (d > R + 1.5f * SS) continue;
+            float g = 1.0f - d / R;
+            float a = (g > 0 ? g * g * 90.0f : 0.0f) + fmaxf(0.0f, 1.0f - fabsf(d - R) / (1.5f * SS)) * 120.0f;
+            a *= fade;
+            if (a >= 1.0f) blend_px(x, y, COL_SEL, (uint8_t)(a > 255 ? 255 : a));
+        }
+    }
+}
+
+static int ov_animating(void) { return ov[0].on || ov[0].dirty || (ov[1].on && (frame_ms - toast_start < 450 || toast_until - frame_ms < 400)) || (!ov[1].on && ov[1].dirty); }
+
+/* Finish a frame whose freshly drawn area is R: refresh overlay backdrops inside R, restore them
+ * outside R (the overlay drawn last frame is still there), draw overlays, present R + overlays. */
+static void ov_present(int rx0, int ry0, int rx1, int ry1) {
+    toast_overlay_sync();
+    int bx0 = rx0, by0 = ry0, bx1 = rx1, by1 = ry1;
+    if (rx1 <= rx0 || ry1 <= ry0) { bx0 = by0 = 1 << 20; bx1 = by1 = -1; }
+    for (int i = 0; i < 2; i++) {
+        ov_t *b = &ov[i];
+        if (!b->on && !b->dirty) continue;
+        for (int y = b->y0; y < b->y1; y++) {
+            int in_y = y >= ry0 && y < ry1;
+            for (int sy = y * SS; sy < (y + 1) * SS; sy++) {
+                uint32_t *bk = &backbuf[sy * PW], *bs = &ov_base[sy * PW];
+                for (int x = b->x0 * SS; x < b->x1 * SS; x++) {
+                    if (in_y && x >= rx0 * SS && x < rx1 * SS) bs[x] = bk[x];
+                    else bk[x] = bs[x];
+                }
+            }
+        }
+        if (b->x0 < bx0) bx0 = b->x0;
+        if (b->y0 < by0) by0 = b->y0;
+        if (b->x1 > bx1) bx1 = b->x1;
+        if (b->y1 > by1) by1 = b->y1;
+        if (!b->on) b->dirty = 0;
+    }
+    if (ov[0].on) draw_ripple();
+    if (ov[1].on) draw_toast();
+    if (bx1 > bx0 && by1 > by0) present_fb_region(bx0, by0, bx1, by1);
 }
 
 int main(void) {
@@ -3667,12 +3916,26 @@ int main(void) {
         int aa_live = (aa_shm && aa_shm->magic == AA_SHM_MAGIC && aa_shm->active == 1);
         frame_aa_live = aa_live;
 
+        /* Screen change in progress: composite the two snapshots; a touch finishes it at once */
+        if (trans_active) {
+            float p = (float)(mono_ms() - trans_t0) / (float)TRANS_MS;
+            if (p >= 1.0f || touch_just_pressed || ringing) {
+                trans_active = 0;
+                force_full = 1;
+            } else {
+                trans_compose(p);
+                present_fb();
+                continue;
+            }
+        }
+        if (touch_just_pressed && !ringing) ripple_start(touch_x, touch_y);
+
         /* Widget swipe fast path: a press in the stack (or its snap animation) redraws only the column */
         {
             int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= 44 && press_y0 < 508;
             int col_active = (touch_down && in_col) || (!touch_down && wg_animating());
-            if (wg_fast_ok && col_active && !touch_released && current_view == VIEW_HOME && !map_full && !aa_live &&
-                !aa_fullscreen && !ringing && !toast_visible()) {
+            if (wg_fast_ok && !force_full && col_active && !touch_released && current_view == VIEW_HOME && !map_full &&
+                !aa_live && !aa_fullscreen && !ringing) {
                 wg_fast_frame();
                 continue;
             }
@@ -3684,7 +3947,7 @@ int main(void) {
             static int last_full_live_home = 0;
             static uint32_t drawn_seq = 0;
             int live = !aa_live && !aa_fullscreen && mirror_live();
-            int quiet = !touch_down && !touch_just_pressed && !touch_up_event && !ringing && !toast_visible() && !wg_animating();
+            int quiet = !touch_down && !touch_just_pressed && !touch_up_event && !ringing && !wg_animating() && !force_full;
             int mode = map_full ? 2 : (current_view == VIEW_HOME ? 1 : 0);
             if (live) {
                 if (mirror_landscape()) map_send_layout();
@@ -3702,7 +3965,8 @@ int main(void) {
                     draw_map_buttons(1);
                     draw_nav_banner();
                 }
-                present_fb();
+                if (mode == 2) ov_present(0, 0, W, H);
+                else ov_present(504, 44, W, 512);
                 continue;
             }
             last_full_ms = frame_ms;
@@ -3722,6 +3986,33 @@ int main(void) {
             }
             car_full_ms = frame_ms;
             if (current_view != VIEW_VEHICLE) car_bg_valid = 0;
+        }
+        /* Static screens redraw only on input, new phone data or their clock tick; in between only
+         * the overlays (ripple, toast) animate. */
+        {
+            static uint64_t last_full_ms = 0;
+            static uint32_t last_lseq = 0;
+            uint32_t lseq = link_shm ? link_shm->seq : 0;
+            int idle_view = !aa_live && !map_full &&
+                            (current_view == VIEW_MEDIA || current_view == VIEW_PHONE || current_view == VIEW_NOTIFS);
+            int need = force_full || !idle_view || touch_down || touch_just_pressed || touch_up_event || ringing ||
+                       lseq != last_lseq || frame_ms - last_full_ms >= (current_view == VIEW_MEDIA ? 500u : 1000u) ||
+                       dock_indicator_moving();
+            if (!need) {
+                if (ov_animating()) ov_present(0, 0, 0, 0);
+                else usleep(8000);
+                continue;
+            }
+            last_full_ms = frame_ms;
+            last_lseq = lseq;
+            force_full = 0;
+        }
+        static int drawn_view = -1, drawn_full = 0;
+        int render_view = current_view, render_full = map_full;
+        int view_change = drawn_view >= 0 && (render_view != drawn_view || render_full != drawn_full) && !ringing && !aa_live;
+        if (view_change) {
+            memcpy(snap_old, backbuf, sizeof(backbuf));
+            ov[0].on = ov[0].dirty = 0;
         }
         wg_fast_ok = 0; /* set again below if this full frame is Home */
         int app_bg = !aa_live && !map_full && (current_view == VIEW_MEDIA || current_view == VIEW_PHONE);
@@ -3761,9 +4052,23 @@ int main(void) {
 
             draw_dock();
         }
-        if (ringing) draw_incoming_call();
-        else if (toast_visible()) draw_toast();
-        present_fb();
+        if (ringing) {
+            draw_incoming_call();
+            present_fb();
+        } else if (view_change) {
+            memcpy(snap_new, backbuf, sizeof(backbuf));
+            trans_dir = (render_view == VIEW_HOME && !render_full) ? -1 : 1;
+            trans_fade_only = render_full != drawn_full;
+            trans_dock_live = !render_full && !drawn_full;
+            trans_active = 1;
+            trans_t0 = mono_ms();
+            trans_compose(0.0f);
+            present_fb();
+        } else {
+            ov_present(0, 0, W, H);
+        }
+        drawn_view = render_view;
+        drawn_full = render_full;
 #ifdef __APPLE__
         {
             static int frame_no = 0;
