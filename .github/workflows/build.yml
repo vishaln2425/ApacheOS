@@ -43,7 +43,7 @@ jobs:
         run: |
           cp /etc/resolv.conf build/rootfs/etc/resolv.conf
           mkdir -p build/rootfs/src
-          cp tools/aa_receiver.c tools/aa_shm.h build/rootfs/src/
+          cp tools/aa_receiver.c tools/aa_shm.h tools/aa_cert.h build/rootfs/src/
           sudo chroot build/rootfs /bin/sh -c "
             apk update &&
             apk add --no-cache gcc musl-dev make pkgconf curl tar xz openssl-dev openssl-libs-static &&

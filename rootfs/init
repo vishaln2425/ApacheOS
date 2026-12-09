@@ -44,8 +44,10 @@ if [ -d /sys/kernel/config/usb_gadget ]; then
     ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/"
     UDC=$(ls /sys/class/udc | head -n1)
     [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>/dev/null || true
-    ip link set usb0 up 2>/dev/null || ifconfig usb0 up 2>/dev/null || true
-    ip addr add 172.16.42.1/24 dev usb0 2>/dev/null || ifconfig usb0 172.16.42.1 netmask 255.255.255.0 2>/dev/null || true
+    for nif in usb0 rndis0; do
+        ip link set "$nif" up 2>/dev/null || ifconfig "$nif" up 2>/dev/null || true
+        ip addr add 172.16.42.1/24 dev "$nif" 2>/dev/null || ifconfig "$nif" 172.16.42.1 netmask 255.255.255.0 2>/dev/null || true
+    done
 fi
 
 # 5. Start interactive shell on USB CDC-ACM serial (/dev/ttyGS0) + SSH/Telnet

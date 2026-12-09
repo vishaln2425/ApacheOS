@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <libavcodec/avcodec.h>
@@ -32,6 +33,7 @@
 #include <openssl/x509.h>
 
 #include "aa_shm.h"
+#include "aa_cert.h"
 
 #define AAP_PORT 5277
 #define CH_CTRL  0
@@ -39,6 +41,10 @@
 #define CH_SENS  2
 #define CH_VIDEO 3
 #define CH_AUDIO 4
+#define CH_SPEECH 5
+#define CH_SYS_AUD 6
+#define CH_AV_IN 7
+#define CH_BT    8
 
 #define FLAG_FIRST  0x01
 #define FLAG_LAST   0x02
@@ -127,34 +133,49 @@ static void h264_decode(h264_dec_t *d, const uint8_t *nal, size_t len) {
     }
 }
 
-/* ---- OpenSSL Ephemeral Head-Unit Cert ---- */
+/* ---- OpenSSL Head-Unit Cert ---- */
 static SSL_CTX *create_ssl_ctx(void) {
-    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return NULL;
-    EVP_PKEY *pkey = EVP_RSA_gen(2048);
-    X509 *x509 = X509_new();
-    ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
-    X509_gmtime_adj(X509_get_notBefore(x509), 0);
-    X509_gmtime_adj(X509_get_notAfter(x509), 315360000L);
-    X509_set_pubkey(x509, pkey);
-    X509_NAME *name = X509_get_subject_name(x509);
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"ApacheOS-AA", -1, -1, 0);
-    X509_set_issuer_name(x509, name);
-    X509_sign(x509, pkey, EVP_sha256());
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_cipher_list(ctx, "ALL:@SECLEVEL=0");
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    BIO *cbio = BIO_new_mem_buf(AA_CERT_PEM, -1);
+    BIO *kbio = BIO_new_mem_buf(AA_KEY_PEM, -1);
+    X509 *x509 = PEM_read_bio_X509(cbio, NULL, NULL, NULL);
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL);
+    if (!x509 || !pkey) {
+        fprintf(stderr, "aa_receiver: failed to load AA_CERT_PEM/AA_KEY_PEM\n");
+        ERR_print_errors_fp(stderr);
+        return NULL;
+    }
     SSL_CTX_use_certificate(ctx, x509);
     SSL_CTX_use_PrivateKey(ctx, pkey);
     X509_free(x509);
     EVP_PKEY_free(pkey);
+    BIO_free(cbio);
+    BIO_free(kbio);
     return ctx;
 }
 
 /* ---- AAP Session ---- */
+#define MAX_CH 16
 typedef struct {
-    int fd;
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} ch_reasm_t;
+
+typedef struct {
+    int rfd;
+    int wfd;
     SSL *ssl;
     BIO *rbio, *wbio;
     int tls_ready;
+    int quit;
     h264_dec_t dec;
+    ch_reasm_t reasm[MAX_CH];
 } aa_sess_t;
 
 static int write_exact(int fd, const uint8_t *buf, size_t len) {
@@ -209,62 +230,132 @@ static int aap_send(aa_sess_t *s, uint8_t ch, uint16_t msg_type, const uint8_t *
         (uint8_t)(out_len >> 8),
         (uint8_t)(out_len & 0xff)
     };
-    if (write_exact(s->fd, hdr, 4) < 0) return -1;
-    return write_exact(s->fd, out_ptr, out_len);
+    if (write_exact(s->wfd, hdr, 4) < 0) return -1;
+    return write_exact(s->wfd, out_ptr, out_len);
 }
 
 static void send_service_discovery(aa_sess_t *s) {
     uint8_t vcfg[64], vsink[128], ch_vid[160];
     size_t l = 0;
-    /* VideoConfig: res=2 (1024x600 / 720p), fps=1 (30fps), margin=0, dpi=160 */
-    l += pb_u32(vcfg + l, 1, 2);
+    /* VideoConfig: res=1 (800x480) or 2 (720p), fps=1 (30fps), margin=0, dpi=160 */
+    l += pb_u32(vcfg + l, 1, 1);
     l += pb_u32(vcfg + l, 2, 1);
     l += pb_u32(vcfg + l, 3, 0);
     l += pb_u32(vcfg + l, 4, 0);
     l += pb_u32(vcfg + l, 5, 160);
 
     size_t sl = 0;
-    sl += pb_u32(vsink + sl, 1, 3); /* MEDIA_CODEC_VIDEO_H264_BP */
-    sl += pb_bytes(vsink + sl, 2, vcfg, l);
+    sl += pb_u32(vsink + sl, 1, 3); /* AVStreamType::VIDEO */
+    sl += pb_bytes(vsink + sl, 4, vcfg, l); /* video_configs = field 4 */
 
     size_t cv = 0;
     cv += pb_u32(ch_vid + cv, 1, CH_VIDEO);
-    cv += pb_bytes(ch_vid + cv, 4, vsink, sl);
+    cv += pb_bytes(ch_vid + cv, 3, vsink, sl); /* av_channel = field 3 */
 
-    /* Input channel: touch 1024x600 */
+    /* Input channel: keycodes (HOME=3, BACK=4) + touch 800x480 */
     uint8_t tcfg[32], ich[64], ch_in[96];
-    size_t tl = pb_u32(tcfg, 1, AA_W);
-    tl += pb_u32(tcfg + tl, 2, AA_H);
-    size_t il = pb_bytes(ich, 2, tcfg, tl);
+    size_t tl = pb_u32(tcfg, 1, 800);
+    tl += pb_u32(tcfg + tl, 2, 480);
+    size_t il = pb_u32(ich, 1, 3);
+    il += pb_u32(ich + il, 1, 4);
+    il += pb_bytes(ich + il, 2, tcfg, tl);
     size_t ci = pb_u32(ch_in, 1, CH_INPUT);
-    ci += pb_bytes(ch_in + ci, 6, ich, il);
+    ci += pb_bytes(ch_in + ci, 4, ich, il); /* input_channel = field 4 */
 
-    /* Sensor channel: driving status + night mode */
-    uint8_t sch[32], ch_sens[48];
-    size_t s1 = pb_u32(sch, 1, 13); /* DRIVING_STATUS */
-    s1 += pb_u32(sch + s1, 1, 10);  /* NIGHT_DATA */
+    /* Audio channel: MEDIA 48kHz 16-bit 2ch */
+    uint8_t acfg[32], asink[64], ch_aud[96];
+    size_t al = pb_u32(acfg, 1, 48000);
+    al += pb_u32(acfg + al, 2, 16);
+    al += pb_u32(acfg + al, 3, 2);
+    size_t asl = pb_u32(asink, 1, 1); /* AVStreamType::AUDIO */
+    asl += pb_u32(asink + asl, 2, 3); /* AudioType::MEDIA */
+    asl += pb_bytes(asink + asl, 3, acfg, al); /* audio_configs = field 3 */
+    size_t ca = pb_u32(ch_aud, 1, CH_AUDIO);
+    ca += pb_bytes(ch_aud + ca, 3, asink, asl); /* av_channel = field 3 */
+
+    /* Speech (16kHz 16-bit 1ch) & System (16kHz 16-bit 1ch) audio channels */
+    uint8_t scfg[32], ssink[64], ch_sp[96], syssink[64], ch_sy[96];
+    size_t scl_a = pb_u32(scfg, 1, 16000);
+    scl_a += pb_u32(scfg + scl_a, 2, 16);
+    scl_a += pb_u32(scfg + scl_a, 3, 1);
+    size_t ssl = pb_u32(ssink, 1, 1); /* AUDIO */
+    ssl += pb_u32(ssink + ssl, 2, 1);  /* SPEECH */
+    ssl += pb_bytes(ssink + ssl, 3, scfg, scl_a);
+    size_t csp = pb_u32(ch_sp, 1, CH_SPEECH);
+    csp += pb_bytes(ch_sp + csp, 3, ssink, ssl);
+
+    size_t sysl = pb_u32(syssink, 1, 1); /* AUDIO */
+    sysl += pb_u32(syssink + sysl, 2, 2); /* SYSTEM */
+    sysl += pb_bytes(syssink + sysl, 3, scfg, scl_a);
+    size_t csy = pb_u32(ch_sy, 1, CH_SYS_AUD);
+    csy += pb_bytes(ch_sy + csy, 3, syssink, sysl);
+
+    /* AVInput (mic 16kHz 16-bit 1ch) & Bluetooth channels */
+    uint8_t avin[64], ch_avin[96], btd[64], ch_bt[96];
+    size_t ail = pb_u32(avin, 1, 1); /* AVStreamType::AUDIO */
+    ail += pb_bytes(avin + ail, 2, scfg, scl_a);
+    ail += pb_u32(avin + ail, 3, 1);
+    size_t cavi = pb_u32(ch_avin, 1, CH_AV_IN);
+    cavi += pb_bytes(ch_avin + cavi, 5, avin, ail); /* av_input_channel = field 5 */
+
+    size_t btl = pb_str(btd, 1, "00:11:22:33:44:55");
+    btl += pb_u32(btd + btl, 2, 1); /* A2DP / HFP pairing */
+    size_t cbt = pb_u32(ch_bt, 1, CH_BT);
+    cbt += pb_bytes(ch_bt + cbt, 6, btd, btl); /* bluetooth_channel = field 6 */
+
+    /* Sensor channel: driving status (13) + night mode (10) */
+    uint8_t s1[16], s2[16], sch[48], ch_sens[64];
+    size_t s1l = pb_u32(s1, 1, 13);
+    size_t s2l = pb_u32(s2, 1, 10);
+    size_t scl = pb_bytes(sch, 1, s1, s1l);
+    scl += pb_bytes(sch + scl, 1, s2, s2l);
     size_t cs = pb_u32(ch_sens, 1, CH_SENS);
-    cs += pb_bytes(ch_sens + cs, 2, sch, s1);
+    cs += pb_bytes(ch_sens + cs, 2, sch, scl); /* sensor_channel = field 2 */
 
-    uint8_t resp[512];
+    uint8_t resp[1024];
     size_t r = 0;
+    r += pb_bytes(resp + r, 1, ch_sens, cs);
     r += pb_bytes(resp + r, 1, ch_vid, cv);
     r += pb_bytes(resp + r, 1, ch_in, ci);
-    r += pb_bytes(resp + r, 1, ch_sens, cs);
+    r += pb_bytes(resp + r, 1, ch_aud, ca);
+    r += pb_bytes(resp + r, 1, ch_sp, csp);
+    r += pb_bytes(resp + r, 1, ch_sy, csy);
+    r += pb_bytes(resp + r, 1, ch_avin, cavi);
+    r += pb_bytes(resp + r, 1, ch_bt, cbt);
     r += pb_str(resp + r, 2, "ApacheOS");
     r += pb_str(resp + r, 3, "BMW iDrive X");
-    r += pb_str(resp + r, 4, "1.0");
-    r += pb_str(resp + r, 5, "TB-7305X");
-    r += pb_str(resp + r, 6, "ApacheOS");
-    r += pb_str(resp + r, 7, "1.0");
+    r += pb_str(resp + r, 4, "2026");
+    r += pb_str(resp + r, 5, "TB7305X");
+    r += pb_u32(resp + r, 6, 1); /* left_hand_drive_vehicle = true */
+    r += pb_str(resp + r, 7, "ApacheOS");
+    r += pb_str(resp + r, 8, "iDrive X");
+    r += pb_str(resp + r, 9, "1.0");
+    r += pb_str(resp + r, 10, "1.0");
+    r += pb_u32(resp + r, 11, 0); /* can_play_native_media_during_vr */
+    r += pb_u32(resp + r, 12, 0); /* hide_clock */
+    fprintf(stderr, "AAP tx ServiceDiscoveryResponse len=%zu\n", r);
     aap_send(s, CH_CTRL, 0x0006, resp, r, 1);
 }
 
 static void send_touch(aa_sess_t *s, const aa_touch_pkt_t *tp) {
     if (!s || !s->tls_ready) return;
+    if (tp->type == 3) {
+        /* KeyEvent: x = Android keycode, y = 1 (down) / 0 (up) */
+        uint8_t ke[16], rep[32];
+        size_t kl = pb_u32(ke, 1, tp->x);
+        kl += pb_u32(ke + kl, 2, tp->y ? 1 : 0);
+        kl += pb_u32(ke + kl, 3, 0);
+        size_t rl = pb_u32(rep, 1, 0);
+        rl += pb_bytes(rep + rl, 2, ke, kl);
+        aap_send(s, CH_INPUT, 0x8001, rep, rl, 1);
+        return;
+    }
+    /* Scale 1024x600 UI coordinates to 800x480 negotiated TouchConfig */
+    uint32_t sx = (tp->x >= AA_W ? AA_W - 1 : tp->x) * 800u / AA_W;
+    uint32_t sy = (tp->y >= AA_H ? AA_H - 1 : tp->y) * 480u / AA_H;
     uint8_t ptr[32], te[64], rep[96];
-    size_t pl = pb_u32(ptr, 1, tp->x);
-    pl += pb_u32(ptr + pl, 2, tp->y);
+    size_t pl = pb_u32(ptr, 1, sx);
+    pl += pb_u32(ptr + pl, 2, sy);
     pl += pb_u32(ptr + pl, 3, 0); /* pointer_id = 0 */
     uint32_t action = (tp->type == 0) ? 0 : (tp->type == 1) ? 1 : 2;
     size_t tl = pb_bytes(te, 1, ptr, pl);
@@ -276,47 +367,106 @@ static void send_touch(aa_sess_t *s, const aa_touch_pkt_t *tp) {
 }
 
 static void handle_frame(aa_sess_t *s, uint8_t ch, uint8_t flags, const uint8_t *raw, size_t rlen) {
-    static uint8_t dec_buf[262144];
+    static uint8_t dec_buf[1024 * 1024];
     const uint8_t *msg = raw;
     size_t mlen = rlen;
 
     if ((flags & FLAG_ENC) && s->tls_ready) {
         BIO_write(s->rbio, raw, (int)rlen);
-        int n = SSL_read(s->ssl, dec_buf, sizeof(dec_buf));
-        if (n <= 0) return;
+        size_t total = 0;
+        while (total < sizeof(dec_buf)) {
+            int n = SSL_read(s->ssl, dec_buf + total, (int)(sizeof(dec_buf) - total));
+            if (n <= 0) break;
+            total += (size_t)n;
+        }
+        if (total == 0) return;
         msg = dec_buf;
-        mlen = (size_t)n;
+        mlen = total;
     }
     if (mlen < 2) return;
     uint16_t mtype = (uint16_t)((msg[0] << 8) | msg[1]);
     const uint8_t *pl = msg + 2;
     size_t plen = mlen - 2;
 
+    if (ch != CH_VIDEO || (mtype != 0x0000 && mtype != 0x0001)) {
+        fprintf(stderr, "AAP rx ch=%u mtype=0x%04x len=%zu enc=%d\n", ch, mtype, plen, (flags & FLAG_ENC) ? 1 : 0);
+    }
+
     if (ch == CH_CTRL) {
         if (mtype == 0x0001) {
             uint8_t vr[6] = {0, 1, 0, 6, 0, 0}; /* v1.6, STATUS_OK */
             aap_send(s, CH_CTRL, 0x0002, vr, sizeof(vr), 0);
-        } else if (mtype == 0x0003) {
-            BIO_write(s->rbio, pl, (int)plen);
+        } else if (mtype == 0x0002) {
+            /* Phone responded to VersionRequest -> initiate TLS ClientHello */
             int r = SSL_do_handshake(s->ssl);
             uint8_t out[4096];
             int n = BIO_read(s->wbio, out, sizeof(out));
             if (n > 0) aap_send(s, CH_CTRL, 0x0003, out, (size_t)n, 0);
+            (void)r;
+        } else if (mtype == 0x0003) {
+            BIO_write(s->rbio, pl, (int)plen);
+            int r = SSL_do_handshake(s->ssl);
+            int serr = SSL_get_error(s->ssl, r);
+            uint8_t out[4096];
+            int n;
+            while ((n = BIO_read(s->wbio, out, sizeof(out))) > 0) {
+                aap_send(s, CH_CTRL, 0x0003, out, (size_t)n, 0);
+            }
             if (r == 1) {
                 s->tls_ready = 1;
+                fprintf(stderr, "AAP TLS handshake complete!\n");
                 uint8_t ok[2] = {0x08, 0x00}; /* AuthComplete: status=0 */
                 aap_send(s, CH_CTRL, 0x0004, ok, 2, 0);
+            } else if (serr != SSL_ERROR_WANT_READ && serr != SSL_ERROR_WANT_WRITE) {
+                fprintf(stderr, "AAP TLS error r=%d serr=%d\n", r, serr);
+                ERR_print_errors_fp(stderr);
             }
         } else if (mtype == 0x0005) {
             send_service_discovery(s);
         } else if (mtype == 0x000b) {
             aap_send(s, CH_CTRL, 0x000c, pl, plen, 1); /* PingResponse */
         } else if (mtype == 0x0012) {
-            uint8_t vf[4] = {0x08, 0x01, 0x10, 0x00}; /* VIDEO_FOCUS_PROJECTED, unsolicited=false */
-            aap_send(s, CH_CTRL, 0x0013, vf, 4, 1);
+            uint8_t req = (plen >= 2) ? pl[1] : 1;
+            uint8_t state = (req == 4) ? 3 : 1; /* RELEASE->LOSS(3), else GAIN(1) */
+            fprintf(stderr, "AAP AudioFocusRequest type=%u -> resp state=%u\n", req, state);
+            uint8_t af[2] = {0x08, state};
+            aap_send(s, CH_CTRL, 0x0013, af, 2, 1);
         } else if (mtype == 0x000d) {
             uint8_t nf[2] = {0x08, 0x01}; /* NAV_FOCUS_PROJECTED */
             aap_send(s, CH_CTRL, 0x000e, nf, 2, 1);
+        } else if (mtype == 0x000f) {
+            /* ByeByeRequest -> ByeByeResponse */
+            aap_send(s, CH_CTRL, 0x0010, NULL, 0, 1);
+            s->quit = 1;
+        }
+    } else if (mtype == 0x0007) {
+        /* ChannelOpenRequest -> ChannelOpenResponse (STATUS_OK) */
+        uint8_t ok[2] = {0x08, 0x00};
+        aap_send(s, ch, 0x0008, ok, 2, 1);
+    } else if (ch == CH_SENS) {
+        if (mtype == 0x8001) {
+            uint8_t ok[2] = {0x08, 0x00};
+            aap_send(s, CH_SENS, 0x8002, ok, 2, 1);
+            /* Send NightMode=true + DrivingStatus=0 */
+            uint8_t ds[4] = {0x08, 0x00};
+            uint8_t nm[4] = {0x08, 0x01};
+            uint8_t ev[16];
+            size_t el = pb_bytes(ev, 14, ds, 2);
+            el += pb_bytes(ev + el, 11, nm, 2);
+            aap_send(s, CH_SENS, 0x8003, ev, el, 1);
+        }
+    } else if (ch == CH_AUDIO || ch == CH_SPEECH || ch == CH_SYS_AUD) {
+        if (mtype == 0x8000) {
+            uint8_t sr[8];
+            size_t sl = pb_u32(sr, 1, 2);
+            sl += pb_u32(sr + sl, 2, 1);
+            sl += pb_u32(sr + sl, 3, 0);
+            aap_send(s, ch, 0x8003, sr, sl, 1);
+        } else if (mtype == 0x0000 || mtype == 0x0001) {
+            uint8_t ack[8];
+            size_t al = pb_u32(ack, 1, 0);
+            al += pb_u32(ack + al, 2, 1);
+            aap_send(s, ch, 0x8004, ack, al, 1);
         }
     } else if (ch == CH_VIDEO) {
         if (mtype == 0x8000 || mtype == 0x0000) {
@@ -342,69 +492,90 @@ static void handle_frame(aa_sess_t *s, uint8_t ch, uint8_t flags, const uint8_t 
             aap_send(s, CH_VIDEO, 0x8004, ack, al, 1);
         } else if (mtype == 0x8001) {
             uint8_t vf[4] = {0x08, 0x01, 0x10, 0x00};
-            aap_send(s, CH_CTRL, 0x0013, vf, 4, 1);
+            aap_send(s, CH_VIDEO, 0x8008, vf, 4, 1);
+        } else if (mtype == 0x8007) {
+            uint8_t vf[4] = {0x08, 0x01, 0x10, 0x00}; /* VIDEO_FOCUS_PROJECTED */
+            aap_send(s, CH_VIDEO, 0x8008, vf, 4, 1);
         }
     }
 }
 
-static void serve_client(int cfd, int touch_fd, SSL_CTX *ssl_ctx) {
+static void serve_client(int rfd, int wfd, int touch_fd, SSL_CTX *ssl_ctx) {
     aa_sess_t s;
     memset(&s, 0, sizeof(s));
-    s.fd = cfd;
+    s.rfd = rfd;
+    s.wfd = wfd;
     s.ssl = SSL_new(ssl_ctx);
     s.rbio = BIO_new(BIO_s_mem());
     s.wbio = BIO_new(BIO_s_mem());
     SSL_set_bio(s.ssl, s.rbio, s.wbio);
-    SSL_set_accept_state(s.ssl);
+    SSL_set_connect_state(s.ssl);
     if (h264_init(&s.dec) < 0) {
         fprintf(stderr, "aa_receiver: h264_init failed\n");
         SSL_free(s.ssl);
-        close(cfd);
+        close(rfd);
+        if (wfd != rfd) close(wfd);
         return;
     }
 
-    uint8_t *reasm = malloc(1024 * 1024);
-    size_t reasm_len = 0;
+    /* Head unit initiates AAP VersionRequest (v1.6) */
+    uint8_t vreq[4] = {0, 1, 0, 6};
+    aap_send(&s, CH_CTRL, 0x0001, vreq, sizeof(vreq), 0);
 
-    while (g_run) {
+    while (g_run && !s.quit) {
         struct pollfd pfd[2] = {
-            { .fd = cfd, .events = POLLIN },
+            { .fd = rfd, .events = POLLIN },
             { .fd = touch_fd, .events = POLLIN }
         };
         int pr = poll(pfd, touch_fd >= 0 ? 2 : 1, 500);
-        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr < 0) { if (errno == EINTR) continue; fprintf(stderr, "poll err %d\n", errno); break; }
         if (touch_fd >= 0 && (pfd[1].revents & POLLIN)) {
             aa_touch_pkt_t tp;
             if (recv(touch_fd, &tp, sizeof(tp), 0) == sizeof(tp)) send_touch(&s, &tp);
         }
-        if (pfd[0].revents & (POLLERR | POLLHUP)) break;
         if (pfd[0].revents & POLLIN) {
             uint8_t hdr[4];
-            if (read_exact(cfd, hdr, 4) < 0) break;
+            if (read_exact(rfd, hdr, 4) < 0) { fprintf(stderr, "read hdr EOF/err %d\n", errno); break; }
             uint8_t ch = hdr[0], flags = hdr[1];
             uint16_t sz = (uint16_t)((hdr[2] << 8) | hdr[3]);
-            if ((flags & 0x03) == FLAG_FIRST) {
+            uint8_t frag = flags & 0x03;
+            ch_reasm_t *cr = &s.reasm[ch < MAX_CH ? ch : 0];
+            if (frag == FLAG_FIRST) {
                 uint8_t tot[4];
-                if (read_exact(cfd, tot, 4) < 0) break;
-                reasm_len = 0;
+                if (read_exact(rfd, tot, 4) < 0) break;
+                cr->len = 0;
+            } else if (frag == FLAG_BULK) {
+                cr->len = 0;
             }
             if (sz > 0) {
-                if (reasm_len + sz > 1024 * 1024) break;
-                if (read_exact(cfd, reasm + reasm_len, sz) < 0) break;
-                reasm_len += sz;
+                if (cr->len + sz > cr->cap) {
+                    size_t ncap = cr->cap ? cr->cap : 65536;
+                    while (ncap < cr->len + sz) ncap *= 2;
+                    if (ncap > 4 * 1024 * 1024) break;
+                    uint8_t *nb = realloc(cr->buf, ncap);
+                    if (!nb) break;
+                    cr->buf = nb;
+                    cr->cap = ncap;
+                }
+                if (read_exact(rfd, cr->buf + cr->len, sz) < 0) break;
+                cr->len += sz;
             }
-            if ((flags & 0x03) == FLAG_BULK || (flags & 0x03) == FLAG_LAST) {
-                handle_frame(&s, ch, flags, reasm, reasm_len);
-                reasm_len = 0;
+            if (frag == FLAG_BULK || frag == FLAG_LAST) {
+                handle_frame(&s, ch, flags, cr->buf, cr->len);
+                cr->len = 0;
             }
+        } else if (pfd[0].revents & (POLLERR | POLLHUP)) {
+            fprintf(stderr, "poll revents=0x%x\n", pfd[0].revents);
+            break;
         }
     }
 
     if (g_shm) g_shm->active = 0;
-    free(reasm);
+    for (int i = 0; i < MAX_CH; i++) free(s.reasm[i].buf);
     h264_free(&s.dec);
     SSL_free(s.ssl);
-    close(cfd);
+    close(rfd);
+    if (wfd != rfd) close(wfd);
 }
 
 static void run_demo_h264(const char *path) {
@@ -469,6 +640,44 @@ int main(int argc, char **argv) {
         if (bind(tfd, (struct sockaddr *)&un, sizeof(un)) < 0) { close(tfd); tfd = -1; }
     }
 
+    if (argc >= 3 && strcmp(argv[1], "--connect") == 0) {
+        const char *host = argv[2];
+        int port = (argc >= 4) ? atoi(argv[3]) : AAP_PORT;
+        int cfd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+        if (inet_pton(AF_INET, host, &dst.sin_addr) != 1) {
+            fprintf(stderr, "aa_receiver: invalid IP %s\n", host);
+            return 1;
+        }
+        printf("aa_receiver: connecting to %s:%d...\n", host, port);
+        if (connect(cfd, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+            perror("connect");
+            return 1;
+        }
+        int nd = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+        printf("aa_receiver: connected to %s:%d!\n", host, port);
+        serve_client(cfd, cfd, tfd, ssl_ctx);
+        if (tfd >= 0) { close(tfd); unlink(AA_CTRL_SOCK); }
+        SSL_CTX_free(ssl_ctx);
+        return 0;
+    }
+
+    if (argc >= 3 && strcmp(argv[1], "--serial") == 0) {
+        int sfd2 = open(argv[2], O_RDWR | O_NOCTTY);
+        if (sfd2 < 0) { perror("open serial"); return 1; }
+        struct termios tio;
+        if (tcgetattr(sfd2, &tio) == 0) {
+            cfmakeraw(&tio);
+            tcsetattr(sfd2, TCSANOW, &tio);
+        }
+        fprintf(stderr, "aa_receiver: running AAP over serial %s\n", argv[2]);
+        serve_client(sfd2, sfd2, tfd, ssl_ctx);
+        if (tfd >= 0) { close(tfd); unlink(AA_CTRL_SOCK); }
+        SSL_CTX_free(ssl_ctx);
+        return 0;
+    }
+
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -486,7 +695,7 @@ int main(int argc, char **argv) {
                 int nd = 1;
                 setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
                 printf("aa_receiver: phone connected!\n");
-                serve_client(cfd, tfd, ssl_ctx);
+                serve_client(cfd, cfd, tfd, ssl_ctx);
                 printf("aa_receiver: phone disconnected\n");
             }
         }
