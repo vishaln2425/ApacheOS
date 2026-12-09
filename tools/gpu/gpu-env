@@ -1,0 +1,9 @@
+#!/bin/sh
+# Runs a bionic (Android NDK) program against the stock PowerVR GE8100 driver.
+# Vendor blobs come from the untouched stock vendor partition (bound onto /vendor/lib by init);
+# the bionic runtime + VNDK libs live in the initramfs under /system. libpropshim.so stands in for
+# Android's property service so libhardware picks gralloc.mt6739.so.
+export LD_LIBRARY_PATH=/vendor/lib/egl:/vendor/lib/hw:/vendor/lib:/system/lib/vndk-sp-28:/system/lib/vndk-28:/system/lib
+export LD_PRELOAD=/system/lib/libpropshim.so${LD_PRELOAD:+:$LD_PRELOAD}
+export ANDROID_ROOT=/system ANDROID_DATA=/tmp
+exec "$@"

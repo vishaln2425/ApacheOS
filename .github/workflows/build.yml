@@ -18,7 +18,65 @@ jobs:
           sudo apt-get install -y \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
             bc bison flex libssl-dev libelf-dev dwarves \
-            cpio gzip wget curl python3 unzip file git make qemu-user-binfmt e2fsprogs
+            cpio gzip xz-utils wget curl python3 unzip file git make qemu-user-binfmt e2fsprogs \
+            android-sdk-libsparse-utils
+
+      - name: Fetch TB-7305X S100098 firmware (boot images + Wi-Fi modules/firmware)
+        run: |
+          mkdir -p build/boot build/wmt build/vmnt
+          curl -fSL -A "Mozilla/5.0" "https://mirrors-obs-2.lolinet.com/firmware/lenowow/2019/Tab_M7/TB-7305X/TB-7305X_S100098_210924_ROW.zip" -o build/stock.zip
+          python3 - << 'EOF'
+          import zipfile, os
+          with zipfile.ZipFile("build/stock.zip") as zf:
+              found_boot = False
+              for name in zf.namelist():
+                  base = os.path.basename(name).lower()
+                  if base in ("boot.img", "boot-verified.img"):
+                      open("build/boot/stock_boot.img", "wb").write(zf.read(name))
+                      found_boot = True
+                  elif base in ("recovery.img", "recovery-verified.img"):
+                      open("build/boot/stock_recovery.img", "wb").write(zf.read(name))
+                  elif base in ("vendor.img", "system.img"):
+                      with zf.open(name) as src, open("build/" + base.replace(".img", ".simg"), "wb") as dst:
+                          while chunk := src.read(1 << 20):
+                              dst.write(chunk)
+              if not found_boot:
+                  raise RuntimeError("Could not find boot.img inside stock.zip")
+          EOF
+          rm -f build/stock.zip
+          simg2img build/vendor.simg build/vendor.raw || mv build/vendor.simg build/vendor.raw
+          sudo mount -o loop,ro build/vendor.raw build/vmnt
+          cp build/vmnt/lib/modules/wmt_drv.ko build/vmnt/lib/modules/wmt_chrdev_wifi.ko build/vmnt/lib/modules/wlan_drv_gen2.ko build/wmt/
+          cp build/vmnt/firmware/WMT_SOC.cfg build/vmnt/firmware/ROMv2_lm_patch_1_0_hdr.bin build/vmnt/firmware/ROMv2_lm_patch_1_1_hdr.bin build/vmnt/firmware/WIFI_RAM_CODE_6755 build/wmt/
+          mkdir -p build/gpu/lib/firmware
+          cp build/vmnt/firmware/rgx.fw.signed build/gpu/lib/firmware/
+          sudo umount build/vmnt
+          rm -f build/vendor.raw build/vendor.simg
+          md5sum build/wmt/*
+
+      - name: Extract bionic runtime for the PowerVR GPU driver from stock system.img
+        run: |
+          mkdir -p build/smnt
+          simg2img build/system.simg build/system.raw || mv build/system.simg build/system.raw
+          sudo mount -o loop,ro build/system.raw build/smnt
+          while read -r rel; do
+              [ -n "$rel" ] || continue
+              mkdir -p "build/gpu/$(dirname "$rel")"
+              sudo cp -L "build/smnt/$rel" "build/gpu/$rel"
+          done < tools/gpu/system-libs.txt
+          sudo umount build/smnt
+          rm -f build/system.raw build/system.simg
+          du -sh build/gpu
+
+      - name: Build gpu-probe (bionic, Android NDK API 28)
+        run: |
+          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDK_BIN/armv7a-linux-androideabi28-clang" -O2 -Wall -Wextra -Wl,--pack-dyn-relocs=none \
+              -o build/gpu-probe tools/gpu/gpu_probe.c -ldl -lm
+          "$NDK_BIN/armv7a-linux-androideabi28-clang" -O2 -Wall -Wextra -shared -fPIC -Wl,--pack-dyn-relocs=none \
+              -o build/libpropshim.so tools/gpu/propshim.c
+          "$NDK_BIN/llvm-strip" build/gpu-probe build/libpropshim.so
+          file build/gpu-probe | grep -E "ELF 32-bit.*ARM.*/system/bin/linker"
 
       - name: Build static ApacheOS Infotainment UI
         run: |
@@ -28,6 +86,7 @@ jobs:
           cd ..
           mkdir -p build
           arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static -o build/wmt_init tools/wmt_init.c
+          arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -static -s -o build/apacheos-link tools/apacheos_link.c
 
       - name: Download Alpine Linux armv7 minirootfs and static busybox
         run: |
@@ -46,6 +105,8 @@ jobs:
           cp tools/aa_receiver.c tools/aa_shm.h tools/aa_cert.h build/rootfs/src/
           sudo chroot build/rootfs /bin/sh -c "
             apk update &&
+            apk add --no-cache hostapd iw busybox-extras &&
+            ln -sf /bin/busybox-extras /usr/sbin/udhcpd &&
             apk add --no-cache gcc musl-dev make pkgconf curl tar xz openssl-dev openssl-libs-static &&
             cd /src &&
             curl -fsSL https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz -o ff.tar.xz &&
@@ -64,41 +125,40 @@ jobs:
           sudo chmod +x build/rootfs/usr/bin/apacheos-ui build/rootfs/usr/bin/aa_receiver
           cp build/wmt_init build/rootfs/usr/bin/wmt_init
           chmod +x build/rootfs/usr/bin/wmt_init
+          cp build/apacheos-link build/rootfs/usr/bin/apacheos-link
+          chmod +x build/rootfs/usr/bin/apacheos-link
           cp rootfs/init build/rootfs/init
           chmod +x build/rootfs/init
           mkdir -p build/rootfs/sbin
           cp rootfs/sbin/apacheos-net.sh build/rootfs/sbin/apacheos-net.sh
           chmod +x build/rootfs/sbin/apacheos-net.sh
-          mkdir -p build/rootfs/etc
+          cp rootfs/sbin/apacheos-wifi.sh build/rootfs/sbin/apacheos-wifi.sh
+          chmod +x build/rootfs/sbin/apacheos-wifi.sh
+          mkdir -p build/rootfs/etc/hostapd build/rootfs/lib/modules build/rootfs/lib/firmware build/rootfs/vendor
+          cp rootfs/etc/hostapd/hostapd.conf build/rootfs/etc/hostapd/hostapd.conf
+          cp rootfs/etc/udhcpd.conf build/rootfs/etc/udhcpd.conf
+          cp build/wmt/*.ko build/rootfs/lib/modules/
+          cp build/wmt/WMT_SOC.cfg build/wmt/ROMv2_lm_patch_* build/wmt/WIFI_RAM_CODE_6755 build/rootfs/lib/firmware/
+          ln -sfn /lib/firmware build/rootfs/vendor/firmware
+          cp -a build/gpu/system build/rootfs/system
+          ln -sfn /vendor build/rootfs/system/vendor
+          cp build/libpropshim.so build/rootfs/system/lib/libpropshim.so
+          mkdir -p build/rootfs/etc/apacheos
+          cp rootfs/etc/apacheos/android.prop build/rootfs/etc/apacheos/android.prop
+          cp build/gpu/lib/firmware/rgx.fw.signed build/rootfs/lib/firmware/
+          mkdir -p build/rootfs/vendor/lib build/rootfs/vendor/etc build/rootfs/mnt/vendor
+          cp build/gpu-probe build/rootfs/usr/bin/gpu-probe
+          cp tools/gpu/gpu-env build/rootfs/usr/bin/gpu-env
+          chmod +x build/rootfs/usr/bin/gpu-probe build/rootfs/usr/bin/gpu-env
           echo "apacheos-rtr" > build/rootfs/etc/hostname
           cd build/rootfs
-          find . | cpio -H newc -o | gzip -9 > ../initramfs.cpio.gz
-          ls -lh ../initramfs.cpio.gz
+          find . | cpio -H newc -o | xz --check=crc32 -9e > ../initramfs.cpio.xz
+          ls -lh ../initramfs.cpio.xz
 
-      - name: Fetch TB-7305X stock_boot.img and extract exact hardware DTB
+      - name: Extract exact hardware DTB from stock_boot.img
         run: |
-          mkdir -p build/boot build/unpacked
+          mkdir -p build/unpacked
           git clone --depth=1 "https://android.googlesource.com/platform/system/tools/mkbootimg" build/mkbootimg-repo
-          curl -fSL -A "Mozilla/5.0" "https://mirrors-obs-2.lolinet.com/firmware/lenowow/2019/Tab_M7/TB-7305X/TB-7305X_S100098_210924_ROW.zip" -o build/stock.zip
-          python3 - << 'EOF'
-          import zipfile, os, io
-          def extract_imgs(zf, prefix=""):
-              found_boot = False
-              for name in zf.namelist():
-                  base = os.path.basename(name).lower()
-                  if base in ("boot.img", "boot-verified.img"):
-                      with open("build/boot/stock_boot.img", "wb") as f:
-                          f.write(zf.read(name))
-                      found_boot = True
-                  elif base in ("recovery.img", "recovery-verified.img"):
-                      with open("build/boot/stock_recovery.img", "wb") as f:
-                          f.write(zf.read(name))
-              return found_boot
-          with zipfile.ZipFile("build/stock.zip") as zf:
-              if not extract_imgs(zf):
-                  raise RuntimeError("Could not find boot.img inside stock.zip")
-          EOF
-          rm -f build/stock.zip
           python3 build/mkbootimg-repo/unpack_bootimg.py --boot_img build/boot/stock_boot.img --out build/unpacked
           python3 - << 'EOF'
           with open("build/unpacked/kernel", "rb") as f:
@@ -151,7 +211,7 @@ jobs:
         run: |
           python3 build/mkbootimg-repo/mkbootimg.py \
             --kernel build/boot/zImage-dtb \
-            --ramdisk build/initramfs.cpio.gz \
+            --ramdisk build/initramfs.cpio.xz \
             --cmdline "bootopt=64S3,32S1,32S1 buildvariant=user console=tty0 veritykeyid=id:7e4333f9bba00adfe0ede979e28ed1920492b40f androidboot.veritymode=disabled androidboot.selinux=permissive" \
             --base 0x40000000 \
             --kernel_offset 0x00008000 \

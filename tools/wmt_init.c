@@ -31,7 +31,7 @@
 
 int main(int argc, char **argv) {
     const char *patch_path = (argc > 1) ? argv[1] : "/vendor/firmware/ROMv2_lm_patch_1_1_hdr.bin";
-    int stp_mode = (argc > 2) ? atoi(argv[2]) : 0x33; /* BTIF full + FM */
+    int stp_mode = (argc > 2) ? (int)strtol(argv[2], NULL, 0) : 0x23; /* BTIF full (3) | FM mode 2 (comm I/F) */
 
     /* 1. Trigger WMT SOC detection if /dev/stpwmt doesn't exist yet */
     if (access("/dev/stpwmt", F_OK) != 0) {
@@ -112,7 +112,7 @@ int main(int argc, char **argv) {
             close(pfd);
             if (r < 32) continue;
 
-            uint32_t add_len = (uint32_t)hdr[0x18] |
+            uint32_t add_len = (uint32_t)0x00 |
                                ((uint32_t)hdr[0x19] << 8) |
                                ((uint32_t)hdr[0x1a] << 16) |
                                ((uint32_t)hdr[0x1b] << 24);

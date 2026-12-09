@@ -18,3 +18,6 @@ ui/apacheos-preview
 
 # Device-specific identifiers (MEID / SoC ID)
 hwparam.json
+
+# macOS
+.DS_Store

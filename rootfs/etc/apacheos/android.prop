@@ -1,0 +1,8 @@
+# Android properties served to the bionic GPU runtime by libpropshim.so
+ro.hardware=mt6739
+ro.hardware.gralloc=mt6739
+ro.hardware.egl=mtk
+ro.board.platform=mt6739
+ro.product.board=mt8765_GO
+ro.vndk.version=28
+ro.vendor.vndk.version=28

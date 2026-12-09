@@ -1,5 +1,5 @@
 /*
- * ApacheOS - BMW Panoramic iDrive X / xDrive Infotainment UI
+ * ApacheOS - Panoramic iDrive X style infotainment UI
  * Target: Lenovo Tab M7 LTE (TB-7305X) - 600x1024 portrait fb0 -> 1024x600 landscape
  * Pure Linux Framebuffer (/dev/fb0) + Evdev (/dev/input/event*) + stb_truetype
  * Zero external runtime dependencies, static ARMv7 binary.
@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <netinet/in.h>
 #ifndef __APPLE__
 #include <linux/fb.h>
 #include <linux/input.h>
@@ -19,8 +20,12 @@
 #include <sys/sysinfo.h>
 #endif
 #include "../tools/aa_shm.h"
+#include "../tools/link_shm.h"
+#include "../tools/mirror_shm.h"
 #include <math.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,32 +35,56 @@
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
-#include "font_ttf.h"
-#include "icons.h"
+#include "font_roboto.h"
 #include "assets.h"
+#include "car3d.h"
 
 #define W 1024
 #define H 600
+/* Layout is in 1024x600 logical px; the Mac preview renders at 2x for Retina */
+#ifdef __APPLE__
+#define SS 2
+#else
+#define SS 1
+#endif
+#define PW (W * SS)
+#define PH (H * SS)
 
-/* Authentic BMW iDrive 8.5 / Panoramic iDrive X Obsidian Palette */
-#define COL_BG_FOG       0xFF080C12
-#define COL_MAP_GROUND   0xFF10161F
-#define COL_MAP_WATER    0xFF091928
-#define COL_MAP_CASING   0xFF070B10
-#define COL_MAP_ROAD     0xFF2E3A4C
-#define COL_MAP_ROAD_SEC 0xFF1E2836
-#define COL_MAP_BLD_TOP  0xFF1E293B
-#define COL_MAP_BLD_RIM  0xFF334155
-#define COL_MAP_BLD_FRT  0xFF131B26
-#define COL_MAP_BLD_SID  0xFF0C121A
+/* Panoramic iDrive X night palette */
+#define COL_BG_NAVY      0xFF161C36
+#define COL_BG_NAVY_BOT  0xFF11162B
+#define COL_CARD_TOP     0xFF2B3A6A
+#define COL_CARD_BOT     0xFF1E2851
+#define COL_CARD_EDGE    0xFF3B6BE0
+#define COL_CARD_EDGE_LO 0xFF2A52BE
+#define COL_DOCK_TOP     0xFF161B33
+#define COL_DOCK_BOT     0xFF0F1326
+#define COL_MAP_WATER    0xFF3F6595
+#define COL_MAP_WATER_D  0xFF375A88
+#define COL_MAP_SHORE    0xFF587CAD
+#define COL_MAP_LAND     0xFF252A3C
+#define COL_MAP_LAND_2   0xFF2B3044
+#define COL_MAP_PARK     0xFF29383F
+#define COL_MAP_STREET   0xFF59617A
+#define COL_MAP_STREET_M 0xFF737B93
+#define COL_MAP_ART      0xFF9AA1B5
+#define COL_MAP_FWY      0xFFD3D7E2
+#define COL_MAP_CASING   0xFF161B2A
 #define COL_BMW_SKY      0xFF1C69D4
 #define COL_BMW_GLOW     0xFF3B82F6
 #define COL_BMW_BLUE     0xFF1D4ED8
 #define COL_M_RED        0xFFE11D48
+#define COL_CLIM_BLUE    0xFF2F6BFF
+#define COL_CLIM_RED     0xFFE5322D
 #define COL_WHITE        0xFFF8FAFC
+#define COL_TEXT_2       0xFFC9CEDD
+#define COL_TEXT_3       0xFF9AA3BC
 #define COL_SILVER       0xFF94A3B8
 #define COL_MUTED        0xFF64748B
 #define COL_GREEN        0xFF1DB954
+#define COL_POI_GREEN    0xFF35A56A
+#define COL_POI_PINK     0xFFE4698A
+#define COL_POI_ORANGE   0xFFF0A03A
 #define COL_AMBER        0xFFF59E0B
 #define COL_CYAN         0xFF0EA5E9
 #define COL_CARD_BORDER  0xFF263244
@@ -63,8 +92,14 @@
 static volatile int running = 1;
 static int launch_openauto = 0;
 static int openauto_available = 0;
-static uint32_t backbuf[W * H];
-static uint32_t blurtmp[W * H];
+static uint32_t backbuf[PW * PH];
+static uint32_t blurtmp[PW * PH];
+
+/* Active draw target (screen backbuf, or the offscreen world map while it is baked) */
+static uint32_t *cv = backbuf;
+static int cv_w = PW, cv_h = PH;
+
+static void set_canvas(uint32_t *buf, int w, int h) { cv = buf; cv_w = w; cv_h = h; }
 
 static int fb_fd = -1;
 static uint8_t *fb_mem = NULL;
@@ -72,7 +107,7 @@ static uint8_t *fb_mem = NULL;
 static struct fb_var_screeninfo vinfo;
 static struct fb_fix_screeninfo finfo;
 #else
-extern int mac_init_window(int w, int h, const char *title);
+extern int mac_init_window(int w, int h, int pw, int ph, const char *title);
 extern void mac_poll_inputs(int *tx, int *ty, int *tdown, int *running_flag);
 extern void mac_present_fb(const uint32_t *buf, int w, int h);
 #endif
@@ -85,6 +120,7 @@ static int kpd_fd = -1;
 static int touch_raw_x = 0, touch_raw_y = 0;
 static int touch_down = 0;
 static int touch_just_pressed = 0;
+static int touch_up_event = 0;
 static int prev_touch_down = 0;
 static int prev_touch_x = 0, prev_touch_y = 0;
 static int touch_x = 0, touch_y = 0;
@@ -122,6 +158,122 @@ static void aa_send_touch(uint8_t type, int x, int y) {
     sendto(aa_sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&aa_sock_addr, sizeof(aa_sock_addr));
 }
 
+/* Phone companion link: state from apacheos-link (shm), commands via its control socket */
+static link_shm_t *link_shm = NULL;
+static int link_sock = -1;
+static struct sockaddr_un link_addr;
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void init_link_ipc(void) {
+    if (!link_shm) {
+        int fd = open(LINK_SHM_PATH, O_RDONLY);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(link_shm_t)) {
+            void *p = mmap(NULL, sizeof(link_shm_t), PROT_READ, MAP_SHARED, fd, 0);
+            if (p != MAP_FAILED) link_shm = (link_shm_t *)p;
+        }
+        if (fd >= 0) close(fd);
+    }
+    if (link_sock < 0) {
+        link_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
+        memset(&link_addr, 0, sizeof(link_addr));
+        link_addr.sun_family = AF_UNIX;
+        snprintf(link_addr.sun_path, sizeof(link_addr.sun_path), "%s", LINK_CTRL_SOCK);
+    }
+}
+
+static int link_up(void) { return link_shm && link_shm->magic == LINK_SHM_MAGIC && link_shm->connected; }
+
+/* Phone screen mirror (live Google Maps etc.), decoded by aa_receiver --mirror */
+static mirror_shm_t *mir_shm = NULL;
+static uint32_t mir_last_seq = 0;
+static uint64_t mir_last_ms = 0;
+static float mirror_pan = 0.5f;
+static int map_full = 0; /* map fills the whole screen */
+
+static void init_mirror_ipc(void) {
+    if (mir_shm) return;
+    int fd = open(MIRROR_SHM_PATH, O_RDONLY);
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(mirror_shm_t)) {
+        void *p = mmap(NULL, sizeof(mirror_shm_t), PROT_READ, MAP_SHARED, fd, 0);
+        if (p != MAP_FAILED) mir_shm = (mirror_shm_t *)p;
+    }
+    if (fd >= 0) close(fd);
+}
+
+static void link_cmd(const char *fmt, ...) {
+    if (link_sock < 0) return;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) sendto(link_sock, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), 0,
+                      (struct sockaddr *)&link_addr, sizeof(link_addr));
+}
+
+/* UTF-8 -> renderable ASCII (the UI font cache holds printable ASCII only) */
+static void link_text(const char *src, size_t srcsz, char *out, size_t outsz) {
+    static const char latin1[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
+    size_t i = 0, o = 0;
+    int last_space = 1;
+    while (i < srcsz && src[i] && o + 4 < outsz) {
+        unsigned char c = (unsigned char)src[i];
+        unsigned cp;
+        int n;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+        else { i++; continue; }
+        if (i + (size_t)n > srcsz) break;
+        for (int k = 1; k < n; k++) {
+            unsigned char cc = (unsigned char)src[i + k];
+            if ((cc & 0xC0) != 0x80) { n = k; cp = 0; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        i += (size_t)n;
+        char one[2] = {0, 0};
+        const char *rep = NULL;
+        if (cp >= 32 && cp < 127) { one[0] = (char)cp; rep = one; }
+        else if (cp == '\t' || cp == '\n' || cp == 0xA0) rep = " ";
+        else if (cp == 0x20B9) rep = "Rs ";
+        else if (cp == 0x2018 || cp == 0x2019 || cp == 0x201B) rep = "'";
+        else if (cp == 0x201C || cp == 0x201D) rep = "\"";
+        else if (cp == 0x2013 || cp == 0x2014 || cp == 0x2022 || cp == 0xB7) rep = "-";
+        else if (cp == 0x2026) rep = "...";
+        else if (cp >= 0xC0 && cp <= 0xFF) { one[0] = latin1[cp - 0xC0]; rep = one; }
+        if (!rep) continue;
+        for (const char *r = rep; *r && o + 1 < outsz; r++) {
+            if (*r == ' ' && last_space) continue;
+            out[o++] = *r;
+            last_space = (*r == ' ');
+        }
+    }
+    while (o && out[o - 1] == ' ') o--;
+    out[o] = 0;
+}
+#define LINK_TEXT(field, buf) link_text((field), sizeof(field), (buf), sizeof(buf))
+
+/* Tap-on-release (lets scrolling lists tell a drag from a tap) */
+static int press_x0 = 0, press_y0 = 0, press_moved = 0, touch_released = 0;
+
+static void update_gestures(void) {
+    if (touch_just_pressed) { press_x0 = touch_x; press_y0 = touch_y; press_moved = 0; }
+    if (touch_down && (abs(touch_x - press_x0) > 12 || abs(touch_y - press_y0) > 12)) press_moved = 1;
+    touch_released = (touch_up_event && !touch_down && !press_moved);
+}
+
+static int tap_box(int x, int y, int w, int h) {
+    return touch_released && press_x0 >= x && press_x0 <= x + w && press_y0 >= y && press_y0 <= y + h;
+}
+
 /* Views */
 enum {
     VIEW_HOME = 0,
@@ -129,59 +281,77 @@ enum {
     VIEW_MEDIA = 2,
     VIEW_APPS = 3,
     VIEW_VEHICLE = 4,
-    VIEW_SYSTEM = 5
+    VIEW_SYSTEM = 5,
+    VIEW_PHONE = 6,
+    VIEW_NOTIFS = 7
 };
 static int current_view = VIEW_HOME;
 static int brightness_level = 225;
-static float climate_left = 21.0f;
-static float climate_right = 20.5f;
+static float climate_left = 24.0f;
+static float climate_right = 21.0f;
 
 enum { MODE_RAIN = 0, MODE_ROAD = 1, MODE_DYNAMIC = 2, MODE_RACE = 3 };
 static int ride_mode = MODE_DYNAMIC;
 static const char *mode_names[4] = {"RAIN", "COMFORT", "xDRIVE", "SPORT+"};
 static const uint32_t mode_colors[4] = {COL_CYAN, COL_BMW_SKY, COL_BMW_SKY, COL_M_RED};
 
-/* Map camera & cruise state */
-static float map_cam_x = 0.0f;
-static float map_cam_y = 0.0f;
-static float map_zoom = 1.0f;
+/* Map camera (world-space offset of the screen's top-left corner) */
+#define MW 1600
+#define MH 1100
+#define MAP_CAM_X0 300.0f
+#define MAP_CAM_Y0 250.0f
+#define WMW (MW * SS)
+#define WMH (MH * SS)
+static uint32_t world_map[WMW * WMH];
+static uint8_t land_mask[WMW * WMH];
+static float map_cam_x = MAP_CAM_X0;
+static float map_cam_y = MAP_CAM_Y0;
+static int map_recentering = 0;
 static int map_cruise = 1;
 static float anim_phase = 0.0f;
-static int show_assist_card = 1;
 
-/* Media state */
-static int media_playing = 1;
-static int media_track = 0;
-static float media_progress = 0.38f;
-static const char *tracks[4] = {
-    "Easy On Me",
-    "Midnight Autobahn",
-    "xDrive Horizon",
-    "Bavarian Dusk"
-};
-static const char *artists[4] = {
-    "Adele",
-    "Synthwave Drive",
-    "Hans Zimmer",
-    "Night Rider FM"
-};
+/* Media state, mirrored from the phone (position extrapolated between updates) */
+static int media_playing = 0;
+static char media_title[96] = "";
+static char media_artist[96] = "";
+static char media_app[40] = "";
+static uint32_t media_pos_base = 0, media_dur = 0;
+static uint64_t media_pos_t0 = 0;
+
+/* Phone/notification UI state */
+static uint64_t frame_ms = 0;
+static int sel_contact = -1;
+static int contact_scroll = 0;
+static int notif_scroll = 0;
+static uint64_t notif_seen_ms = 0;
+static int notif_seen_init = 0;
+static uint64_t toast_until = 0, toast_start = 0;
+static char toast_app[40], toast_title[96], toast_text[160];
+static int last_call_state = LINK_CALL_IDLE;
+static uint64_t call_t0 = 0;
+static int frame_aa_live = 0;
 
 static int lap_running = 0;
 static int lap_ms = 0;
 
-/* Font cache (2x oversampled + dual-weight gamma LUTs + kerning) */
-static stbtt_fontinfo font_info;
+/* Font cache: Roboto Medium + Bold, 2x oversampled, gamma-corrected, kerned */
+enum { FACE_MED = 0, FACE_BOLD = 1 };
+static stbtt_fontinfo font_face[2];
 static int font_ready = 0;
 static uint8_t gamma_lut[256];
-static uint8_t gamma_lut_light[256];
-#define NUM_FONT_SIZES 8
-static const float font_sizes[NUM_FONT_SIZES] = {11.0f, 13.0f, 15.0f, 18.0f, 22.0f, 26.0f, 34.0f, 60.0f};
+#define NUM_FONT_SIZES 10
+static const float font_sizes[NUM_FONT_SIZES] = {11.0f, 12.0f, 13.0f, 15.0f, 16.0f, 18.0f, 22.0f, 26.0f, 34.0f, 60.0f};
 typedef struct {
     uint8_t *bmp;
     int w, h, xoff, yoff;
     float advance;
 } CachedGlyph;
-static CachedGlyph glyph_cache[NUM_FONT_SIZES][96];
+#define GLYPH_PHASES 4
+static CachedGlyph glyph_cache[2][NUM_FONT_SIZES][96][GLYPH_PHASES];
+
+/* Horizontal text clip with soft fade-out (used for truncated media titles) */
+static int text_clip_x1 = 1 << 30;
+static int text_fade_w = 0;
 
 static const int8_t bayer4[4][4] = {
     {-4,  0, -3,  1},
@@ -191,7 +361,7 @@ static const int8_t bayer4[4][4] = {
 };
 
 static inline uint32_t dither_px(int x, int y, uint32_t col) {
-    int d = bayer4[y & 3][x & 3];
+    int d = bayer4[y & 3][x & 3] / 3;
     int r = ((col >> 16) & 0xFF) + d;
     int g = ((col >> 8) & 0xFF) + d;
     int b = (col & 0xFF) + d;
@@ -215,57 +385,47 @@ static inline uint32_t lerp_col(uint32_t c1, uint32_t c2, float t) {
     return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
-static inline void blend_px(int x, int y, uint32_t col, uint8_t a) {
-    if ((unsigned)x >= W || (unsigned)y >= H || a == 0) return;
-    if (a == 255) { backbuf[y * W + x] = col; return; }
-    uint32_t dst = backbuf[y * W + x];
+static inline uint32_t mix_px(uint32_t dst, uint32_t col, uint32_t a) {
     uint32_t inv = 255 - a;
     uint32_t r = ((((col >> 16) & 0xFF) * a) + (((dst >> 16) & 0xFF) * inv)) >> 8;
     uint32_t g = ((((col >> 8) & 0xFF) * a) + (((dst >> 8) & 0xFF) * inv)) >> 8;
     uint32_t b = (((col & 0xFF) * a) + ((dst & 0xFF) * inv)) >> 8;
-    backbuf[y * W + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static inline void blend_px(int x, int y, uint32_t col, uint8_t a) {
+    if ((unsigned)x >= (unsigned)cv_w || (unsigned)y >= (unsigned)cv_h || a == 0) return;
+    uint32_t *p = &cv[y * cv_w + x];
+    *p = (a == 255) ? col : mix_px(*p, col, a);
 }
 
 static void fill_rect(int x, int y, int w, int h, uint32_t col) {
+    x *= SS; y *= SS; w *= SS; h *= SS;
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > W ? W : (x + w), y1 = (y + h) > H ? H : (y + h);
+    int x1 = (x + w) > cv_w ? cv_w : (x + w), y1 = (y + h) > cv_h ? cv_h : (y + h);
     for (int yy = y0; yy < y1; yy++) {
-        uint32_t *row = &backbuf[yy * W];
+        uint32_t *row = &cv[yy * cv_w];
         for (int xx = x0; xx < x1; xx++) row[xx] = col;
     }
 }
 
 static void fill_rect_alpha(int x, int y, int w, int h, uint32_t col, uint8_t a) {
+    x *= SS; y *= SS; w *= SS; h *= SS;
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > W ? W : (x + w), y1 = (y + h) > H ? H : (y + h);
+    int x1 = (x + w) > cv_w ? cv_w : (x + w), y1 = (y + h) > cv_h ? cv_h : (y + h);
     for (int yy = y0; yy < y1; yy++) {
         for (int xx = x0; xx < x1; xx++) blend_px(xx, yy, col, a);
     }
 }
 
-static void fill_grad_h_pill(int x, int y, int w, int h, uint32_t c_left, uint32_t c_right) {
-    if (w <= 0 || h <= 0) return;
-    float r = h * 0.5f;
-    for (int yy = y; yy < y + h; yy++) {
-        float dy = ((float)yy + 0.5f) - ((float)y + r);
-        for (int xx = x; xx < x + w; xx++) {
-            float dx = 0.0f;
-            if ((float)xx + 0.5f < (float)x + r) dx = ((float)x + r) - ((float)xx + 0.5f);
-            else if ((float)xx + 0.5f > (float)(x + w) - r) dx = ((float)xx + 0.5f) - ((float)(x + w) - r);
-            float d = sqrtf(dx * dx + dy * dy);
-            if (d > r + 0.5f) continue;
-            float cov = (d > r - 0.5f) ? (r + 0.5f - d) : 1.0f;
-            uint32_t col = lerp_col(c_left, c_right, (float)(xx - x) / (float)w);
-            blend_px(xx, yy, col, (uint8_t)(cov * 255.0f));
-        }
-    }
-}
-
 static void draw_circle_aa(int cx, int cy, float r, uint32_t col, uint8_t alpha) {
+    cx *= SS; cy *= SS; r *= SS;
     int x0 = (int)(cx - r - 2), y0 = (int)(cy - r - 2);
     int x1 = (int)(cx + r + 2), y1 = (int)(cy + r + 2);
-    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
-    if (x1 >= W) x1 = W - 1; if (y1 >= H) y1 = H - 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= cv_w) x1 = cv_w - 1;
+    if (y1 >= cv_h) y1 = cv_h - 1;
     for (int yy = y0; yy <= y1; yy++) {
         float dy = (float)(yy - cy);
         for (int xx = x0; xx <= x1; xx++) {
@@ -278,38 +438,62 @@ static void draw_circle_aa(int cx, int cy, float r, uint32_t col, uint8_t alpha)
     }
 }
 
-/* Smooth capsule SDF line */
-static void draw_line_aa(int x0, int y0, int x1, int y1, float thickness, uint32_t col, uint8_t alpha) {
-    float fx0 = (float)x0, fy0 = (float)y0, fx1 = (float)x1, fy1 = (float)y1;
-    float vx = fx1 - fx0, vy = fy1 - fy0;
-    float len2 = vx * vx + vy * vy;
-    float r = thickness * 0.5f;
-    int pad = (int)ceilf(r) + 2;
-    int minx = (x0 < x1 ? x0 : x1) - pad, maxx = (x0 > x1 ? x0 : x1) + pad;
-    int miny = (y0 < y1 ? y0 : y1) - pad, maxy = (y0 > y1 ? y0 : y1) + pad;
-    if (minx < 0) minx = 0; if (miny < 0) miny = 0;
-    if (maxx >= W) maxx = W - 1; if (maxy >= H) maxy = H - 1;
-
-    for (int yy = miny; yy <= maxy; yy++) {
-        for (int xx = minx; xx <= maxx; xx++) {
-            float px = (float)xx - fx0, py = (float)yy - fy0;
-            float t = len2 > 0.001f ? (px * vx + py * vy) / len2 : 0.0f;
-            if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
-            float dx = px - t * vx, dy = py - t * vy;
+/* Float-centred AA circle (sub-pixel positioning for small glyph details) */
+static void draw_circle_f(float cx, float cy, float r, uint32_t col, uint8_t alpha) {
+    cx *= SS; cy *= SS; r *= SS;
+    int x0 = (int)floorf(cx - r - 1.5f), y0 = (int)floorf(cy - r - 1.5f);
+    int x1 = (int)ceilf(cx + r + 1.5f), y1 = (int)ceilf(cy + r + 1.5f);
+    for (int yy = y0; yy <= y1; yy++) {
+        float dy = (float)yy + 0.5f - cy;
+        for (int xx = x0; xx <= x1; xx++) {
+            float dx = (float)xx + 0.5f - cx;
             float d = sqrtf(dx * dx + dy * dy);
-            if (d > r + 0.75f) continue;
-            float cov = (d > r - 0.75f) ? (r + 0.75f - d) / 1.5f : 1.0f;
-            if (cov > 0.0f) blend_px(xx, yy, col, (uint8_t)(cov * alpha));
+            float cov = r + 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            blend_px(xx, yy, col, (uint8_t)(cov * alpha));
         }
     }
 }
 
-/* Anti-Aliased Triangle & Convex Quad Rasterizer */
+/* Smooth capsule SDF line (float endpoints) */
+static void draw_line_f(float fx0, float fy0, float fx1, float fy1, float thickness, uint32_t col, uint8_t alpha) {
+    fx0 *= SS; fy0 *= SS; fx1 *= SS; fy1 *= SS; thickness *= SS;
+    float vx = fx1 - fx0, vy = fy1 - fy0;
+    float len2 = vx * vx + vy * vy;
+    float r = thickness * 0.5f;
+    int minx = (int)floorf(fminf(fx0, fx1) - r - 2), maxx = (int)ceilf(fmaxf(fx0, fx1) + r + 2);
+    int miny = (int)floorf(fminf(fy0, fy1) - r - 2), maxy = (int)ceilf(fmaxf(fy0, fy1) + r + 2);
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx >= cv_w) maxx = cv_w - 1;
+    if (maxy >= cv_h) maxy = cv_h - 1;
+    for (int yy = miny; yy <= maxy; yy++) {
+        for (int xx = minx; xx <= maxx; xx++) {
+            float px = (float)xx + 0.5f - fx0, py = (float)yy + 0.5f - fy0;
+            float t = len2 > 0.001f ? (px * vx + py * vy) / len2 : 0.0f;
+            if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+            float dx = px - t * vx, dy = py - t * vy;
+            float d = sqrtf(dx * dx + dy * dy);
+            float cov = r + 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            blend_px(xx, yy, col, (uint8_t)(cov * alpha));
+        }
+    }
+}
+
+static void draw_line_aa(int x0, int y0, int x1, int y1, float thickness, uint32_t col, uint8_t alpha) {
+    draw_line_f((float)x0, (float)y0, (float)x1, (float)y1, thickness, col, alpha);
+}
+
+/* Anti-aliased triangle rasterizer */
 static inline float edge_fn(float ax, float ay, float bx, float by, float px, float py) {
     return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
 }
 
 static void fill_tri_aa(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t col, uint8_t alpha) {
+    x0 *= SS; y0 *= SS; x1 *= SS; y1 *= SS; x2 *= SS; y2 *= SS;
     float area = edge_fn(x0, y0, x1, y1, x2, y2);
     if (fabsf(area) < 0.01f) return;
     if (area < 0.0f) {
@@ -324,8 +508,10 @@ static void fill_tri_aa(float x0, float y0, float x1, float y1, float x2, float 
     int maxx = (int)ceilf(fmaxf(x0, fmaxf(x1, x2))) + 1;
     int miny = (int)floorf(fminf(y0, fminf(y1, y2))) - 1;
     int maxy = (int)ceilf(fmaxf(y0, fmaxf(y1, y2))) + 1;
-    if (minx < 0) minx = 0; if (miny < 0) miny = 0;
-    if (maxx >= W) maxx = W - 1; if (maxy >= H) maxy = H - 1;
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx >= cv_w) maxx = cv_w - 1;
+    if (maxy >= cv_h) maxy = cv_h - 1;
 
     for (int py = miny; py <= maxy; py++) {
         float fy = (float)py + 0.5f;
@@ -344,50 +530,115 @@ static void fill_tri_aa(float x0, float y0, float x1, float y1, float x2, float 
     }
 }
 
-static void fill_tri(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t col) {
-    fill_tri_aa((float)x0, (float)y0, (float)x1, (float)y1, (float)x2, (float)y2, col, 255);
+
+/* Signed distance to a rounded rect (negative inside) */
+static inline float rrect_sdf(float px, float py, float cx, float cy, float hw, float hh, float r) {
+    float qx = fabsf(px - cx) - (hw - r);
+    float qy = fabsf(py - cy) - (hh - r);
+    float ox = qx > 0.0f ? qx : 0.0f, oy = qy > 0.0f ? qy : 0.0f;
+    return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0.0f) - r;
 }
 
-static void fill_quad_aa(int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3, uint32_t col, uint8_t alpha) {
-    fill_tri_aa((float)x0, (float)y0, (float)x1, (float)y1, (float)x2, (float)y2, col, alpha);
-    fill_tri_aa((float)x0, (float)y0, (float)x2, (float)y2, (float)x3, (float)y3, col, alpha);
+static void fill_rounded_pill(int x, int y, int w, int h, int r, uint32_t col, uint8_t alpha) {
+    x *= SS; y *= SS; w *= SS; h *= SS; r *= SS;
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = (x + w) > cv_w ? cv_w : (x + w), y1 = (y + h) > cv_h ? cv_h : (y + h);
+    float cx = x + w * 0.5f, cy = y + h * 0.5f;
+    float rr = (float)r;
+    if (rr > w * 0.5f) rr = w * 0.5f;
+    if (rr > h * 0.5f) rr = h * 0.5f;
+    for (int yy = y0; yy < y1; yy++) {
+        for (int xx = x0; xx < x1; xx++) {
+            float d = rrect_sdf((float)xx + 0.5f, (float)yy + 0.5f, cx, cy, w * 0.5f, h * 0.5f, rr);
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            blend_px(xx, yy, col, (uint8_t)(cov * alpha));
+        }
+    }
+}
+
+/* Vertical-gradient rounded rect */
+static void fill_rounded_grad(int x, int y, int w, int h, int r, uint32_t c_top, uint32_t c_bot, uint8_t alpha) {
+    x *= SS; y *= SS; w *= SS; h *= SS; r *= SS;
+    float cx = x + w * 0.5f, cy = y + h * 0.5f;
+    for (int yy = y; yy < y + h; yy++) {
+        uint32_t col = lerp_col(c_top, c_bot, (float)(yy - y) / (float)(h > 1 ? h - 1 : 1));
+        for (int xx = x; xx < x + w; xx++) {
+            float d = rrect_sdf((float)xx + 0.5f, (float)yy + 0.5f, cx, cy, w * 0.5f, h * 0.5f, (float)r);
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            blend_px(xx, yy, col, (uint8_t)(cov * alpha));
+        }
+    }
+}
+
+/* 1px-ish rounded rect outline */
+static void stroke_rounded(float x, float y, float w, float h, float r, float t, uint32_t col, uint8_t alpha) {
+    x *= SS; y *= SS; w *= SS; h *= SS; r *= SS; t *= SS;
+    float cx = x + w * 0.5f, cy = y + h * 0.5f;
+    int x0 = (int)floorf(x - 2), y0 = (int)floorf(y - 2), x1 = (int)ceilf(x + w + 2), y1 = (int)ceilf(y + h + 2);
+    for (int yy = y0; yy <= y1; yy++) {
+        for (int xx = x0; xx <= x1; xx++) {
+            float d = fabsf(rrect_sdf((float)xx + 0.5f, (float)yy + 0.5f, cx, cy, w * 0.5f, h * 0.5f, r));
+            float cov = t * 0.5f + 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            blend_px(xx, yy, col, (uint8_t)(cov * alpha));
+        }
+    }
 }
 
 /* 2-pass separable backdrop blur clipped strictly inside rounded-rect SDF */
 static void blur_pass(int x0, int y0, int x1, int y1, int rad) {
+    /* Separable box blur with running sums and clamped edges: O(1) per pixel */
     int div = rad * 2 + 1;
     for (int yy = y0; yy < y1; yy++) {
-        uint32_t *src = &backbuf[yy * W];
-        uint32_t *dst = &blurtmp[yy * W];
+        uint32_t *src = &backbuf[yy * PW];
+        uint32_t *dst = &blurtmp[yy * PW];
+        uint32_t sr = 0, sg = 0, sb = 0;
+        for (int k = -rad; k <= rad; k++) {
+            int sx = x0 + k;
+            if (sx < x0) sx = x0; else if (sx >= x1) sx = x1 - 1;
+            uint32_t p = src[sx];
+            sr += (p >> 16) & 0xFF; sg += (p >> 8) & 0xFF; sb += p & 0xFF;
+        }
         for (int xx = x0; xx < x1; xx++) {
-            uint32_t sr = 0, sg = 0, sb = 0;
-            for (int k = -rad; k <= rad; k++) {
-                int sx = xx + k;
-                if (sx < x0) sx = x0; else if (sx >= x1) sx = x1 - 1;
-                uint32_t p = src[sx];
-                sr += (p >> 16) & 0xFF; sg += (p >> 8) & 0xFF; sb += p & 0xFF;
-            }
             dst[xx] = 0xFF000000u | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+            int out = xx - rad, in = xx + rad + 1;
+            if (out < x0) out = x0;
+            if (in >= x1) in = x1 - 1;
+            uint32_t po = src[out], pi = src[in];
+            sr += ((pi >> 16) & 0xFF) - ((po >> 16) & 0xFF);
+            sg += ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
+            sb += (pi & 0xFF) - (po & 0xFF);
         }
     }
-    for (int yy = y0; yy < y1; yy++) {
-        uint32_t *dst = &backbuf[yy * W];
-        for (int xx = x0; xx < x1; xx++) {
-            uint32_t sr = 0, sg = 0, sb = 0;
-            for (int k = -rad; k <= rad; k++) {
-                int sy = yy + k;
-                if (sy < y0) sy = y0; else if (sy >= y1) sy = y1 - 1;
-                uint32_t p = blurtmp[sy * W + xx];
-                sr += (p >> 16) & 0xFF; sg += (p >> 8) & 0xFF; sb += p & 0xFF;
-            }
-            dst[xx] = 0xFF000000u | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+    for (int xx = x0; xx < x1; xx++) {
+        uint32_t sr = 0, sg = 0, sb = 0;
+        for (int k = -rad; k <= rad; k++) {
+            int sy = y0 + k;
+            if (sy < y0) sy = y0; else if (sy >= y1) sy = y1 - 1;
+            uint32_t p = blurtmp[sy * PW + xx];
+            sr += (p >> 16) & 0xFF; sg += (p >> 8) & 0xFF; sb += p & 0xFF;
+        }
+        for (int yy = y0; yy < y1; yy++) {
+            backbuf[yy * PW + xx] = 0xFF000000u | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+            int out = yy - rad, in = yy + rad + 1;
+            if (out < y0) out = y0;
+            if (in >= y1) in = y1 - 1;
+            uint32_t po = blurtmp[out * PW + xx], pi = blurtmp[in * PW + xx];
+            sr += ((pi >> 16) & 0xFF) - ((po >> 16) & 0xFF);
+            sg += ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
+            sb += (pi & 0xFF) - (po & 0xFF);
         }
     }
 }
 
-static void blur_backdrop_rounded(int x, int y, int w, int h, int r) {
+static void blur_backdrop_rounded_px(int x, int y, int w, int h, int r) {
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > W ? W : (x + w), y1 = (y + h) > H ? H : (y + h);
+    int x1 = (x + w) > PW ? PW : (x + w), y1 = (y + h) > PH ? PH : (y + h);
     if (x1 <= x0 || y1 <= y0) return;
 
     /* Save unblurred pixels in corner regions so blur never leaks outside rounded corners */
@@ -395,21 +646,17 @@ static void blur_backdrop_rounded(int x, int y, int w, int h, int r) {
     float cx = (float)x + w * 0.5f, cy = (float)y + h * 0.5f;
     for (int yy = y0; yy < y1; yy++) {
         for (int xx = x0; xx < x1; xx++) {
-            blurtmp[yy * W + xx] = backbuf[yy * W + xx];
+            blurtmp[yy * PW + xx] = backbuf[yy * PW + xx];
         }
     }
-    /* Copy original to a small stack/static? We can use blurtmp? No, blur_pass uses blurtmp.
-       Instead, only write blurred pixels back where sdf <= 0! To avoid losing original corners,
-       we blur only [x+r .. x+w-r] and [y+r .. y+h-r] or accept 1-pass on inner box?
-       Even better: blur_pass(x0, y0, x1, y1, 4) then blur_pass(x0, y0, x1, y1, 3) is fast,
-       and to keep corners crisp, we can skip blurring pixels outside the rounded rect only if we
-       save corners—or simply use a static corner-save buffer! */
-    static uint32_t orig_save[W * H];
+    static uint32_t orig_save[PW * PH];
     for (int yy = y0; yy < y1; yy++) {
-        memcpy(&orig_save[yy * W + x0], &backbuf[yy * W + x0], (size_t)(x1 - x0) * 4);
+        memcpy(&orig_save[yy * PW + x0], &backbuf[yy * PW + x0], (size_t)(x1 - x0) * 4);
     }
-    blur_pass(x0, y0, x1, y1, 4);
-    blur_pass(x0, y0, x1, y1, 3);
+    /* Three box passes approximate a Gaussian (sigma ~ 8px) */
+    blur_pass(x0, y0, x1, y1, 7 * SS);
+    blur_pass(x0, y0, x1, y1, 7 * SS);
+    blur_pass(x0, y0, x1, y1, 7 * SS);
     for (int yy = y0; yy < y1; yy++) {
         for (int xx = x0; xx < x1; xx++) {
             float qx = fabsf((float)xx + 0.5f - cx) - (w * 0.5f - fr);
@@ -417,10 +664,14 @@ static void blur_backdrop_rounded(int x, int y, int w, int h, int r) {
             float ox = qx > 0.0f ? qx : 0.0f, oy = qy > 0.0f ? qy : 0.0f;
             float sdf = sqrtf(ox * ox + oy * oy) + (qx > qy ? (qx < 0.0f ? qx : 0.0f) : (qy < 0.0f ? qy : 0.0f)) - fr;
             if (sdf > 0.5f) {
-                backbuf[yy * W + xx] = orig_save[yy * W + xx];
+                backbuf[yy * PW + xx] = orig_save[yy * PW + xx];
             }
         }
     }
+}
+
+static void blur_backdrop_rounded(int x, int y, int w, int h, int r) {
+    blur_backdrop_rounded_px(x * SS, y * SS, w * SS, h * SS, r * SS);
 }
 
 /*
@@ -431,8 +682,9 @@ static void blur_backdrop_rounded(int x, int y, int w, int h, int r) {
 static void draw_idrive_3d_card(int x, int y, int w, int h, int r,
                                 uint32_t tint_top, uint32_t tint_bot,
                                 uint8_t bg_alpha, uint32_t accent_col, int has_accent) {
-    int x0 = x - 6 < 0 ? 0 : x - 6, y0 = y - 4 < 0 ? 0 : y - 4;
-    int x1 = (x + w + 6) > W ? W : (x + w + 6), y1 = (y + h + 10) > H ? H : (y + h + 10);
+    x *= SS; y *= SS; w *= SS; h *= SS; r *= SS;
+    int x0 = x - 6 * SS < 0 ? 0 : x - 6 * SS, y0 = y - 4 * SS < 0 ? 0 : y - 4 * SS;
+    int x1 = (x + w + 6 * SS) > PW ? PW : (x + w + 6 * SS), y1 = (y + h + 10 * SS) > PH ? PH : (y + h + 10 * SS);
     float fr = (float)r;
     float cx = (float)x + w * 0.5f, cy = (float)y + h * 0.5f;
 
@@ -440,20 +692,20 @@ static void draw_idrive_3d_card(int x, int y, int w, int h, int r,
     for (int yy = y0; yy < y1; yy++) {
         for (int xx = x0; xx < x1; xx++) {
             float qx = fabsf((float)xx + 0.5f - cx) - (w * 0.5f - fr);
-            float qy = fabsf((float)yy + 0.5f - (cy + 4.0f)) - (h * 0.5f - fr);
+            float qy = fabsf((float)yy + 0.5f - (cy + 4.0f * SS)) - (h * 0.5f - fr);
             float ox = qx > 0.0f ? qx : 0.0f, oy = qy > 0.0f ? qy : 0.0f;
             float sdf = sqrtf(ox * ox + oy * oy) + (qx > qy ? (qx < 0.0f ? qx : 0.0f) : (qy < 0.0f ? qy : 0.0f)) - fr;
-            if (sdf > 0.0f && sdf < 8.0f) {
-                float sa = (1.0f - sdf / 8.0f);
+            if (sdf > 0.0f && sdf < 8.0f * SS) {
+                float sa = (1.0f - sdf / (8.0f * SS));
                 blend_px(xx, yy, 0xFF020408, (uint8_t)(sa * sa * 105.0f));
             }
         }
     }
 
-    blur_backdrop_rounded(x, y, w, h, r);
+    blur_backdrop_rounded_px(x, y, w, h, r);
 
     x0 = x - 1 < 0 ? 0 : x - 1; y0 = y - 1 < 0 ? 0 : y - 1;
-    x1 = (x + w + 1) > W ? W : (x + w + 1); y1 = (y + h + 1) > H ? H : (y + h + 1);
+    x1 = (x + w + 1) > PW ? PW : (x + w + 1); y1 = (y + h + 1) > PH ? PH : (y + h + 1);
 
     for (int yy = y0; yy < y1; yy++) {
         float fy = (float)(yy - y) / (float)(h > 1 ? h - 1 : 1);
@@ -471,7 +723,7 @@ static void draw_idrive_3d_card(int x, int y, int w, int h, int r,
             blend_px(xx, yy, col, (uint8_t)(edge_cov * bg_alpha));
 
             /* Crisp 1px border + top-edge specular highlight */
-            if (sdf > -1.25f) {
+            if (sdf > -1.25f * SS) {
                 float b_cov = edge_cov;
                 if (has_accent) {
                     blend_px(xx, yy, accent_col, (uint8_t)(b_cov * 165.0f));
@@ -491,40 +743,15 @@ static void draw_frosted_card(int x, int y, int w, int h, int r,
     draw_idrive_3d_card(x, y, w, h, r, tint_top, tint_bot, bg_alpha, border_col, has_accent);
 }
 
-static void fill_rounded_pill(int x, int y, int w, int h, int r, uint32_t col, uint8_t alpha) {
-    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > W ? W : (x + w), y1 = (y + h) > H ? H : (y + h);
-    float fr = (float)r;
-    for (int yy = y0; yy < y1; yy++) {
-        for (int xx = x0; xx < x1; xx++) {
-            int dx = 0, dy = 0;
-            if (xx < x + r) dx = (x + r) - xx;
-            else if (xx >= x + w - r) dx = xx - (x + w - r - 1);
-            if (yy < y + r) dy = (y + r) - yy;
-            else if (yy >= y + h - r) dy = yy - (y + h - r - 1);
-            if (dx > 0 && dy > 0) {
-                float d = sqrtf((float)(dx * dx + dy * dy));
-                if (d > fr + 0.6f) continue;
-                if (d > fr - 0.8f) {
-                    float a = 1.0f - (d - (fr - 0.8f)) / 1.4f;
-                    if (a < 0.0f) a = 0.0f;
-                    blend_px(xx, yy, col, (uint8_t)(a * alpha));
-                    continue;
-                }
-            }
-            blend_px(xx, yy, col, alpha);
-        }
-    }
-}
-
 static void draw_aa_arc(int cx, int cy, int r_outer, int thickness,
                         float start_deg, float end_deg,
                         uint32_t c_start, uint32_t c_end, uint8_t alpha) {
+    cx *= SS; cy *= SS; r_outer *= SS; thickness *= SS;
     if (end_deg <= start_deg) return;
     int r_inner = r_outer - thickness;
     int pad = r_outer + 2;
     int x0 = cx - pad < 0 ? 0 : cx - pad, y0 = cy - pad < 0 ? 0 : cy - pad;
-    int x1 = cx + pad >= W ? W - 1 : cx + pad, y1 = cy + pad >= H ? H - 1 : cy + pad;
+    int x1 = cx + pad >= cv_w ? cv_w - 1 : cx + pad, y1 = cy + pad >= cv_h ? cv_h - 1 : cy + pad;
     float span = end_deg - start_deg;
     for (int yy = y0; yy <= y1; yy++) {
         int dy = yy - cy;
@@ -549,14 +776,15 @@ static void draw_aa_arc(int cx, int cy, int r_outer, int thickness,
     }
 }
 
-/* Font (2x oversampled + gamma-corrected + kerning) */
+/* Font (Roboto Medium/Bold, 2x oversampled + gamma-corrected + kerning) */
 static void init_font(void) {
-    if (stbtt_InitFont(&font_info, ui_font_ttf, stbtt_GetFontOffsetForIndex(ui_font_ttf, 0))) font_ready = 1;
+    int ok_m = stbtt_InitFont(&font_face[FACE_MED], font_roboto_medium, stbtt_GetFontOffsetForIndex(font_roboto_medium, 0));
+    int ok_b = stbtt_InitFont(&font_face[FACE_BOLD], font_roboto_bold, stbtt_GetFontOffsetForIndex(font_roboto_bold, 0));
+    font_ready = ok_m && ok_b;
     memset(glyph_cache, 0, sizeof(glyph_cache));
     for (int i = 0; i < 256; i++) {
         float t = (float)i / 255.0f;
-        gamma_lut[i] = (uint8_t)(powf(t, 1.0f / 1.75f) * 255.0f + 0.5f);
-        gamma_lut_light[i] = (uint8_t)(powf(t, 1.0f / 1.05f) * 255.0f + 0.5f);
+        gamma_lut[i] = (uint8_t)(powf(t, 1.0f / 1.35f) * 255.0f + 0.5f);
     }
 }
 
@@ -569,38 +797,41 @@ static int size_idx_for_px(float px) {
     return best;
 }
 
-static CachedGlyph *get_glyph(int sidx, char c) {
+static CachedGlyph *get_glyph(int face, int sidx, char c, int phase) {
     if (c < 32 || c > 126) c = '?';
     int ci = (int)c - 32;
-    CachedGlyph *g = &glyph_cache[sidx][ci];
+    CachedGlyph *g = &glyph_cache[face][sidx][ci][phase];
     if (!g->bmp && font_ready) {
-        float scale = stbtt_ScaleForPixelHeight(&font_info, font_sizes[sidx]);
+        stbtt_fontinfo *fi = &font_face[face];
+        float scale = stbtt_ScaleForPixelHeight(fi, font_sizes[sidx] * SS);
         int adv = 0, lsb = 0;
-        stbtt_GetCodepointHMetrics(&font_info, c, &adv, &lsb);
+        stbtt_GetCodepointHMetrics(fi, c, &adv, &lsb);
         g->advance = (float)adv * scale;
 
-        /* Rasterize at 2x and 2x2 downsample for crisp Retina-grade edges */
         int w2 = 0, h2 = 0, xo2 = 0, yo2 = 0;
-        uint8_t *hi = stbtt_GetCodepointBitmap(&font_info, 0, scale * 2.0f, c, &w2, &h2, &xo2, &yo2);
+        /* Rasterise at 2x with a quarter-pixel horizontal shift (sub-pixel positioning) */
+        uint8_t *hi = stbtt_GetCodepointBitmapSubpixel(fi, scale * 2.0f, scale * 2.0f, phase * (2.0f / GLYPH_PHASES), 0.0f, c, &w2, &h2, &xo2, &yo2);
         if (hi && w2 > 0 && h2 > 0) {
-            int dw = (w2 + 1) / 2, dh = (h2 + 1) / 2;
+            /* Align the 2x bitmap origin to even pixels so the 2x2 box filter stays on-grid */
+            int padx = xo2 & 1, pady = yo2 & 1;
+            int dw = (w2 + padx + 1) / 2, dh = (h2 + pady + 1) / 2;
             g->bmp = (uint8_t *)calloc((size_t)(dw * dh), 1);
             for (int y = 0; y < dh; y++) {
                 for (int x = 0; x < dw; x++) {
                     int sum = 0;
                     for (int sy = 0; sy < 2; sy++) {
-                        int ry = y * 2 + sy;
-                        if (ry >= h2) continue;
+                        int ry = y * 2 + sy - pady;
+                        if (ry < 0 || ry >= h2) continue;
                         for (int sx = 0; sx < 2; sx++) {
-                            int rx = x * 2 + sx;
-                            if (rx < w2) sum += hi[ry * w2 + rx];
+                            int rx = x * 2 + sx - padx;
+                            if (rx >= 0 && rx < w2) sum += hi[ry * w2 + rx];
                         }
                     }
                     g->bmp[y * dw + x] = (uint8_t)(sum >> 2);
                 }
             }
             g->w = dw; g->h = dh;
-            g->xoff = xo2 / 2; g->yoff = yo2 / 2;
+            g->xoff = (xo2 - padx) / 2; g->yoff = (yo2 - pady) / 2;
             stbtt_FreeBitmap(hi, NULL);
         } else {
             if (hi) stbtt_FreeBitmap(hi, NULL);
@@ -610,27 +841,36 @@ static CachedGlyph *get_glyph(int sidx, char c) {
     return g;
 }
 
-static void draw_text_sz_alpha(int x, int y, const char *s, uint32_t col, float px_size, uint8_t alpha) {
+static void draw_text_ex(int face, int x, int y, const char *s, uint32_t col, float px_size, uint8_t alpha) {
     if (!font_ready || !s) return;
     int sidx = size_idx_for_px(px_size);
-    float scale = stbtt_ScaleForPixelHeight(&font_info, font_sizes[sidx]);
-    int baseline = y + (int)(font_sizes[sidx] * 0.82f);
-    float cx = (float)x;
+    stbtt_fontinfo *fi = &font_face[face];
+    float scale = stbtt_ScaleForPixelHeight(fi, font_sizes[sidx] * SS);
+    int baseline = y * SS + (int)(font_sizes[sidx] * SS * 0.80f);
+    float cx = (float)(x * SS);
+    int clip_x1 = text_clip_x1 >= (1 << 29) ? (1 << 30) : text_clip_x1 * SS;
+    int fade_w = text_fade_w * SS;
     char prev = 0;
-    const uint8_t *glut = (font_sizes[sidx] >= 25.0f) ? gamma_lut_light : gamma_lut;
+    int fade_x0 = clip_x1 - fade_w;
     while (*s) {
-        if (prev) cx += (float)stbtt_GetCodepointKernAdvance(&font_info, prev, *s) * scale;
-        CachedGlyph *g = get_glyph(sidx, *s);
-        int ix = (int)(cx + 0.5f);
+        if (prev) cx += (float)stbtt_GetCodepointKernAdvance(fi, prev, *s) * scale;
+        int ix = (int)floorf(cx);
+        int phase = (int)((cx - (float)ix) * GLYPH_PHASES);
+        if (phase >= GLYPH_PHASES) phase = GLYPH_PHASES - 1;
+        CachedGlyph *g = get_glyph(face, sidx, *s, phase);
+        if (ix + g->xoff >= clip_x1) break;
         if (g->w > 0 && g->h > 0) {
             for (int row = 0; row < g->h; row++) {
                 int py = baseline + g->yoff + row;
-                if ((unsigned)py >= H) continue;
+                if ((unsigned)py >= (unsigned)cv_h) continue;
                 for (int col_i = 0; col_i < g->w; col_i++) {
                     int px = ix + g->xoff + col_i;
-                    if ((unsigned)px >= W) continue;
-                    uint8_t ga = glut[g->bmp[row * g->w + col_i]];
-                    if (ga > 2) blend_px(px, py, col, (uint8_t)((ga * alpha) >> 8));
+                    if ((unsigned)px >= (unsigned)cv_w || px >= clip_x1) continue;
+                    uint32_t ga = gamma_lut[g->bmp[row * g->w + col_i]];
+                    if (ga <= 2) continue;
+                    uint32_t a = (ga * alpha) >> 8;
+                    if (fade_w > 0 && px > fade_x0) a = (a * (uint32_t)(clip_x1 - px)) / (uint32_t)fade_w;
+                    blend_px(px, py, col, (uint8_t)a);
                 }
             }
         }
@@ -640,279 +880,72 @@ static void draw_text_sz_alpha(int x, int y, const char *s, uint32_t col, float 
     }
 }
 
-static void draw_text_sz(int x, int y, const char *s, uint32_t col, float px_size) {
-    draw_text_sz_alpha(x, y, s, col, px_size, 255);
-}
-
-static int measure_text_w(const char *s, float px_size) {
+static int measure_text_ex(int face, const char *s, float px_size) {
     if (!font_ready || !s) return 0;
     int sidx = size_idx_for_px(px_size);
-    float scale = stbtt_ScaleForPixelHeight(&font_info, font_sizes[sidx]);
+    float scale = stbtt_ScaleForPixelHeight(&font_face[face], font_sizes[sidx] * SS);
     float w = 0.0f;
     char prev = 0;
     while (*s) {
-        if (prev) w += (float)stbtt_GetCodepointKernAdvance(&font_info, prev, *s) * scale;
-        w += get_glyph(sidx, *s)->advance;
+        if (prev) w += (float)stbtt_GetCodepointKernAdvance(&font_face[face], prev, *s) * scale;
+        w += get_glyph(face, sidx, *s, 0)->advance;
         prev = *s;
         s++;
     }
-    return (int)(w + 0.5f);
+    return (int)(w / SS + 0.5f);
 }
+
+static void draw_text_sz_alpha(int x, int y, const char *s, uint32_t col, float px_size, uint8_t alpha) {
+    draw_text_ex(FACE_MED, x, y, s, col, px_size, alpha);
+}
+
+static void draw_text_sz(int x, int y, const char *s, uint32_t col, float px_size) {
+    draw_text_ex(FACE_MED, x, y, s, col, px_size, 255);
+}
+
+static void draw_text_b(int x, int y, const char *s, uint32_t col, float px_size) {
+    draw_text_ex(FACE_BOLD, x, y, s, col, px_size, 255);
+}
+
+static int measure_text_w(const char *s, float px_size) { return measure_text_ex(FACE_MED, s, px_size); }
 
 static void draw_text_centered(int cx, int y, const char *s, uint32_t col, float px_size) {
     draw_text_sz(cx - measure_text_w(s, px_size) / 2, y, s, col, px_size);
 }
 
-/* Alpha-mask sprite blitter for baked 4x4 supersampled icons */
-static void draw_icon_mask(int x, int y, int sz, const uint8_t *mask, uint32_t col, uint8_t alpha) {
-    for (int row = 0; row < sz; row++) {
-        int py = y + row;
-        if ((unsigned)py >= H) continue;
-        for (int col_i = 0; col_i < sz; col_i++) {
-            int px = x + col_i;
-            if ((unsigned)px >= W) continue;
-            uint8_t a = mask[row * sz + col_i];
-            if (a > 2) blend_px(px, py, col, (uint8_t)((a * alpha) >> 8));
-        }
-    }
+static void draw_text_b_centered(int cx, int y, const char *s, uint32_t col, float px_size) {
+    draw_text_b(cx - measure_text_ex(FACE_BOLD, s, px_size) / 2, y, s, col, px_size);
+}
+
+/* Top-y that vertically centres cap-height text of the given size on cy */
+static int text_top_for_cy(int cy, float px_size) { return cy - (int)(px_size * 0.52f + 0.5f); }
+
+/* Map label: text with a soft dark halo */
+static void draw_text_halo(int x, int y, const char *s, uint32_t col, float px_size, int face) {
+    static const int8_t off[8][2] = {{-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,1},{-1,1},{1,-1}};
+    for (int i = 0; i < 8; i++) draw_text_ex(face, x + off[i][0], y + off[i][1], s, 0xFF0E1220, px_size, i < 4 ? 150 : 90);
+    draw_text_ex(face, x, y, s, col, px_size, 255);
 }
 
 /* Pre-baked ARGB sprite blitter */
-static void draw_argb_sprite(int x, int y, int w, int h, const uint32_t *argb) {
-    for (int row = 0; row < h; row++) {
-        int py = y + row;
-        if ((unsigned)py >= H) continue;
-        for (int col_i = 0; col_i < w; col_i++) {
-            int px = x + col_i;
-            if ((unsigned)px >= W) continue;
-            uint32_t c = argb[row * w + col_i];
+/* ARGB sprite blitter, nearest-neighbour upscaled by n (and by the render scale) */
+static void draw_argb_sprite_n(int x, int y, int w, int h, int n, const uint32_t *argb) {
+    int k = n * SS;
+    for (int row = 0; row < h * k; row++) {
+        int py = y * SS + row;
+        if ((unsigned)py >= (unsigned)cv_h) continue;
+        for (int col_i = 0; col_i < w * k; col_i++) {
+            int px = x * SS + col_i;
+            if ((unsigned)px >= (unsigned)cv_w) continue;
+            uint32_t c = argb[(row / k) * w + col_i / k];
             uint8_t a = (uint8_t)(c >> 24);
             if (a > 2) blend_px(px, py, c | 0xFF000000u, a);
         }
     }
 }
 
-/* Crisp Media Transport Icons */
-static void draw_icon_media(int cx, int cy, int kind, uint32_t col) {
-    if (kind == 0) { /* Prev |< */
-        draw_line_aa(cx - 7, cy - 6, cx - 7, cy + 6, 2.2f, col, 245);
-        fill_tri(cx - 4, cy, cx + 6, cy - 6, cx + 6, cy + 6, col);
-    } else if (kind == 1) { /* Pause || */
-        draw_line_aa(cx - 4, cy - 6, cx - 4, cy + 6, 3.0f, col, 245);
-        draw_line_aa(cx + 4, cy - 6, cx + 4, cy + 6, 3.0f, col, 245);
-    } else if (kind == 2) { /* Play > */
-        fill_tri(cx - 4, cy - 7, cx + 7, cy, cx - 4, cy + 7, col);
-    } else { /* Next >| */
-        fill_tri(cx - 6, cy - 6, cx + 4, cy, cx - 6, cy + 6, col);
-        draw_line_aa(cx + 7, cy - 6, cx + 7, cy + 6, 2.2f, col, 245);
-    }
-}
-
-static void draw_dock_icon(int cx, int cy, int idx, uint32_t col, uint8_t alpha) {
-    const uint8_t *masks[6] = {
-        icon_media_28, icon_nav_28, icon_phone_28,
-        icon_apps_28, icon_climate_28, icon_car_28
-    };
-    if (idx >= 0 && idx < 6) {
-        draw_icon_mask(cx - 14, cy - 14, 28, masks[idx], col, alpha);
-    }
-}
-
-/* =========================================================================
- * BMW iDRIVE X 3D-PERSPECTIVE FULL-SCREEN NAVIGATION MAP ENGINE
- * ========================================================================= */
-static inline int project_map(float wx, float wy, float wz, int *sx, int *sy) {
-    float rx = (wx - map_cam_x) * map_zoom;
-    float ry = wy * map_zoom;
-    float depth = 250.0f - ry * 0.66f;
-    if (depth < 38.0f) return 0;
-    float persp = 325.0f / depth;
-    *sx = 620 + (int)(rx * persp);
-    *sy = 330 + (int)((ry * 0.70f - wz) * persp);
-    return 1;
-}
-
-static void draw_3d_building(float wx, float wy, float bw, float bd, float bh, int style) {
-    int x0, y0, x1, y1, x2, y2, x3, y3;
-    int tx0, ty0, tx1, ty1, tx2, ty2, tx3, ty3;
-    if (!project_map(wx, wy, 0.0f, &x0, &y0)) return;
-    if (!project_map(wx + bw, wy, 0.0f, &x1, &y1)) return;
-    if (!project_map(wx + bw, wy + bd, 0.0f, &x2, &y2)) return;
-    if (!project_map(wx, wy + bd, 0.0f, &x3, &y3)) return;
-    if (!project_map(wx, wy, bh, &tx0, &ty0)) return;
-    if (!project_map(wx + bw, wy, bh, &tx1, &ty1)) return;
-    if (!project_map(wx + bw, wy + bd, bh, &tx2, &ty2)) return;
-    if (!project_map(wx, wy + bd, bh, &tx3, &ty3)) return;
-
-    int minx = x0 < x3 ? x0 : x3, maxx = x1 > x2 ? x1 : x2;
-    int miny = ty0 < ty1 ? ty0 : ty1, maxy = y2 > y3 ? y2 : y3;
-    if (maxx < 0 || minx >= W || maxy < 0 || miny >= H) return;
-
-    /* Distance atmospheric fog fade near horizon */
-    float fog = ((float)ty0 - 55.0f) / 145.0f;
-    if (fog < 0.0f) fog = 0.0f; else if (fog > 1.0f) fog = 1.0f;
-    uint32_t base_top = (style == 1) ? 0xFF23344D : COL_MAP_BLD_TOP;
-    uint32_t base_frt = (style == 1) ? 0xFF162235 : COL_MAP_BLD_FRT;
-    uint32_t c_sid = lerp_col(COL_BG_FOG, COL_MAP_BLD_SID, fog);
-    uint32_t c_frt = lerp_col(COL_BG_FOG, base_frt, fog);
-    uint32_t c_top = lerp_col(COL_BG_FOG, base_top, fog);
-    uint32_t c_rim = lerp_col(COL_BG_FOG, (style == 1) ? 0xFF47668F : COL_MAP_BLD_RIM, fog);
-
-    if (tx0 > x0 || x3 > x0) fill_quad_aa(x0, y0, x3, y3, tx3, ty3, tx0, ty0, c_sid, 235);
-    if (x1 > tx1 || x2 > x1) fill_quad_aa(x1, y1, x2, y2, tx2, ty2, tx1, ty1, c_sid, 235);
-    fill_quad_aa(x3, y3, x2, y2, tx2, ty2, tx3, ty3, c_frt, 242);
-    /* Subtle architectural floor-band highlight on tall facades */
-    if (bh > 24.0f && fog > 0.25f) {
-        int mx0 = (x3 + tx3) / 2, my0 = (y3 + ty3) / 2;
-        int mx1 = (x2 + tx2) / 2, my1 = (y2 + ty2) / 2;
-        draw_line_aa(mx0, my0, mx1, my1, 1.0f, c_rim, (uint8_t)(70.0f * fog));
-    }
-    fill_quad_aa(tx0, ty0, tx1, ty1, tx2, ty2, tx3, ty3, c_top, 248);
-    draw_line_aa(tx0, ty0, tx1, ty1, 1.1f, c_rim, (uint8_t)(185.0f * fog));
-    draw_line_aa(tx0, ty0, tx3, ty3, 1.0f, c_rim, (uint8_t)(95.0f * fog));
-}
-
-static void render_idrive_x_map(void) {
-    /* If Android Auto H.264 projection is active, blit live 1024x600 BGRA frame */
-    if (aa_shm && aa_shm->magic == AA_SHM_MAGIC && aa_shm->active == 1) {
-        memcpy(backbuf, aa_shm->pixels, (size_t)W * H * sizeof(uint32_t));
-        return;
-    }
-
-    /* BMW iDrive X Sky-to-Horizon Atmospheric Glow + Deep Slate Terrain & Coastline */
-    for (int y = 0; y < H; y++) {
-        float fy = (float)y / (float)H;
-        float fog = ((float)y - 45.0f) / 145.0f;
-        if (fog < 0.0f) fog = 0.0f; else if (fog > 1.0f) fog = 1.0f;
-        fog = fog * fog * (3.0f - 2.0f * fog);
-
-        /* Subtle midnight-blue horizon band around y=95 */
-        float h_glow = expf(-powf(((float)y - 95.0f) / 52.0f, 2.0f)) * 0.42f;
-        uint32_t sky_c = lerp_col(0xFF050810, 0xFF0E2242, h_glow);
-
-        uint32_t land_c = lerp_col(sky_c, COL_MAP_GROUND, fog);
-        uint32_t water_c = lerp_col(sky_c, COL_MAP_WATER, fog);
-        int coast_x = 475 - (int)(115.0f * sinf(fy * 2.1f + 0.5f));
-        uint32_t *row = &backbuf[y * W];
-        for (int x = 0; x < W; x++) {
-            uint32_t base;
-            if (x < coast_x - 3) {
-                base = water_c;
-            } else if (x <= coast_x + 2) {
-                /* Subtle coastal shoreline highlight */
-                base = lerp_col(sky_c, 0xFF1A3A5C, fog);
-            } else {
-                base = land_c;
-            }
-            row[x] = dither_px(x, y, base);
-        }
-    }
-
-    /* Multi-pass cased roads (outer casing -> asphalt -> glowing BMW Blue active route) */
-    int pts_x[32], pts_y[32], pts_valid[32];
-    float pts_wy[32];
-    int npts = 0;
-    for (int i = -16; i <= 14 && npts < 32; i++) {
-        float wy = (float)i * 18.0f;
-        float wphase = wy + map_cam_y;
-        float wx = 40.0f + 90.0f * sinf(wphase * 0.0085f) + 20.0f * cosf(wphase * 0.015f);
-        int sx = 0, sy = 0;
-        pts_wy[npts] = wy;
-        pts_valid[npts] = project_map(wx, wy, 0.0f, &sx, &sy);
-        pts_x[npts] = sx;
-        pts_y[npts] = sy;
-
-        /* Secondary spur roads */
-        if (pts_valid[npts] && (i % 4 == 0)) {
-            int bx, by;
-            float bwx = wx + ((i % 8 == 0) ? 165.0f : -135.0f);
-            if (project_map(bwx, wy - 28.0f, 0.0f, &bx, &by)) {
-                draw_line_aa(sx, sy, bx, by, 7.5f, COL_MAP_CASING, 195);
-                draw_line_aa(sx, sy, bx, by, 4.5f, COL_MAP_ROAD_SEC, 215);
-            }
-        }
-        npts++;
-    }
-
-    /* Pass 1: Road casing */
-    for (int i = 1; i < npts; i++) {
-        if (pts_valid[i - 1] && pts_valid[i]) {
-            draw_line_aa(pts_x[i - 1], pts_y[i - 1], pts_x[i], pts_y[i], 14.0f, COL_MAP_CASING, 225);
-        }
-    }
-    /* Pass 2: Road asphalt */
-    for (int i = 1; i < npts; i++) {
-        if (pts_valid[i - 1] && pts_valid[i]) {
-            draw_line_aa(pts_x[i - 1], pts_y[i - 1], pts_x[i], pts_y[i], 9.0f, COL_MAP_ROAD, 240);
-        }
-    }
-    /* Pass 3: Active BMW Blue route + soft bloom + crisp center highlight */
-    for (int i = 1; i < npts; i++) {
-        if (pts_valid[i - 1] && pts_valid[i] && pts_wy[i] <= 95.0f && pts_wy[i] >= -120.0f) {
-            draw_line_aa(pts_x[i - 1], pts_y[i - 1], pts_x[i], pts_y[i], 13.0f, COL_BMW_GLOW, 45);
-            draw_line_aa(pts_x[i - 1], pts_y[i - 1], pts_x[i], pts_y[i], 5.0f, COL_BMW_SKY, 245);
-            draw_line_aa(pts_x[i - 1], pts_y[i - 1], pts_x[i], pts_y[i], 1.6f, 0xFF7CC4FF, 190);
-        }
-    }
-
-    /* Intersecting horizontal avenues */
-    float av_scroll = fmodf(map_cam_y, 116.0f);
-    for (int a = -2; a <= 1; a++) {
-        float awy = (float)a * 116.0f - av_scroll;
-        int ax0, ay0, ax1, ay1;
-        if (project_map(-240.0f, awy, 0.0f, &ax0, &ay0) &&
-            project_map(320.0f, awy, 0.0f, &ax1, &ay1)) {
-            draw_line_aa(ax0, ay0, ax1, ay1, 8.0f, COL_MAP_CASING, 200);
-            draw_line_aa(ax0, ay0, ax1, ay1, 5.0f, COL_MAP_ROAD_SEC, 220);
-        }
-    }
-
-    /* Varied 3D Architectural City Blocks + Green Park Plazas */
-    float bscroll = fmodf(map_cam_y, 58.0f);
-    int base_row = (int)floorf(map_cam_y / 58.0f);
-    for (int row = -5; row <= 3; row++) {
-        float wy = (float)row * 58.0f - bscroll;
-        int world_r = base_row + row;
-        for (int col = -2; col <= 6; col++) {
-            unsigned h = (unsigned)abs(world_r * 17 + col * 31);
-            float jx = (float)((int)(h % 13) - 6);
-            float jy = (float)((int)((h >> 2) % 11) - 5);
-            float wx = -45.0f + (float)col * 64.0f + jx;
-            float wphase = wy + jy + map_cam_y;
-            float road_x = 40.0f + 90.0f * sinf(wphase * 0.0085f);
-            if (fabsf(wx - road_x) < 50.0f) continue;
-            if ((h % 7) == 0) {
-                /* Subtle park plaza + tree canopy dot */
-                int px, py;
-                if (project_map(wx + 18.0f, wy + 16.0f, 0.0f, &px, &py) && py > 90) {
-                    draw_circle_aa(px, py, 14.0f, 0xFF0E2320, 140);
-                    draw_circle_aa(px - 4, py - 2, 4.5f, 0xFF163830, 180);
-                    draw_circle_aa(px + 5, py + 2, 3.8f, 0xFF163830, 170);
-                }
-                continue;
-            }
-            float bw = 30.0f + (float)((h % 4) * 7);
-            float bd = 28.0f + (float)(((h >> 3) % 4) * 6);
-            float bh = 12.0f + (float)(((h >> 5) % 7) * 7);
-            draw_3d_building(wx, wy + jy, bw, bd, bh, (h % 3 == 0) ? 1 : 0);
-        }
-    }
-
-    /* Street label pill */
-    draw_frosted_card(612, 84, 152, 24, 12, 0xFF0D1420, 0xFF080C14, 210, COL_CARD_BORDER, 0);
-    draw_text_centered(688, 90, "Champs-Elysees", COL_SILVER, 11.0f);
-
-    /* Sleek 3D BMW Navigation Puck with concentric ground ring */
-    int ax = 660, ay = 434;
-    draw_circle_aa(ax, ay + 4, 26.0f, 0xFF020408, 130);
-    draw_aa_arc(ax, ay + 1, 22, 1, 0.0f, 360.0f, COL_BMW_GLOW, COL_BMW_GLOW, 95);
-    draw_circle_aa(ax, ay, 18.0f, COL_BMW_GLOW, 55);
-    fill_tri_aa((float)ax, (float)(ay - 19), (float)(ax - 15), (float)(ay + 13), (float)ax, (float)(ay + 4), COL_BMW_SKY, 255);
-    fill_tri_aa((float)ax, (float)(ay - 19), (float)(ax + 15), (float)(ay + 13), (float)ax, (float)(ay + 4), 0xFF5EA8FF, 255);
-    draw_line_aa(ax, ay - 19, ax - 15, ay + 13, 1.5f, COL_WHITE, 235);
-    draw_line_aa(ax, ay - 19, ax + 15, ay + 13, 1.5f, COL_WHITE, 235);
-    draw_line_aa(ax - 15, ay + 13, ax, ay + 4, 1.5f, COL_WHITE, 200);
-    draw_line_aa(ax + 15, ay + 13, ax, ay + 4, 1.5f, COL_WHITE, 200);
+static void draw_argb_sprite(int x, int y, int w, int h, const uint32_t *argb) {
+    draw_argb_sprite_n(x, y, w, h, 1, argb);
 }
 
 /* Sysfs & Hardware */
@@ -957,7 +990,7 @@ static int drag_box(int x, int y, int w, int h) {
 }
 
 #ifdef __APPLE__
-static int init_fb(void) { return mac_init_window(W, H, "ApacheOS - BMW Panoramic iDrive X (macOS Preview)"); }
+static int init_fb(void) { return mac_init_window(W, H, PW, PH, "ApacheOS - BMW Panoramic iDrive X (macOS Preview)"); }
 static void init_inputs(void) { touch_fd = 1; kpd_fd = 1; }
 static void poll_inputs(void) {
     touch_just_pressed = 0;
@@ -968,8 +1001,10 @@ static void poll_inputs(void) {
     mac_poll_inputs(&touch_x, &touch_y, &touch_down, &r);
     if (!r) running = 0;
     if (touch_down && !prev_touch_down) touch_just_pressed = 1;
+    touch_up_event = (!touch_down && prev_touch_down);
 }
-static void present_fb(void) { mac_present_fb(backbuf, W, H); }
+static void present_fb(void) { mac_present_fb(backbuf, PW, PH); }
+static void present_fb_region(int x0, int y0, int x1, int y1) { (void)x0; (void)y0; (void)x1; (void)y1; present_fb(); }
 #else
 static int init_fb(void) {
     const char *fb_paths[] = {"/dev/fb0", "/dev/graphics/fb0", NULL};
@@ -1012,6 +1047,7 @@ static void init_inputs(void) {
 
 static void poll_inputs(void) {
     touch_just_pressed = 0;
+    touch_up_event = 0;
     prev_touch_down = touch_down;
     prev_touch_x = touch_x;
     prev_touch_y = touch_y;
@@ -1027,11 +1063,13 @@ static void poll_inputs(void) {
                         if (!touch_down) touch_just_pressed = 1;
                         touch_down = 1;
                     } else {
+                        if (touch_down) touch_up_event = 1;
                         touch_down = 0;
                     }
                 }
             } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
                 if (ev.value && !touch_down) touch_just_pressed = 1;
+                if (!ev.value && touch_down) touch_up_event = 1;
                 touch_down = ev.value;
             } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
                 if (vinfo.xres == 600 && vinfo.yres == 1024) {
@@ -1058,12 +1096,20 @@ static void poll_inputs(void) {
     }
 }
 
-static void present_fb(void) {
+/* Copies backbuf[x0..x1) x [y0..y1) to the framebuffer. With page flipping, a partial copy is only
+ * valid once both pages hold the same full frame, so the first present after a full one is widened. */
+static int fb_other_page_stale = 0;
+
+static void present_fb_region(int x0, int y0, int x1, int y1) {
     if (!fb_mem) return;
     int portrait_hw = (vinfo.xres == 600 && vinfo.yres == 1024);
     int swap_rb = (vinfo.red.offset == 0 && vinfo.blue.offset == 16);
+    int flipping = vinfo.yres_virtual >= vinfo.yres * 2;
+    int full = (x0 <= 0 && y0 <= 0 && x1 >= W && y1 >= H);
+    if (!full && flipping && fb_other_page_stale) { x0 = 0; y0 = 0; x1 = W; y1 = H; fb_other_page_stale = 0; }
+    else if (full) fb_other_page_stale = flipping;
     uint32_t y_off = 0;
-    if (vinfo.yres_virtual >= vinfo.yres * 2) {
+    if (flipping) {
         fb_page = 1 - fb_page;
         y_off = fb_page * vinfo.yres;
     }
@@ -1071,25 +1117,21 @@ static void present_fb(void) {
         uint32_t stride32 = finfo.line_length / 4;
         uint32_t *dst = (uint32_t *)fb_mem + y_off * stride32;
         if (portrait_hw) {
-            if (swap_rb) {
-                for (int ly = 0; ly < H; ly++) {
-                    int px = 599 - ly;
-                    uint32_t *src_row = &backbuf[ly * W];
-                    for (int lx = 0; lx < W; lx++) {
+            for (int ly = y0; ly < y1; ly++) {
+                int px = 599 - ly;
+                uint32_t *src_row = &backbuf[ly * W];
+                if (swap_rb) {
+                    for (int lx = x0; lx < x1; lx++) {
                         uint32_t c = src_row[lx];
                         dst[lx * stride32 + px] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
                     }
-                }
-            } else {
-                for (int ly = 0; ly < H; ly++) {
-                    int px = 599 - ly;
-                    uint32_t *src_row = &backbuf[ly * W];
-                    for (int lx = 0; lx < W; lx++) dst[lx * stride32 + px] = src_row[lx];
+                } else {
+                    for (int lx = x0; lx < x1; lx++) dst[lx * stride32 + px] = src_row[lx];
                 }
             }
         } else {
-            for (int ly = 0; ly < H && ly < (int)vinfo.yres; ly++) {
-                memcpy(&dst[ly * stride32], &backbuf[ly * W], W * 4);
+            for (int ly = y0; ly < y1 && ly < (int)vinfo.yres; ly++) {
+                memcpy(&dst[ly * stride32 + x0], &backbuf[ly * W + x0], (size_t)(x1 - x0) * 4);
             }
         }
     }
@@ -1099,143 +1141,1155 @@ static void present_fb(void) {
         ioctl(fb_fd, FBIOPUT_VSCREENINFO, &vinfo);
     }
 }
+
+static void present_fb(void) { present_fb_region(0, 0, W, H); }
 #endif
 
-/* Floating Top-Right BMW iDrive 8.5 Status Cluster */
-static void draw_top_status(int bat_pct, float temp_c) {
+/* =========================================================================
+ * VECTOR GLYPHS
+ * ========================================================================= */
+
+/* Ring arc with float centre; angles in degrees, screen space (0 = +x, 90 = down) */
+static void draw_ring_arc(float cx, float cy, float r, float t, float a0, float span, uint32_t col, uint8_t alpha) {
+    cx *= SS; cy *= SS; r *= SS; t *= SS;
+    float ro = r + t * 0.5f, ri = r - t * 0.5f;
+    int x0 = (int)floorf(cx - ro - 1), x1 = (int)ceilf(cx + ro + 1);
+    int y0 = (int)floorf(cy - ro - 1), y1 = (int)ceilf(cy + ro + 1);
+    for (int yy = y0; yy <= y1; yy++) {
+        for (int xx = x0; xx <= x1; xx++) {
+            float dx = (float)xx + 0.5f - cx, dy = (float)yy + 0.5f - cy;
+            float d = sqrtf(dx * dx + dy * dy);
+            float cov = fminf(ro + 0.5f - d, d - ri + 0.5f);
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            if (span < 360.0f) {
+                float deg = atan2f(dy, dx) * 57.2957795f;
+                float rel = fmodf(deg - a0 + 720.0f, 360.0f);
+                if (rel > span) continue;
+            }
+            blend_px(xx, yy, col, (uint8_t)(cov * alpha));
+        }
+    }
+}
+
+/* Navigation chevron pointing along `ang` (radians, 0 = up, clockwise) */
+static void ico_nav_arrow(float cx, float cy, float s, float ang, uint32_t col, uint8_t a) {
+    const float px[4] = {0.0f, 0.78f, 0.0f, -0.78f};
+    const float py[4] = {-1.0f, 0.9f, 0.42f, 0.9f};
+    float rx[4], ry[4], c = cosf(ang), sn = sinf(ang);
+    for (int i = 0; i < 4; i++) {
+        rx[i] = cx + (px[i] * c - py[i] * sn) * s;
+        ry[i] = cy + (px[i] * sn + py[i] * c) * s;
+    }
+    fill_tri_aa(rx[0], ry[0], rx[1], ry[1], rx[2], ry[2], col, a);
+    fill_tri_aa(rx[0], ry[0], rx[2], ry[2], rx[3], ry[3], col, a);
+}
+
+/* Unified icon family: 24px box, 2px strokes, round caps */
+#define ICO_STROKE 2.0f
+
+static void ico_polyline(float cx, float cy, const float (*p)[2], int n, float t, uint32_t col, uint8_t a) {
+    for (int i = 1; i < n; i++) draw_line_f(cx + p[i - 1][0], cy + p[i - 1][1], cx + p[i][0], cy + p[i][1], t, col, a);
+    for (int i = 1; i < n - 1; i++) draw_circle_f(cx + p[i][0], cy + p[i][1], t * 0.5f, col, a);
+}
+
+static void ico_car_side(float cx, float cy, uint32_t col, uint8_t a) {
+    static const float body[][2] = {{-6.5f, 4}, {-10.5f, 4}, {-10.5f, 0}, {-7, -1.5f}, {-4, -6}, {4, -6},
+                                     {7.5f, -1.5f}, {10.5f, -0.5f}, {10.5f, 4}, {6.5f, 4}};
+    ico_polyline(cx, cy, body, 10, ICO_STROKE, col, a);
+    draw_line_f(cx - 1.8f, cy + 4, cx + 1.8f, cy + 4, ICO_STROKE, col, a);
+    draw_ring_arc(cx - 4.2f, cy + 4, 2.4f, ICO_STROKE, 0, 360, col, a);
+    draw_ring_arc(cx + 4.2f, cy + 4, 2.4f, ICO_STROKE, 0, 360, col, a);
+}
+
+static void ico_car_front(float cx, float cy, uint32_t col, uint8_t a) {
+    static const float roof[][2] = {{-7, -1}, {-5, -6.5f}, {5, -6.5f}, {7, -1}};
+    ico_polyline(cx, cy, roof, 4, ICO_STROKE, col, a);
+    stroke_rounded(cx - 10, cy - 1.5f, 20, 8, 2.5f, ICO_STROKE, col, a);
+    draw_circle_f(cx - 6, cy + 2.5f, 1.5f, col, a);
+    draw_circle_f(cx + 6, cy + 2.5f, 1.5f, col, a);
+    fill_rounded_pill((int)(cx - 9), (int)(cy + 7), 4, 3, 1, col, a);
+    fill_rounded_pill((int)(cx + 5), (int)(cy + 7), 4, 3, 1, col, a);
+}
+
+static void ico_car_top(float cx, float cy, uint32_t col, uint8_t a) {
+    stroke_rounded(cx - 6.5f, cy - 11, 13, 22, 4.5f, ICO_STROKE, col, a);
+    draw_line_f(cx - 4, cy - 4, cx + 4, cy - 4, ICO_STROKE, col, a);
+    draw_line_f(cx - 4, cy + 6, cx + 4, cy + 6, ICO_STROKE, col, a);
+}
+
+/* Car seat in side profile, facing right */
+static void ico_seat(float cx, float cy, float s, uint32_t col, uint8_t a) {
+    fill_rounded_grad((int)(cx - 6.5f * s), (int)(cy - 11.0f * s), (int)(5 * s + 0.5f), (int)(4 * s + 0.5f), 2, col, col, a);
+    draw_line_f(cx - 3.5f * s, cy - 5.0f * s, cx - 5.5f * s, cy + 3.5f * s, 3.2f * s, col, a);
+    draw_line_f(cx - 5.0f * s, cy + 4.5f * s, cx + 5.0f * s, cy + 4.5f * s, 3.2f * s, col, a);
+}
+
+static void ico_wave(float x, float y0, float h, uint32_t col, uint8_t a) {
+    float px = x, py = y0;
+    for (int i = 1; i <= 8; i++) {
+        float t = (float)i / 8.0f;
+        float nx = x + 1.6f * sinf(t * 6.2832f), ny = y0 + h * t;
+        draw_line_f(px, py, nx, ny, 1.6f, col, a);
+        px = nx; py = ny;
+    }
+}
+
+static void ico_seat_heat(float cx, float cy, uint32_t col, uint8_t a) {
+    ico_seat(cx - 3, cy, 1.0f, col, a);
+    ico_wave(cx + 5, cy - 9, 9, col, a);
+    ico_wave(cx + 9.5f, cy - 9, 9, col, a);
+}
+
+static void ico_seat_vent(float cx, float cy, uint32_t col, uint8_t a) {
+    ico_seat(cx + 2, cy, 0.9f, col, a);
+    draw_line_f(cx - 10, cy - 6, cx - 5, cy - 6, 1.6f, col, a);
+    draw_line_f(cx - 10, cy - 2, cx - 5, cy - 2, 1.6f, col, a);
+    draw_line_f(cx - 10, cy + 2, cx - 6, cy + 2, 1.6f, col, a);
+}
+
+static void ico_music(float cx, float cy, uint32_t col, uint8_t a) {
+    cx -= 1.5f;
+    draw_circle_f(cx - 5, cy + 6, 3.4f, col, a);
+    draw_circle_f(cx + 6, cy + 4, 3.4f, col, a);
+    draw_line_f(cx - 1.9f, cy + 6, cx - 1.9f, cy - 5.5f, ICO_STROKE, col, a);
+    draw_line_f(cx + 9.1f, cy + 4, cx + 9.1f, cy - 8, ICO_STROKE, col, a);
+    draw_line_f(cx - 1.9f, cy - 5.5f, cx + 9.1f, cy - 8, 3.4f, col, a);
+}
+
+static void ico_phone(float cx, float cy, uint32_t col, uint8_t a) {
+    /* Classic handset, earpiece top-left, mouthpiece bottom-right */
+    const float c = 0.7071f;
+    float ux = c, uy = c;           /* handset axis (top-left -> bottom-right) */
+    float nx = -c, ny = c;          /* outward normal (towards bottom-left) */
+    float ex = cx - ux * 6.5f, ey = cy - uy * 6.5f;
+    float mx = cx + ux * 6.5f, my = cy + uy * 6.5f;
+    float bx = cx + nx * 3.2f, by = cy + ny * 3.2f;
+    draw_line_f(ex + nx * 1.2f, ey + ny * 1.2f, bx, by, 3.4f, col, a);
+    draw_line_f(bx, by, mx + nx * 1.2f, my + ny * 1.2f, 3.4f, col, a);
+    draw_line_f(ex + nx * 1.5f, ey + ny * 1.5f, ex - nx * 2.8f, ey - ny * 2.8f, 4.6f, col, a);
+    draw_line_f(mx + nx * 1.5f, my + ny * 1.5f, mx - nx * 2.8f, my - ny * 2.8f, 4.6f, col, a);
+}
+
+static void ico_apps(float cx, float cy, uint32_t col, uint8_t a) {
+    for (int gy = 0; gy < 2; gy++)
+        for (int gx = 0; gx < 2; gx++)
+            fill_rounded_pill((int)(cx - 9 + gx * 10.5f), (int)(cy - 9 + gy * 10.5f), 8, 8, 2, col, a);
+}
+
+static void ico_fan(float cx, float cy, uint32_t col, uint8_t a) {
+    /* Three teardrop blades pointing into the hub */
+    for (int i = 0; i < 3; i++) {
+        float b = i * 2.0944f - 1.5708f;
+        float bx = cx + cosf(b) * 6.0f, by = cy + sinf(b) * 6.0f;
+        float px = -sinf(b) * 3.7f, py = cosf(b) * 3.7f;
+        draw_circle_f(bx, by, 3.9f, col, a);
+        fill_tri_aa(cx, cy, bx + px, by + py, bx - px, by - py, col, a);
+    }
+    draw_circle_f(cx, cy, 1.8f, COL_DOCK_TOP, 255);
+}
+
+static void ico_wifi(float cx, float cy, uint32_t col, uint8_t a) {
+    draw_circle_f(cx, cy + 5, 1.6f, col, a);
+    draw_ring_arc(cx, cy + 5, 4.6f, 1.7f, 225, 90, col, a);
+    draw_ring_arc(cx, cy + 5, 8.2f, 1.7f, 225, 90, col, a);
+}
+
+static void ico_bt(float cx, float cy, uint32_t col, uint8_t a) {
+    static const float p1[][2] = {{-3.5f, -3.5f}, {3.5f, 3.5f}, {0, 7}, {0, -7}, {3.5f, -3.5f}, {-3.5f, 3.5f}};
+    ico_polyline(cx, cy, p1, 6, 1.5f, col, a);
+}
+
+static void ico_speaker(float cx, float cy, uint32_t col, uint8_t a) {
+    fill_rounded_pill((int)(cx - 6), (int)(cy - 2.5f), 3, 5, 1, col, a);
+    fill_tri_aa(cx - 4, cy - 2.5f, cx + 1, cy - 6.5f, cx + 1, cy + 6.5f, col, a);
+    fill_tri_aa(cx - 4, cy - 2.5f, cx + 1, cy + 6.5f, cx - 4, cy + 2.5f, col, a);
+    draw_ring_arc(cx + 1, cy, 5.0f, 1.4f, -50, 100, col, a);
+}
+
+static void ico_phone_small(float cx, float cy, uint32_t col, uint8_t a) {
+    stroke_rounded(cx - 4.5f, cy - 7.5f, 9, 15, 2.2f, 1.4f, col, a);
+    draw_line_f(cx - 1.5f, cy + 5, cx + 1.5f, cy + 5, 1.2f, col, a);
+}
+
+static void ico_battery_h(int x, int y, int pct, uint32_t col, uint8_t a) {
+    stroke_rounded((float)x, (float)y, 21, 11, 3.0f, 1.3f, col, a);
+    fill_rounded_pill(x + 22, y + 3, 2, 5, 1, col, a);
+    int fw = (15 * (pct < 0 ? 0 : (pct > 100 ? 100 : pct))) / 100;
+    if (fw > 0) fill_rounded_pill(x + 3, y + 3, fw, 5, 1, col, a);
+}
+
+static void ico_avatar(float cx, float cy) {
+    fill_rounded_grad((int)cx - 11, (int)cy - 11, 22, 22, 11, 0xFFF5A35A, 0xFFDC6A28, 255);
+    draw_ring_arc(cx, cy, 6.5f, 1.6f, 0, 360, 0xFFFFF3E6, 230);
+    draw_circle_f(cx, cy, 2.6f, 0xFFFFF3E6, 240);
+}
+
+static void ico_spotify(float cx, float cy) {
+    draw_circle_f(cx, cy, 8.0f, COL_GREEN, 255);
+    draw_ring_arc(cx, cy + 7.5f, 9.6f, 1.9f, 228, 84, 0xFF141A2E, 255);
+    draw_ring_arc(cx, cy + 7.5f, 6.9f, 1.7f, 230, 80, 0xFF141A2E, 255);
+    draw_ring_arc(cx, cy + 7.5f, 4.3f, 1.5f, 235, 70, 0xFF141A2E, 255);
+}
+
+/* Skip-15 glyph: dir -1 = back, +1 = forward */
+static void ico_play_outline(float cx, float cy, uint32_t col, uint8_t a) {
+    draw_line_f(cx - 5, cy - 8, cx + 8, cy, 2.0f, col, a);
+    draw_line_f(cx + 8, cy, cx - 5, cy + 8, 2.0f, col, a);
+    draw_line_f(cx - 5, cy + 8, cx - 5, cy - 8, 2.0f, col, a);
+}
+
+static void ico_pause(float cx, float cy, uint32_t col, uint8_t a) {
+    draw_line_f(cx - 4, cy - 7, cx - 4, cy + 7, 2.6f, col, a);
+    draw_line_f(cx + 4, cy - 7, cx + 4, cy + 7, 2.6f, col, a);
+}
+
+static void ico_target(float cx, float cy, uint32_t col, uint8_t a) {
+    draw_ring_arc(cx, cy, 9.5f, 1.6f, 0, 360, col, a);
+    draw_circle_f(cx, cy, 3.6f, col, a);
+}
+
+static void ico_suggest(float cx, float cy, uint32_t col, uint8_t a) {
+    fill_tri_aa(cx - 7, cy, cx - 1, cy - 5.5f, cx - 1, cy + 5.5f, col, a);
+    fill_rounded_pill((int)(cx - 2), (int)(cy - 2.5f), 9, 5, 1, col, a);
+}
+
+static void ico_minus(float cx, float cy, uint32_t col) { draw_line_f(cx - 6, cy, cx + 6, cy, 2.2f, col, 255); }
+static void ico_plus(float cx, float cy, uint32_t col) {
+    draw_line_f(cx - 6, cy, cx + 6, cy, 2.2f, col, 255);
+    draw_line_f(cx, cy - 6, cx, cy + 6, 2.2f, col, 255);
+}
+
+static void draw_degree(float x, float y, float r, uint32_t col) { draw_ring_arc(x, y, r, 1.6f, 0, 360, col, 255); }
+
+/* =========================================================================
+ * FLAT NIGHT-MODE CITY MAP (baked once into an offscreen world buffer)
+ * ========================================================================= */
+static float coast_w_at(float y) {
+    float c = 858.0f + 14.0f * sinf(y * 0.013f) + 7.0f * sinf(y * 0.041f + 1.3f);
+    if (y > 700.0f) c -= (y - 700.0f) * 0.06f;
+    return c;
+}
+
+static float coast_e_at(float y) {
+    float e = 1188.0f + 26.0f * sinf((y - 380.0f) * 0.012f) + 7.0f * sinf(y * 0.053f);
+    if (y > 620.0f) e -= (y - 620.0f) * 0.24f;
+    return e;
+}
+
+/* Coastline lookup tables so the bake loop stays cheap on Cortex-A53 */
+static float tab_coast_w[MH], tab_coast_e[MH], tab_east_bay[MH];
+static float tab_north[MW], tab_marin[MW];
+
+static void init_coast_tables(void) {
+    for (int y = 0; y < MH; y++) {
+        tab_coast_w[y] = coast_w_at((float)y);
+        tab_coast_e[y] = coast_e_at((float)y);
+        tab_east_bay[y] = 1440.0f + 30.0f * sinf(y * 0.012f) + 20.0f * sinf(y * 0.031f);
+    }
+    for (int x = 0; x < MW; x++) {
+        tab_north[x] = 372.0f + 14.0f * sinf(x * 0.021f) + 8.0f * sinf(x * 0.057f + 0.7f);
+        tab_marin[x] = 300.0f + 7.0f * sinf(x * 0.009f) - fmaxf(0.0f, x - 700.0f) * 0.55f;
+    }
+}
+
+static int in_ellipse(float x, float y, float cx, float cy, float rx, float ry) {
+    float dx = (x - cx) / rx, dy = (y - cy) / ry;
+    return dx * dx + dy * dy <= 1.0f;
+}
+
+/* 0 = water, 1 = city, 2 = other land, 3 = park */
+static uint8_t classify_land(float x, float y) {
+    int ix = (int)x, iy = (int)y;
+    if (ix >= MW) ix = MW - 1;
+    if (iy >= MH) iy = MH - 1;
+    if (in_ellipse(x, y, 905, 840, 20, 30)) return 0;
+    if (y > tab_north[ix] && x > tab_coast_w[iy] && x < tab_coast_e[iy]) {
+        if (y > 588 && y < 604 && x < tab_coast_w[iy] + 240) return 3;
+        if (in_ellipse(x, y, 935, 402, 58, 22)) return 3;
+        if (in_ellipse(x, y, 1085, 845, 30, 22)) return 3;
+        return 1;
+    }
+    if (y < tab_marin[ix]) return 2;
+    if (x > tab_east_bay[iy]) return 2;
+    if (in_ellipse(x, y, 1010, 236, 26, 18)) return 2;
+    if (in_ellipse(x, y, 1072, 305, 6, 4)) return 2;
+    if (in_ellipse(x, y, 1300, 394, 14, 10)) return 2;
+    if (in_ellipse(x, y, 1284, 420, 10, 8)) return 2;
+    return 0;
+}
+
+static float grid_cov(float u, float s, int *major) {
+    float f = u / s;
+    float k = floorf(f + 0.5f);
+    float dist = fabsf(f - k) * s;
+    *major = (((int)k) % 6) == 0;
+    float hw = *major ? 0.75f : 0.45f;
+    float cov = (hw - dist) * SS + 0.5f;
+    return cov < 0.0f ? 0.0f : (cov > 1.0f ? 1.0f : cov);
+}
+
+static inline uint32_t hash2(int a, int b) {
+    uint32_t h = (uint32_t)a * 374761393u + (uint32_t)b * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+
+/* City blocks with subtle per-block variation, quiet residential streets, brighter arterials */
+static uint32_t street_shade(float x, float y, uint32_t base) {
+    float ang, su, sv;
+    if (y < 575.0f && x > 1030.0f) { ang = 0.0f; su = 11.0f; sv = 11.0f; }
+    else if (x > 1045.0f && y < 790.0f) { ang = 0.785f; su = 13.0f; sv = 13.0f; }
+    else if (y >= 790.0f) { ang = 0.30f; su = 15.0f; sv = 12.0f; }
+    else { ang = 0.0f; su = 14.0f; sv = 10.0f; }
+    float c = 1.0f, s = 0.0f;
+    if (ang == 0.785f) { c = 0.70738827f; s = 0.70682518f; }
+    else if (ang == 0.30f) { c = 0.95533649f; s = 0.29552021f; }
+    float u = x * c + y * s + 3.0f, v = -x * s + y * c + 5.0f;
+
+    uint32_t h = hash2((int)floorf(u / su), (int)floorf(v / sv));
+    uint32_t block;
+    if (h % 29u == 0u) block = COL_MAP_PARK;
+    else if (h % 13u == 0u) block = lerp_col(base, 0xFF39415A, 0.55f);
+    else block = lerp_col(base, 0xFF2F354B, 0.15f + (float)(h % 7u) * 0.05f);
+
+    int mu = 0, mv = 0;
+    float cu = grid_cov(u, su, &mu), cvv = grid_cov(v, sv, &mv);
+    uint32_t out = block;
+    if (cu > 0.0f) out = lerp_col(out, mu ? COL_MAP_STREET_M : COL_MAP_STREET, cu * (mu ? 0.9f : 0.6f));
+    if (cvv > 0.0f) out = lerp_col(out, mv ? COL_MAP_STREET_M : COL_MAP_STREET, cvv * (mv ? 0.9f : 0.6f));
+    return out;
+}
+
+static void draw_polyline(const float (*p)[2], int n, float casing, float width, uint32_t col, uint8_t a) {
+    for (int i = 1; i < n; i++) draw_line_f(p[i - 1][0], p[i - 1][1], p[i][0], p[i][1], casing, COL_MAP_CASING, 170);
+    for (int i = 1; i < n; i++) draw_line_f(p[i - 1][0], p[i - 1][1], p[i][0], p[i][1], width, col, a);
+}
+
+static void draw_poi(float x, float y, int kind) {
+    if (kind == 0) {
+        draw_circle_f(x, y, 8.0f, 0xFF0E1220, 110);
+        draw_circle_f(x, y, 7.0f, COL_POI_GREEN, 255);
+        draw_ring_arc(x, y, 7.0f, 1.2f, 0, 360, 0xFFE8F5EC, 210);
+        draw_circle_f(x, y - 1.0f, 2.4f, COL_WHITE, 240);
+        draw_line_f(x, y, x, y + 3.5f, 1.2f, COL_WHITE, 240);
+    } else if (kind == 1) {
+        draw_circle_f(x, y, 6.5f, 0xFF0E1220, 110);
+        draw_circle_f(x, y, 5.5f, COL_POI_PINK, 255);
+        draw_ring_arc(x, y, 5.5f, 1.1f, 0, 360, 0xFFFFE9EF, 210);
+    } else {
+        fill_rounded_pill((int)x - 6, (int)y - 6, 12, 12, 3, COL_POI_ORANGE, 255);
+        draw_circle_f(x, y, 2.0f, COL_WHITE, 230);
+    }
+}
+
+static void bake_world_map(void) {
+    init_coast_tables();
+    const float inv = 1.0f / SS;
+    for (int y = 0; y < WMH; y++) {
+        for (int x = 0; x < WMW; x++) land_mask[y * WMW + x] = classify_land((x + 0.5f) * inv, (y + 0.5f) * inv);
+    }
+    for (int y = 0; y < WMH; y++) {
+        uint32_t water = lerp_col(COL_MAP_WATER, COL_MAP_WATER_D, (float)y / WMH);
+        float ly = (y + 0.5f) * inv;
+        for (int x = 0; x < WMW; x++) {
+            float lx = (x + 0.5f) * inv;
+            uint8_t k = land_mask[y * WMW + x];
+            uint32_t c;
+            if (k == 0) {
+                int shore = (x > 0 && land_mask[y * WMW + x - 1]) || (x < WMW - 1 && land_mask[y * WMW + x + 1]) ||
+                            (y > 0 && land_mask[(y - 1) * WMW + x]) || (y < WMH - 1 && land_mask[(y + 1) * WMW + x]);
+                c = shore ? COL_MAP_SHORE : water;
+            } else if (k == 1) {
+                c = street_shade(lx, ly, COL_MAP_LAND);
+            } else if (k == 3) {
+                c = COL_MAP_PARK;
+            } else {
+                c = (lx > 1400.0f) ? street_shade(lx * 0.8f, ly * 0.8f, COL_MAP_LAND_2) : COL_MAP_LAND_2;
+            }
+            world_map[y * WMW + x] = dither_px(x, y, c);
+        }
+    }
+
+    set_canvas(world_map, WMW, WMH);
+
+    /* Arterials */
+    static const float geary[][2] = {{880, 520}, {1000, 505}, {1100, 490}, {1180, 470}};
+    static const float market[][2] = {{1195, 440}, {1130, 520}, {1060, 600}, {1010, 660}};
+    static const float ave19[][2] = {{925, 560}, {930, 700}, {935, 830}, {950, 960}, {960, 1100}};
+    static const float mission[][2] = {{1100, 600}, {1110, 760}, {1090, 900}, {1060, 1100}};
+    static const float lincoln[][2] = {{880, 610}, {1000, 612}, {1110, 606}};
+    static const float marin[][2] = {{760, 120}, {640, 70}, {560, 60}};
+    draw_polyline(geary, 4, 3.4f, 1.6f, COL_MAP_ART, 225);
+    draw_polyline(market, 4, 3.4f, 1.6f, COL_MAP_ART, 225);
+    draw_polyline(ave19, 5, 3.4f, 1.6f, COL_MAP_ART, 225);
+    draw_polyline(mission, 4, 3.4f, 1.6f, COL_MAP_ART, 225);
+    draw_polyline(lincoln, 3, 3.4f, 1.6f, COL_MAP_ART, 225);
+    draw_polyline(marin, 3, 3.4f, 1.6f, COL_MAP_ART, 225);
+    float coastal[24][2], embar[16][2];
+    for (int i = 0; i < 24; i++) { float y = 600.0f + i * 22.0f; coastal[i][0] = coast_w_at(y) + 6.0f; coastal[i][1] = y; }
+    for (int i = 0; i < 16; i++) { float y = 395.0f + i * 15.0f; embar[i][0] = coast_e_at(y) - 5.0f; embar[i][1] = y; }
+    draw_polyline((const float (*)[2])coastal, 24, 3.4f, 1.6f, COL_MAP_ART, 225);
+    draw_polyline((const float (*)[2])embar, 16, 3.4f, 1.6f, COL_MAP_ART, 225);
+
+    /* Freeways + bridges */
+    static const float fwy101[][2] = {{1120, 1100}, {1128, 960}, {1150, 820}, {1160, 720}, {1130, 650}, {1075, 600},
+                                      {1000, 560}, {950, 520}, {925, 460}, {905, 405}, {885, 372}, {872, 300},
+                                      {862, 250}, {830, 190}, {760, 120}, {700, 60}, {660, 0}};
+    static const float i280[][2] = {{900, 1100}, {930, 960}, {990, 860}, {1060, 790}, {1120, 730}, {1165, 680}, {1190, 630}};
+    static const float i80[][2] = {{1190, 630}, {1205, 560}, {1215, 500}, {1240, 455}, {1290, 405}, {1340, 380}, {1440, 368}, {1600, 356}};
+    static const float i880[][2] = {{1500, 240}, {1480, 500}, {1470, 800}, {1480, 1100}};
+    draw_polyline(fwy101, 17, 4.8f, 2.6f, COL_MAP_FWY, 245);
+    draw_polyline(i280, 7, 4.8f, 2.6f, COL_MAP_FWY, 245);
+    draw_polyline(i80, 8, 4.8f, 2.6f, COL_MAP_FWY, 245);
+    draw_polyline(i880, 4, 4.8f, 2.6f, COL_MAP_FWY, 245);
+
+    /* POIs */
+    static const float green[][2] = {{940, 425}, {1015, 470}, {1165, 415}, {900, 700}, {1120, 860}, {975, 545}};
+    static const float pink[][2] = {{866, 470}, {868, 490}, {1210, 700}, {1185, 590}};
+    static const float orange[][2] = {{1415, 330}, {1330, 210}};
+    for (int i = 0; i < 6; i++) draw_poi(green[i][0], green[i][1], 0);
+    for (int i = 0; i < 4; i++) draw_poi(pink[i][0], pink[i][1], 1);
+    for (int i = 0; i < 2; i++) draw_poi(orange[i][0], orange[i][1], 2);
+
+    draw_text_halo(1032, 392, "San Francisco", COL_WHITE, 15.0f, FACE_BOLD);
+    draw_text_halo(874, 612, "Daly City", 0xFFE2E6F0, 13.0f, FACE_MED);
+
+    /* Neighbourhoods (letter-spaced caps) and street names */
+    static const struct { int x, y; const char *t; } hoods[] = {
+        {905, 532, "RICHMOND"}, {878, 736, "SUNSET"}, {1080, 712, "MISSION"}, {1120, 452, "NOB HILL"}, {1150, 560, "SOMA"}};
+    for (int i = 0; i < 5; i++) {
+        int hx = hoods[i].x;
+        for (const char *p = hoods[i].t; *p; p++) {
+            char ch[2] = {*p, 0};
+            draw_text_halo(hx, hoods[i].y, ch, 0xFF98A1B8, 11.0f, FACE_MED);
+            hx += measure_text_ex(FACE_MED, ch, 11.0f) + 2;
+        }
+    }
+    draw_text_halo(1004, 486, "Geary Blvd", 0xFFB4BBCD, 11.0f, FACE_MED);
+    draw_text_halo(936, 610, "Lincoln Way", 0xFFB4BBCD, 11.0f, FACE_MED);
+    draw_text_halo(1205, 372, "Bay Bridge", 0xFFB4BBCD, 11.0f, FACE_MED);
+
+    set_canvas(backbuf, PW, PH);
+}
+
+/* Left navy panel fade + top status shade, precomputed per column / row */
+static uint8_t vig_a[PW];
+static uint32_t vig_col[PH];
+#define VIG_X1 620
+
+static void init_vignette(void) {
+    for (int x = 0; x < PW; x++) {
+        float t = (((float)x + 0.5f) / SS - 440.0f) / 180.0f;
+        if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+        t = t * t * (3.0f - 2.0f * t);
+        vig_a[x] = (uint8_t)(210.0f * (1.0f - t));
+    }
+    for (int y = 0; y < PH; y++) vig_col[y] = lerp_col(COL_BG_NAVY, COL_BG_NAVY_BOT, (float)y / PH);
+}
+
+static int mirror_live(void) {
+    if (!mir_shm || mir_shm->magic != MIRROR_MAGIC || !mir_shm->active) return 0;
+    /* active is set on the first decoded frame and cleared on disconnect. A parked bike's map is
+     * static and the encoder emits frames only on change, so no recency timeout. */
+    if (mir_shm->seq != mir_last_seq) { mir_last_seq = mir_shm->seq; mir_last_ms = frame_ms; }
+    return 1;
+}
+
+static inline uint32_t yuv_px(int y, int u, int v) {
+    int c = 298 * (y - 16), d = u - 128, e = v - 128;
+    int r = (c + 409 * e + 128) >> 8;
+    int g = (c - 100 * d - 208 * e + 128) >> 8;
+    int b = (c + 516 * d + 128) >> 8;
+    r = r < 0 ? 0 : (r > 255 ? 255 : r);
+    g = g < 0 ? 0 : (g > 255 ? 255 : g);
+    b = b < 0 ? 0 : (b > 255 ? 255 : b);
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/* Live phone map as the full-bleed background: landscape streams fill the screen, portrait streams
+ * are cover-cropped into the visible map area right of the cards (crop centre set by mirror_pan). */
+static void render_mirror_clip(int cx0, int cy0, int cx1, int cy1) {
+    uint32_t b = mir_shm->cur & 1;
+    int sw = (int)mir_shm->w[b], sh = (int)mir_shm->h[b];
+    for (int y = cy0 * SS; y < cy1 * SS; y++) {
+        uint32_t c = vig_col[y];
+        uint32_t *row = &backbuf[y * PW];
+        for (int x = cx0 * SS; x < cx1 * SS; x++) row[x] = c;
+    }
+    if (sw < 16 || sh < 16 || sw > MIRROR_MAX_DIM || sh > MIRROR_MAX_DIM) return;
+    const uint8_t *Yp = mir_shm->buf[b], *Up = Yp + sw * sh, *Vp = Up + (sw / 2) * (sh / 2);
+    int tx0 = (sw > sh || map_full) ? 0 : 400, ty1 = map_full ? H : 512;
+    float tw = (float)(W - tx0), th = (float)ty1;
+    float sc = fmaxf(tw / sw, th / sh) * SS;
+    float cx_src = (sw - tw * SS / sc) * 0.5f;
+    /* A landscape map is rendered by the phone for this screen: keep it top-aligned so the
+     * 600-row frame shows 1:1, its bottom rows sitting behind the dock on Home. */
+    float cy_src = (sw > sh) ? 0.0f : (sh - th * SS / sc) * mirror_pan;
+    uint32_t step = (uint32_t)(65536.0f / sc);
+    int px0 = (cx0 > tx0 ? cx0 : tx0) * SS, px1 = cx1 * SS;
+    int py0 = cy0 * SS, py1 = (cy1 < ty1 ? cy1 : ty1) * SS;
+    uint32_t fx0 = (uint32_t)(cx_src * 65536.0f) + step / 2 + (uint32_t)(px0 - tx0 * SS) * step;
+    for (int py = py0; py < py1; py++) {
+        int sy = (int)(cy_src + (py + 0.5f) / sc);
+        if (sy < 0) sy = 0; else if (sy >= sh) sy = sh - 1;
+        const uint8_t *yr = Yp + sy * sw, *ur = Up + (sy >> 1) * (sw / 2), *vr = Vp + (sy >> 1) * (sw / 2);
+        uint32_t *row = &backbuf[py * PW];
+        uint32_t fx = fx0;
+        for (int px = px0; px < px1; px++, fx += step) {
+            int sx = (int)(fx >> 16);
+            if (sx >= sw) sx = sw - 1;
+            row[px] = yuv_px(yr[sx], ur[sx >> 1], vr[sx >> 1]);
+        }
+        /* Ramp out of the solid navy so the cropped map edge disappears under the vignette */
+        if (tx0 > 0) {
+            const int ramp = 60 * SS;
+            for (int px = tx0 * SS; px < tx0 * SS + ramp; px++) {
+                if (px < px0 || px >= px1) continue;
+                row[px] = mix_px(row[px], vig_col[py], (uint32_t)(255 - 255 * (px - tx0 * SS) / ramp));
+            }
+        }
+    }
+}
+
+static void render_mirror(void) { render_mirror_clip(0, 0, W, H); }
+
+static void render_map(int aa_live) {
+    if (!aa_live && mirror_live()) { render_mirror(); return; }
+    if (aa_live) {
+        if (SS == 1) {
+            memcpy(backbuf, aa_shm->pixels, (size_t)W * H * sizeof(uint32_t));
+        } else {
+            for (int y = 0; y < PH; y++)
+                for (int x = 0; x < PW; x++) backbuf[y * PW + x] = aa_shm->pixels[(y / SS) * W + x / SS];
+        }
+        return;
+    }
+    if (map_cam_x < 0) map_cam_x = 0;
+    if (map_cam_x > MW - W) map_cam_x = MW - W;
+    if (map_cam_y < 0) map_cam_y = 0;
+    if (map_cam_y > MH - H) map_cam_y = MH - H;
+    int ox = (int)map_cam_x * SS, oy = (int)map_cam_y * SS;
+    for (int y = 0; y < PH; y++) memcpy(&backbuf[y * PW], &world_map[(y + oy) * WMW + ox], PW * sizeof(uint32_t));
+}
+
+static void apply_vignette_clip(int x0, int x1, int y0, int y1) {
+    if (x1 > VIG_X1) x1 = VIG_X1;
+    for (int y = y0 * SS; y < y1 * SS; y++) {
+        uint32_t *row = &backbuf[y * PW];
+        uint32_t c = vig_col[y];
+        for (int x = x0 * SS; x < x1 * SS; x++) row[x] = mix_px(row[x], c, vig_a[x]);
+    }
+}
+
+static void apply_vignette(void) {
+    for (int y = 0; y < 512 * SS; y++) {
+        uint32_t *row = &backbuf[y * PW];
+        uint32_t c = vig_col[y];
+        for (int x = 0; x < VIG_X1 * SS; x++) row[x] = mix_px(row[x], c, vig_a[x]);
+    }
+    for (int y = 0; y < 44 * SS; y++) {
+        uint32_t a = (uint32_t)(110 * (44 * SS - y) / (44 * SS));
+        uint32_t *row = &backbuf[y * PW];
+        for (int x = 0; x < PW; x++) row[x] = mix_px(row[x], 0xFF0E1222, a);
+    }
+}
+
+/* =========================================================================
+ * PANORAMIC iDRIVE X CHROME
+ * ========================================================================= */
+
+/* Glass slab card: frosted navy face, lit blue left + bottom bevel */
+static void draw_slab_card(int x, int y, int w, int h, int r) {
+    x *= SS; y *= SS; w *= SS; h *= SS; r *= SS;
+    float cx = x + w * 0.5f, cy = y + h * 0.5f, hw = w * 0.5f, hh = h * 0.5f;
+    for (int yy = y - 6 * SS; yy < y + h + 16 * SS; yy++) {
+        for (int xx = x - 10 * SS; xx < x + w + 10 * SS; xx++) {
+            float d = rrect_sdf((float)xx + 0.5f, (float)yy + 0.5f, cx + 2.0f * SS, cy + 6.0f * SS, hw, hh, (float)r);
+            if (d <= 0.0f || d >= 12.0f * SS) continue;
+            float s = 1.0f - d / (12.0f * SS);
+            blend_px(xx, yy, 0xFF05070F, (uint8_t)(s * s * 130.0f));
+        }
+    }
+    blur_backdrop_rounded_px(x, y, w, h, r);
+    for (int yy = y; yy < y + h; yy++) {
+        float ty = (float)(yy - y) / (float)(h - 1);
+        uint32_t face = lerp_col(COL_CARD_TOP, COL_CARD_BOT, ty);
+        uint32_t edge = lerp_col(COL_CARD_EDGE, COL_CARD_EDGE_LO, ty);
+        int by = y + h - 1 - yy;
+        for (int xx = x; xx < x + w; xx++) {
+            float d = rrect_sdf((float)xx + 0.5f, (float)yy + 0.5f, cx, cy, hw, hh, (float)r);
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            int lx = xx - x;
+            uint32_t fc = lerp_col(face, COL_CARD_BOT, (float)lx / (float)w * 0.45f);
+            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * 200.0f));
+            if (lx < 6 * SS) {
+                blend_px(xx, yy, edge, (uint8_t)(cov * (lx < 5 * SS ? 245.0f : 120.0f)));
+            } else if (by < 4 * SS) {
+                blend_px(xx, yy, COL_CARD_EDGE_LO, (uint8_t)(cov * (by < 3 * SS ? 190.0f : 90.0f)));
+            } else if (d > -1.3f * SS) {
+                blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (ty < 0.5f ? 40.0f : 16.0f)));
+            } else if (d > -2.6f * SS && ty < 0.5f) {
+                blend_px(xx, yy, COL_WHITE, (uint8_t)(12.0f * (1.0f - ty * 2.0f)));
+            }
+            /* Soft inner light along the top edge */
+            if (yy - y < 28 * SS) blend_px(xx, yy, 0xFF8FA8E8, (uint8_t)(cov * 16.0f * (1.0f - (yy - y) / (28.0f * SS))));
+        }
+    }
+}
+
+/* Translucent glass key with lit top edge (map overlay buttons) */
+static void glass_button(int x, int y, int w, int h, int r) {
+    blur_backdrop_rounded(x, y, w, h, r);
+    fill_rounded_grad(x, y, w, h, r, 0xFF27325E, 0xFF19213F, 228);
+    stroke_rounded(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, r - 0.5f, 1.0f, COL_WHITE, 30);
+    fill_rect_alpha(x + r, y + 1, w - 2 * r, 1, COL_WHITE, 44);
+}
+
+static void draw_status_bar(int bat_pct, float temp_c) {
+    /* Top-left drive-ready indicator */
+    stroke_rounded(16, 13, 25, 12, 3.0f, 1.4f, 0xFF3DDC84, 255);
+    fill_rounded_pill(20, 17, 7, 4, 1, 0xFF3DDC84, 255);
+    fill_rounded_pill(30, 17, 7, 4, 1, 0xFF3DDC84, 255);
+
+    const int cy = 21;
+    ico_phone_small(784, cy, COL_WHITE, 230);
+    char s[32];
+    snprintf(s, sizeof(s), "%.0f", temp_c);
+    int tx = 798;
+    draw_text_b(tx, text_top_for_cy(cy, 15.0f), s, COL_WHITE, 15.0f);
+    int tw = measure_text_ex(FACE_BOLD, s, 15.0f);
+    draw_degree(tx + tw + 3.5f, cy - 4.5f, 2.0f, COL_WHITE);
+    draw_text_sz(tx + tw + 7, text_top_for_cy(cy + 1, 12.0f), "c", COL_WHITE, 12.0f);
+    ico_speaker(852, cy, COL_WHITE, 230);
+    ico_bt(876, cy, COL_WHITE, 235);
+    ico_wifi(899, cy - 1, COL_WHITE, 235);
+    ico_battery_h(916, cy - 5, bat_pct, COL_WHITE, 230);
+    ico_avatar(954, cy);
+
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
-    char s[32];
-    snprintf(s, sizeof(s), "%.0fC", temp_c);
-    draw_text_sz(786, 18, s, COL_SILVER, 15.0f);
-
-    draw_icon_mask(832, 18, 16, icon_wifi_16, COL_SILVER, 225);
-    draw_icon_mask(858, 18, 16, icon_bt_16, COL_SILVER, 225);
-
-    /* Clean battery pill */
-    snprintf(s, sizeof(s), "%d%%", bat_pct);
-    draw_text_sz(888, 18, s, COL_SILVER, 15.0f);
-
-    snprintf(s, sizeof(s), "%02d:%02d", tm ? tm->tm_hour : 10, tm ? tm->tm_min : 59);
-    draw_text_sz(946, 18, s, COL_WHITE, 15.0f);
+    snprintf(s, sizeof(s), "%02d:%02d", tm ? tm->tm_hour : 1, tm ? tm->tm_min : 41);
+    draw_text_ex(FACE_MED, 1006 - measure_text_ex(FACE_MED, s, 15.0f), text_top_for_cy(cy, 15.0f), s, COL_WHITE, 15.0f, 255);
 }
 
-/* Bottom BMW iDrive 8.5 Climate & App Dock Bar */
-static void draw_bottom_dock(void) {
-    for (int y = 516; y < H; y++) {
-        uint8_t a = (uint8_t)(226 + ((y - 516) * 26) / (H - 516));
-        fill_rect_alpha(0, y, W, 1, 0xFF06090F, a);
+static void draw_climate_group(int x_minus, float temp, int right_side, float *target) {
+    const int cy = 548;
+    ico_minus((float)x_minus, (float)cy, COL_WHITE);
+    char t[16];
+    snprintf(t, sizeof(t), "%.1f", temp);
+    int tw = measure_text_ex(FACE_MED, t, 26.0f);
+    int tcx = x_minus + 60;
+    draw_text_ex(FACE_MED, tcx - tw / 2, text_top_for_cy(cy, 26.0f), t, COL_WHITE, 26.0f, 255);
+    draw_degree(tcx + tw / 2 + 4.5f, cy - 8.0f, 2.6f, COL_WHITE);
+    if (right_side) ico_seat((float)(x_minus + 106), (float)cy + 1, 0.9f, COL_WHITE, 235);
+    else ico_seat_vent((float)(x_minus + 108), (float)cy + 1, COL_WHITE, 235);
+    ico_plus((float)(x_minus + 152), (float)cy, COL_WHITE);
+
+    fill_rounded_pill(x_minus - 12, 568, 66, 3, 1, COL_CLIM_BLUE, 255);
+    fill_rounded_pill(x_minus + 72, 568, 92, 3, 1, COL_CLIM_RED, 255);
+    draw_text_centered(x_minus + 74, 574, "AUTO OFF", COL_TEXT_3, 12.0f);
+
+    if (hit_box(x_minus - 22, 518, 46, 78)) { *target -= 0.5f; if (*target < 16.0f) *target = 16.0f; }
+    if (hit_box(x_minus + 128, 518, 46, 78)) { *target += 0.5f; if (*target > 28.0f) *target = 28.0f; }
+}
+
+static void request_projection(int aa_live) {
+    if (openauto_available) {
+        FILE *f = fopen("/tmp/launch_openauto", "w");
+        if (f) { fputs("1\n", f); fclose(f); }
+        launch_openauto = 1;
+        running = 0;
+    } else if (aa_live) {
+        aa_fullscreen = 1;
     }
-    fill_rect_alpha(0, 516, W, 1, COL_WHITE, 28);
+}
 
-    /* Left Driver Climate Control: - 21.0° + */
-    draw_text_sz(68, 536, "-", COL_SILVER, 22.0f);
-    char t1[16]; snprintf(t1, sizeof(t1), "%.1f", climate_left);
-    draw_text_centered(122, 540, t1, COL_WHITE, 18.0f);
-    draw_aa_arc(146, 543, 3, 1, 0.0f, 360.0f, COL_SILVER, COL_SILVER, 220);
-    draw_text_sz(164, 536, "+", COL_SILVER, 22.0f);
-    fill_grad_h_pill(66, 574, 114, 3, COL_CYAN, COL_M_RED);
-    if (hit_box(48, 522, 48, 62)) { climate_left -= 0.5f; if (climate_left < 16.0f) climate_left = 16.0f; }
-    if (hit_box(152, 522, 48, 62)) { climate_left += 0.5f; if (climate_left > 28.0f) climate_left = 28.0f; }
+static void draw_dock(void) {
+    for (int y = 512 * SS; y < PH; y++) {
+        uint32_t c = lerp_col(COL_DOCK_TOP, COL_DOCK_BOT, (float)(y - 512 * SS) / (PH - 512 * SS));
+        uint32_t *row = &backbuf[y * PW];
+        for (int x = 0; x < PW; x++) row[x] = dither_px(x, y, c);
+    }
+    fill_rect_alpha(0, 512, W, 1, COL_WHITE, 22);
 
-    /* Center: 6 Monochrome Baked Vector Icons with subtle under-glow & pill */
-    int start_x = 302;
-    const int targets[6] = {VIEW_MEDIA, VIEW_HOME, VIEW_SPORT, VIEW_APPS, VIEW_SYSTEM, VIEW_VEHICLE};
-    for (int i = 0; i < 6; i++) {
-        int ix = start_x + i * 70;
-        int iy = 532;
-        int active = (current_view == targets[i]);
-        if (active) {
-            draw_circle_aa(ix + 24, iy + 22, 20.0f, COL_BMW_GLOW, 26);
-            fill_grad_h_pill(ix + 13, 591, 22, 3, COL_BMW_GLOW, COL_WHITE);
+    ico_seat_heat(34, 549, COL_WHITE, 235);
+    draw_climate_group(86, climate_left, 0, &climate_left);
+
+    const int targets[7] = {VIEW_MEDIA, VIEW_HOME, VIEW_PHONE, VIEW_APPS, VIEW_SYSTEM, VIEW_SPORT, VIEW_VEHICLE};
+    const int cy = 552;
+    for (int i = 0; i < 7; i++) {
+        int cx = 304 + i * 66;
+        int active = targets[i] >= 0 && current_view == targets[i];
+        uint8_t a = active ? 255 : 205;
+        switch (i) {
+            case 0: ico_music((float)cx, (float)cy, COL_WHITE, a); break;
+            case 1: ico_nav_arrow((float)cx, (float)cy, 10.0f, -0.785f, COL_WHITE, a); break;
+            case 2: ico_phone((float)cx, (float)cy, COL_WHITE, a); break;
+            case 3: ico_apps((float)cx, (float)cy, COL_WHITE, a); break;
+            case 4: ico_fan((float)cx, (float)cy, COL_WHITE, a); break;
+            case 5: ico_car_side((float)cx, (float)cy, COL_WHITE, a); break;
+            default: ico_car_front((float)cx, (float)cy, COL_WHITE, a); break;
         }
-        draw_dock_icon(ix + 24, iy + 22, i, active ? COL_WHITE : COL_SILVER, active ? 255 : 145);
-        if (hit_box(ix, iy - 6, 52, 60)) current_view = targets[i];
+        if (hit_box(cx - 30, 516, 60, 84)) current_view = targets[i];
     }
 
-    /* Right Passenger Climate Control: - 20.5° + */
-    draw_text_sz(838, 536, "-", COL_SILVER, 22.0f);
-    char t2[16]; snprintf(t2, sizeof(t2), "%.1f", climate_right);
-    draw_text_centered(892, 540, t2, COL_WHITE, 18.0f);
-    draw_aa_arc(916, 543, 3, 1, 0.0f, 360.0f, COL_SILVER, COL_SILVER, 220);
-    draw_text_sz(934, 536, "+", COL_SILVER, 22.0f);
-    fill_grad_h_pill(836, 574, 114, 3, COL_CYAN, COL_M_RED);
-    if (hit_box(818, 522, 48, 62)) { climate_right -= 0.5f; if (climate_right < 16.0f) climate_right = 16.0f; }
-    if (hit_box(922, 522, 48, 62)) { climate_right += 0.5f; if (climate_right > 28.0f) climate_right = 28.0f; }
+    draw_climate_group(778, climate_right, 1, &climate_right);
+    ico_seat(992, 549, 1.0f, COL_WHITE, 235);
 }
 
-/* HOME VIEW: Full-screen 3D Map + QuickSelect Sapphire-Obsidian Glass Stack */
-static void render_home(int bat_pct, unsigned long free_mb, unsigned long total_mb) {
-    if (touch_down && prev_touch_down && touch_x > 380 && touch_y < 516) {
-        map_cruise = 0;
-        map_cam_x -= (float)(touch_x - prev_touch_x) * 0.8f;
-        map_cam_y -= (float)(touch_y - prev_touch_y) * 0.8f;
+/* Suggestion app tile (rounded gradient square + white glyph) */
+/* Soft curved-glass highlight over the top 45% of a rounded tile */
+static void gloss_top(int x, int y, int w, int h, int r) {
+    for (int k = 0; k < 6; k++) {
+        int hh = (h * 45 / 100) - k * 3;
+        if (hh <= 2) break;
+        fill_rounded_pill(x + 1, y + 1, w - 2, hh, r - 1, COL_WHITE, 7);
+    }
+}
+
+static void draw_tile(int cx, int ty, int kind) {
+    const uint32_t tops[3] = {0xFF83B6F8, 0xFFA096F4, 0xFF9AA9F5};
+    const uint32_t bots[3] = {0xFF4A84E0, 0xFF6656D6, 0xFF5D73DA};
+    int x = cx - 24, s = 48;
+    fill_rounded_grad(x, ty, s, s, 11, tops[kind], bots[kind], 255);
+    stroke_rounded((float)x + 0.5f, (float)ty + 0.5f, s - 1.0f, s - 1.0f, 10.5f, 1.0f, COL_WHITE, 40);
+    float tcx = (float)cx, tcy = (float)ty + s * 0.5f;
+    gloss_top(x, ty, s, s, 11);
+    if (kind == 0) {
+        /* sun with warm gradient, two-tone cloud in front */
+        draw_circle_f(tcx + 5, tcy - 6, 7.0f, 0xFFFFB43C, 255);
+        draw_circle_f(tcx + 4.2f, tcy - 6.8f, 5.6f, 0xFFFFD36B, 255);
+        draw_circle_f(tcx + 3.4f, tcy - 7.6f, 3.0f, 0xFFFFEDB0, 220);
+        draw_circle_f(tcx - 5, tcy + 3, 6.0f, 0xFFD9E4F7, 255);
+        draw_circle_f(tcx + 2, tcy, 7.0f, 0xFFD9E4F7, 255);
+        draw_circle_f(tcx + 8, tcy + 4, 5.0f, 0xFFD9E4F7, 255);
+        draw_circle_f(tcx - 5, tcy + 2, 6.0f, 0xFFFAFCFF, 255);
+        draw_circle_f(tcx + 2, tcy - 1, 7.0f, 0xFFFAFCFF, 255);
+        draw_circle_f(tcx + 8, tcy + 3, 5.0f, 0xFFFAFCFF, 255);
+        fill_rounded_pill((int)tcx - 11, (int)tcy + 2, 24, 7, 3, 0xFFFAFCFF, 255);
+    } else if (kind == 1) {
+        stroke_rounded(tcx - 13, tcy - 7.5f, 26, 15, 4.0f, 1.8f, COL_WHITE, 245);
+        for (int i = -1; i <= 1; i++) draw_circle_f(tcx + i * 6.0f, tcy, 1.9f, COL_WHITE, 245);
+    } else {
+        for (int gy = 0; gy < 2; gy++)
+            for (int gx = 0; gx < 2; gx++)
+                fill_rounded_pill((int)tcx - 10 + gx * 11, (int)tcy - 10 + gy * 11, 9, 9, 2, COL_WHITE, 245);
+        draw_circle_f((float)x + s - 3.0f, (float)ty + 3.0f, 4.6f, COL_CARD_TOP, 255);
+        draw_circle_f((float)x + s - 3.0f, (float)ty + 3.0f, 3.2f, COL_WHITE, 255);
+    }
+}
+
+static void draw_tile_label(int cx, int y, const char *s, int fade) {
+    int w = measure_text_ex(FACE_BOLD, s, 15.0f);
+    if (fade) {
+        int x0 = cx - 44;
+        text_clip_x1 = cx + 44;
+        text_fade_w = 18;
+        draw_text_b(w > 88 ? x0 : cx - w / 2, y, s, COL_WHITE, 15.0f);
+        text_clip_x1 = 1 << 30;
+        text_fade_w = 0;
+    } else {
+        draw_text_b(cx - w / 2, y, s, COL_WHITE, 15.0f);
+    }
+}
+
+/* Generic now-playing art: gradient tile + vinyl disc + note */
+static void draw_media_art(int x, int y, int s) {
+    fill_rounded_grad(x, y, s, s, 9, 0xFF3B82F6, 0xFF1E3A8A, 255);
+    gloss_top(x, y, s, s, 9);
+    stroke_rounded((float)x + 0.5f, (float)y + 0.5f, s - 1.0f, s - 1.0f, 8.5f, 1.0f, COL_WHITE, 60);
+    float ecx = x + s * 0.5f, ecy = y + s * 0.5f;
+    float spin = media_playing ? anim_phase * 2.0f : 0.0f;
+    draw_circle_f(ecx, ecy, s * 0.36f, 0xFF0B1120, 235);
+    for (int i = 1; i <= 3; i++) draw_ring_arc(ecx, ecy, s * (0.12f + 0.07f * i), 0.8f, 0, 360, COL_WHITE, 28);
+    draw_ring_arc(ecx, ecy, s * 0.30f, 1.4f, spin * 57.3f, 50.0f, COL_WHITE, 70);
+    draw_circle_f(ecx, ecy, s * 0.10f, 0xFF60A5FA, 255);
+    draw_circle_f(ecx, ecy, 2.0f, 0xFF0B1120, 255);
+}
+
+/* Previous / next track glyph (dir -1 = previous) */
+static void ico_track(float cx, float cy, int dir, uint32_t col, uint8_t a) {
+    float d = (float)dir;
+    fill_tri_aa(cx - 7 * d, cy - 8, cx - 7 * d, cy + 8, cx + 5 * d, cy, col, a);
+    draw_line_f(cx + 7 * d, cy - 8, cx + 7 * d, cy + 8, 2.4f, col, a);
+}
+
+static int nav_banner_live(void);
+
+/* Live-map control: gestures on the tablet move the phone's Google camera. Sent as short text
+ * datagrams to the phone (the mirror sender) on UDP :5303: "drag dx dy" in stream pixels,
+ * "zoom n", "recentre", "layout home|full". */
+static int map_ctl_fd = -1;
+static uint64_t map_moved_ms = 0, map_layout_ms = 0, map_last_tap_ms = 0;
+static int map_last_layout = -1, map_last_tap_x = 0, map_last_tap_y = 0;
+static float map_drag_ax = 0.0f, map_drag_ay = 0.0f;
+
+static void map_ctl(const char *fmt, ...) {
+    if (!mir_shm || !mir_shm->peer_ip) return;
+    if (map_ctl_fd < 0) map_ctl_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (map_ctl_fd < 0) return;
+    char buf[96];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(MIRROR_CTRL_PORT) };
+    a.sin_addr.s_addr = mir_shm->peer_ip;
+    sendto(map_ctl_fd, buf, (size_t)n, MSG_DONTWAIT, (struct sockaddr *)&a, sizeof(a));
+}
+
+static int mirror_landscape(void) {
+    uint32_t b = mir_shm->cur & 1;
+    return mir_shm->w[b] > mir_shm->h[b];
+}
+
+/* Screen pixels per stream pixel for the current layout (matches render_mirror_clip). */
+static float mirror_scale(void) {
+    uint32_t b = mir_shm->cur & 1;
+    float sw = (float)mir_shm->w[b], sh = (float)mir_shm->h[b];
+    if (sw < 16.0f || sh < 16.0f) return 1.0f;
+    return fmaxf((float)W / sw, (float)(map_full ? H : 512) / sh);
+}
+
+static void map_send_layout(void) {
+    if (map_last_layout != map_full || frame_ms - map_layout_ms > 2000) {
+        map_ctl("layout %s", map_full ? "full" : "home");
+        map_last_layout = map_full;
+        map_layout_ms = frame_ms;
+    }
+}
+
+/* Drag pans, double-tap zooms in. in_area: the press started on open map (not a control). */
+static void map_gestures(int in_area) {
+    if (!in_area) return;
+    if (touch_down && prev_touch_down && press_moved) {
+        float sc = mirror_scale();
+        map_drag_ax += (float)(touch_x - prev_touch_x) / sc;
+        map_drag_ay += (float)(touch_y - prev_touch_y) / sc;
+        int dx = (int)map_drag_ax, dy = (int)map_drag_ay;
+        if (dx || dy) {
+            map_ctl("drag %d %d", dx, dy);
+            map_drag_ax -= (float)dx;
+            map_drag_ay -= (float)dy;
+            map_moved_ms = frame_ms;
+        }
+    }
+    if (touch_released) {
+        if (frame_ms - map_last_tap_ms < 350 && abs(press_x0 - map_last_tap_x) < 48 && abs(press_y0 - map_last_tap_y) < 48) {
+            map_ctl("zoom 1");
+            map_moved_ms = frame_ms;
+            map_last_tap_ms = 0;
+        } else {
+            map_last_tap_ms = frame_ms;
+            map_last_tap_x = press_x0;
+            map_last_tap_y = press_y0;
+        }
+    }
+    if (!touch_down) map_drag_ax = map_drag_ay = 0.0f;
+}
+
+static int map_recentre_shown(void) { return map_moved_ms && frame_ms - map_moved_ms < 20000; }
+
+static void ico_zoom(float cx, float cy, int plus, uint32_t col) {
+    draw_line_f(cx - 8, cy, cx + 8, cy, 2.4f, col, 245);
+    if (plus) draw_line_f(cx, cy - 8, cx, cy + 8, 2.4f, col, 245);
+}
+
+static void ico_fullscreen(float cx, float cy, int collapse, uint32_t col) {
+    /* Expand: corner brackets at the rim. Collapse: brackets with their corners near the middle. */
+    const float l = 6.0f;
+    for (int i = 0; i < 4; i++) {
+        float sx = (i & 1) ? 1.0f : -1.0f, sy = (i & 2) ? 1.0f : -1.0f;
+        float px = cx + sx * (collapse ? 3.0f : 10.0f), py = cy + sy * (collapse ? 3.0f : 10.0f);
+        float dx = collapse ? sx * l : -sx * l, dy = collapse ? sy * l : -sy * l;
+        draw_line_f(px, py, px + dx, py, 2.2f, col, 240);
+        draw_line_f(px, py, px, py + dy, 2.2f, col, 240);
+    }
+}
+
+/* Zoom pair + recentre, shared by Home and fullscreen. Returns 1 if the press hit one. */
+static int map_zoom_controls(int x, int y) {
+    glass_button(x, y, 48, 44, 10);
+    ico_zoom(x + 24, y + 22, 1, COL_WHITE);
+    glass_button(x, y + 52, 48, 44, 10);
+    ico_zoom(x + 24, y + 74, 0, COL_WHITE);
+    int hit = 0;
+    if (hit_box(x, y, 48, 44)) { map_ctl("zoom 1"); map_moved_ms = frame_ms; hit = 1; }
+    if (hit_box(x, y + 52, 48, 44)) { map_ctl("zoom -1"); map_moved_ms = frame_ms; hit = 1; }
+    return hit;
+}
+
+static void map_recentre_button(int x, int y) {
+    if (!map_recentre_shown()) return;
+    glass_button(x, y, 168, 40, 10);
+    ico_nav_arrow(x + 24, y + 20, 7.0f, 0.785f, COL_WHITE, 245);
+    draw_text_sz(x + 40, text_top_for_cy(y + 20, 15.0f), "Recentre", COL_WHITE, 15.0f);
+    if (hit_box(x, y, 168, 40)) { map_ctl("recentre"); map_moved_ms = 0; }
+}
+
+/* Glass keys floating over the map (also redrawn by the live-map fast path) */
+static void draw_map_buttons(int live_map) {
+    int portrait = 0;
+    if (live_map) {
+        uint32_t b = mir_shm->cur & 1;
+        portrait = mir_shm->h[b] > mir_shm->w[b];
+    }
+    if (live_map && !portrait) {
+        map_zoom_controls(944, 300);
+        map_recentre_button(616, 416);
+    } else {
+        glass_button(616, 416, 168, 40, 10);
+        ico_nav_arrow(640, 436, 7.0f, 0.785f, COL_WHITE, 245);
+        draw_text_sz(656, text_top_for_cy(436, 15.0f), live_map ? "Centre map" : "Centre vehicle", COL_WHITE, 15.0f);
+        if (hit_box(616, 416, 168, 40)) {
+            if (live_map) mirror_pan = 0.5f;
+            else map_recentering = 1;
+        }
+    }
+    if (!live_map && link_up() && !nav_banner_live()) {
+        const char *hint = "Live map: start ApacheOS map in RTR Dash";
+        int hw = measure_text_w(hint, 13.0f) + 28;
+        glass_button(1008 - hw, 56, hw, 32, 10);
+        draw_text_sz(1008 - hw + 14, text_top_for_cy(72, 13.0f), hint, COL_TEXT_2, 13.0f);
+    }
+    glass_button(944, 416, 48, 40, 10);
+    ico_car_front(968, 436, COL_WHITE, 235);
+    if (hit_box(944, 416, 48, 40)) current_view = VIEW_VEHICLE;
+    glass_button(888, 416, 48, 40, 10);
+    ico_fullscreen(912, 436, 0, COL_WHITE);
+    if (hit_box(888, 416, 48, 40)) { map_full = 1; map_last_layout = -1; }
+}
+
+
+/* Turn-by-turn banner over the map, fed by RTR Dash over the link daemon (UDP :5302).
+ * Hidden when guidance is off or the feed has been silent for 4 s. */
+static uint32_t nav_last_seq = 0;
+static uint64_t nav_last_ms = 0;
+
+static int nav_banner_live(void) {
+    if (!link_shm || link_shm->magic != LINK_SHM_MAGIC) return 0;
+    if (link_shm->nav_seq != nav_last_seq) { nav_last_seq = link_shm->nav_seq; nav_last_ms = frame_ms; }
+    return link_shm->nav_active && nav_last_ms != 0 && frame_ms - nav_last_ms < 4000;
+}
+
+static void arrow_head(float tx, float ty, float dx, float dy, float s, uint32_t col, uint8_t a) {
+    float l = sqrtf(dx * dx + dy * dy);
+    dx /= l; dy /= l;
+    float bx = tx - dx * s, by = ty - dy * s;
+    fill_tri_aa(tx, ty, bx - dy * s * 0.72f, by + dx * s * 0.72f, bx + dy * s * 0.72f, by - dx * s * 0.72f, col, a);
+}
+
+static void ico_maneuver(float cx, float cy, int m, int exit_no, uint32_t col) {
+    const float t = 5.0f;
+    const uint8_t a = 255;
+    float d = (m == NAV_RIGHT || m == NAV_SLIGHT_RIGHT || m == NAV_SHARP_RIGHT || m == NAV_UTURN_RIGHT) ? 1.0f : -1.0f;
+    switch (m) {
+    case NAV_LEFT: case NAV_RIGHT: {
+        const float p[3][2] = {{-9 * d, 22}, {-9 * d, -2}, {8 * d, -2}};
+        ico_polyline(cx, cy, p, 3, t, col, a);
+        arrow_head(cx + 20 * d, cy - 2, d, 0, 14, col, a);
+        break;
+    }
+    case NAV_SLIGHT_LEFT: case NAV_SLIGHT_RIGHT: {
+        const float p[3][2] = {{-5 * d, 22}, {-5 * d, 6}, {5 * d, -6}};
+        ico_polyline(cx, cy, p, 3, t, col, a);
+        arrow_head(cx + 13 * d, cy - 16, d, -1.2f, 14, col, a);
+        break;
+    }
+    case NAV_SHARP_LEFT: case NAV_SHARP_RIGHT: {
+        const float p[3][2] = {{-8 * d, 22}, {-8 * d, -14}, {4 * d, 0}};
+        ico_polyline(cx, cy, p, 3, t, col, a);
+        arrow_head(cx + 12 * d, cy + 10, d, 1.1f, 14, col, a);
+        break;
+    }
+    case NAV_UTURN_LEFT: case NAV_UTURN_RIGHT: {
+        draw_line_f(cx - 9 * d, cy + 22, cx - 9 * d, cy - 6, t, col, a);
+        draw_ring_arc(cx, cy - 6, 9.0f, t, 180.0f, 180.0f, col, a);
+        draw_line_f(cx + 9 * d, cy - 6, cx + 9 * d, cy + 4, t, col, a);
+        arrow_head(cx + 9 * d, cy + 16, 0, 1, 13, col, a);
+        break;
+    }
+    case NAV_ROUNDABOUT: {
+        draw_ring_arc(cx, cy - 2, 11.0f, t * 0.8f, 0.0f, 360.0f, col, a);
+        draw_line_f(cx, cy + 24, cx, cy + 9, t, col, a);
+        draw_line_f(cx + 8, cy - 10, cx + 15, cy - 17, t, col, a);
+        arrow_head(cx + 22, cy - 24, 1, -1, 12, col, a);
+        if (exit_no > 0) {
+            char e[4];
+            snprintf(e, sizeof(e), "%d", exit_no);
+            draw_text_b_centered((int)cx, text_top_for_cy((int)cy - 2, 13.0f), e, col, 13.0f);
+        }
+        break;
+    }
+    case NAV_ARRIVED:
+        draw_circle_f(cx, cy - 6, 13.0f, col, a);
+        fill_tri_aa(cx - 11, cy, cx + 11, cy, cx, cy + 22, col, a);
+        draw_circle_f(cx, cy - 6, 5.0f, COL_BMW_BLUE, 255);
+        break;
+    default:
+        draw_line_f(cx, cy + 22, cx, cy - 8, t, col, m == NAV_UNKNOWN ? 170 : a);
+        arrow_head(cx, cy - 22, 0, -1, 15, col, m == NAV_UNKNOWN ? 170 : a);
+        break;
+    }
+}
+
+static void fmt_nav_dist(int m, char *out, size_t n) {
+    if (m < 0) snprintf(out, n, "--");
+    else if (m < 1000) snprintf(out, n, "%d m", m < 50 ? m : (m + 5) / 10 * 10);
+    else snprintf(out, n, "%.1f km", m / 1000.0);
+}
+
+#define NAV_BW 488
+#define NAV_BH 92
+static void draw_nav_banner_at(int NAV_BX, int NAV_BY) {
+    if (!nav_banner_live()) return;
+    const link_shm_t *n = link_shm;
+    draw_idrive_3d_card(NAV_BX, NAV_BY, NAV_BW, NAV_BH, 16, 0xFF15213A, 0xFF0C1426, 238, COL_BMW_SKY, 1);
+    fill_rounded_grad(NAV_BX + 10, NAV_BY + 10, 72, 72, 12, COL_BMW_GLOW, COL_BMW_BLUE, 255);
+    ico_maneuver(NAV_BX + 46, NAV_BY + 46, n->nav_maneuver, n->nav_exit, COL_WHITE);
+
+    char big[24], road[96], instr[64], line2[176];
+    if (n->nav_maneuver == NAV_ARRIVED) snprintf(big, sizeof(big), "Arrived");
+    else fmt_nav_dist(n->nav_dist_m, big, sizeof(big));
+    LINK_TEXT(n->nav_road, road);
+    LINK_TEXT(n->nav_instr, instr);
+    uint32_t c2 = COL_TEXT_2;
+    if (n->nav_flags & NAV_FLAG_REROUTING) { snprintf(line2, sizeof(line2), "Rerouting..."); c2 = COL_AMBER; }
+    else if (n->nav_flags & NAV_FLAG_GPS_LOST) { snprintf(line2, sizeof(line2), "GPS signal lost"); c2 = COL_AMBER; }
+    else if (instr[0] && road[0]) snprintf(line2, sizeof(line2), "%s  -  %s", instr, road);
+    else snprintf(line2, sizeof(line2), "%s", instr[0] ? instr : road);
+
+    /* Remaining time and distance, right-aligned */
+    char rt[24], rd[24];
+    int secs = n->nav_rem_s;
+    if (secs < 0) snprintf(rt, sizeof(rt), "--");
+    else if (secs < 3600) snprintf(rt, sizeof(rt), "%d min", (secs + 59) / 60);
+    else snprintf(rt, sizeof(rt), "%dh %02dm", secs / 3600, (secs % 3600) / 60);
+    fmt_nav_dist(n->nav_rem_m, rd, sizeof(rd));
+    int rx = NAV_BX + NAV_BW - 18;
+    int rtw = measure_text_ex(FACE_BOLD, rt, 20.0f);
+    int rdw = measure_text_w(rd, 14.0f);
+    draw_text_ex(FACE_BOLD, rx - rtw, NAV_BY + 22, rt, COL_WHITE, 20.0f, 255);
+    draw_text_sz(rx - rdw, NAV_BY + 52, rd, COL_TEXT_3, 14.0f);
+    int right_w = (rtw > rdw ? rtw : rdw) + 24;
+
+    text_clip_x1 = rx - right_w; text_fade_w = 24;
+    draw_text_ex(FACE_BOLD, NAV_BX + 98, NAV_BY + 12, big, COL_WHITE, 32.0f, 255);
+    draw_text_sz_alpha(NAV_BX + 98, NAV_BY + 58, line2, c2, 15.0f, 255);
+    text_clip_x1 = 1 << 30; text_fade_w = 0;
+}
+
+static void draw_nav_banner(void) { draw_nav_banner_at(520, 52); }
+
+/* Fullscreen map: the map fills the screen with floating controls only. */
+static void render_map_full(int live_map) {
+    int landscape = live_map && mirror_landscape();
+    int on_ctl = (press_x0 >= 952 && press_y0 >= 8 && press_y0 <= 72) ||
+                 (press_x0 >= 952 && press_y0 >= 228 && press_y0 <= 332) ||
+                 (map_recentre_shown() && press_y0 >= 528 && press_x0 >= 420 && press_x0 <= 604);
+    if (landscape) {
+        map_gestures(!on_ctl);
+    } else if (touch_down && prev_touch_down && !on_ctl) {
+        map_recentering = 0;
+        map_cam_x -= (float)(touch_x - prev_touch_x);
+        map_cam_y -= (float)(touch_y - prev_touch_y);
+    }
+    if (nav_banner_live()) draw_nav_banner_at(16, 16);
+    glass_button(960, 16, 48, 48, 12);
+    ico_fullscreen(984, 40, 1, COL_WHITE);
+    if (hit_box(952, 8, 64, 64)) { map_full = 0; map_last_layout = -1; }
+    if (landscape) {
+        map_zoom_controls(960, 236);
+        map_recentre_button(428, 536);
+    }
+}
+
+static void render_home(int aa_live) {
+    (void)aa_live;
+    /* Map drag-to-pan and recentre animation */
+    int on_buttons = (touch_y >= 410 && touch_y <= 462 && ((touch_x >= 610 && touch_x <= 790) || touch_x >= 938));
+    int live_map = mirror_live();
+    if (live_map && mirror_landscape()) {
+        int on_ctl = (press_x0 >= 880 && press_y0 >= 292 && press_y0 <= 462) ||
+                     (press_x0 >= 610 && press_x0 <= 790 && press_y0 >= 410 && press_y0 <= 462) ||
+                     (nav_banner_live() && press_x0 >= 520 && press_y0 <= 148);
+        map_gestures(press_x0 > 520 && press_y0 > 44 && press_y0 < 510 && !on_ctl);
+    } else if (touch_down && prev_touch_down && touch_x > 520 && touch_y > 44 && touch_y < 510 && !on_buttons) {
+        if (live_map) {
+            mirror_pan -= (float)(touch_y - prev_touch_y) / 500.0f;
+            if (mirror_pan < 0.0f) mirror_pan = 0.0f;
+            if (mirror_pan > 1.0f) mirror_pan = 1.0f;
+        } else {
+            map_recentering = 0;
+            map_cam_x -= (float)(touch_x - prev_touch_x);
+            map_cam_y -= (float)(touch_y - prev_touch_y);
+        }
+    }
+    if (map_recentering) {
+        map_cam_x += (MAP_CAM_X0 - map_cam_x) * 0.18f;
+        map_cam_y += (MAP_CAM_Y0 - map_cam_y) * 0.18f;
+        if (fabsf(map_cam_x - MAP_CAM_X0) < 0.5f && fabsf(map_cam_y - MAP_CAM_Y0) < 0.5f) {
+            map_cam_x = MAP_CAM_X0; map_cam_y = MAP_CAM_Y0; map_recentering = 0;
+        }
     }
 
-    /* QuickSelect vertical page indicator dots on far left */
-    fill_rounded_pill(10, 244, 4, 18, 2, COL_WHITE, 230);
-    draw_circle_aa(12, 272, 2.0f, COL_SILVER, 110);
-    draw_circle_aa(12, 284, 2.0f, COL_SILVER, 110);
+    /* Layout on an 8px grid: cards x 80..504, 24px inner padding */
+    /* Left rail */
+    ico_car_top(40, 240, COL_WHITE, 215);
+    ico_seat_heat(42, 312, COL_WHITE, 215);
+    if (hit_box(16, 216, 48, 48)) current_view = VIEW_VEHICLE;
+    if (hit_box(16, 288, 48, 48)) current_view = VIEW_SYSTEM;
 
-    /* Card 1 (Top-Left): Turn-by-Turn / xDrive Live Glass Card */
-    if (show_assist_card) {
-        draw_idrive_3d_card(24, 52, 336, 200, 20, 0xFF101928, 0xFF080D16, 218, COL_CARD_BORDER, 0);
+    /* Card 1: Suggestions */
+    const int cx0 = 80, cw = 424;
+    draw_slab_card(cx0, 48, cw, 176, 12);
+    ico_suggest(110, 72, COL_TEXT_2, 255);
+    draw_text_sz(124, text_top_for_cy(72, 16.0f), "Suggestions", COL_TEXT_2, 16.0f);
+    const int tile_cx[3] = {167, 292, 417};
+    for (int i = 0; i < 3; i++) draw_tile(tile_cx[i], 96, i);
+    draw_tile_label(tile_cx[0], 152, "Weather", 0);
+    draw_tile_label(tile_cx[1], 152, "My Modes", 0);
+    draw_tile_label(tile_cx[1], 170, "and My Modes", 1);
+    draw_tile_label(tile_cx[2], 152, "Connected-", 0);
+    draw_tile_label(tile_cx[2], 170, "Drive", 0);
+    if (hit_box(tile_cx[1] - 48, 88, 96, 104)) current_view = VIEW_SYSTEM;
+    if (hit_box(tile_cx[2] - 48, 88, 96, 104)) current_view = VIEW_VEHICLE;
 
-        /* Luminous BMW Blue turn-right badge */
-        fill_rounded_pill(42, 72, 46, 46, 13, 0xFF172C4D, 235);
-        draw_icon_mask(51, 81, 28, icon_turn_right_28, COL_WHITE, 255);
+    /* Card 2: Now playing */
+    draw_slab_card(cx0, 240, cw, 208, 12);
+    int has_media = link_up() && media_title[0];
+    if (has_media && strstr(media_app, "Spotify")) ico_spotify(112, 264);
+    else ico_music(112, 264, COL_TEXT_2, 255);
+    draw_text_sz(128, text_top_for_cy(264, 16.0f), has_media ? media_app : "Media", COL_TEXT_2, 16.0f);
+    text_clip_x1 = 376; text_fade_w = 32;
+    draw_text_ex(FACE_MED, 104, 280, has_media ? media_title : "Nothing playing", COL_WHITE, 34.0f, 255);
+    text_clip_x1 = 376; text_fade_w = 26;
+    draw_text_b(104, 324, has_media ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"),
+                COL_TEXT_2, 16.0f);
+    text_clip_x1 = 1 << 30; text_fade_w = 0;
+    draw_media_art(392, 256, 88);
 
-        draw_text_sz(100, 72, "250 m", COL_WHITE, 26.0f);
-        draw_text_sz(100, 102, "Champs-Elysees", COL_SILVER, 13.0f);
-        draw_text_sz(336, 68, "x", COL_MUTED, 15.0f);
-        if (hit_box(324, 58, 36, 36)) show_assist_card = 0;
+    const int ccy = 400;
+    const int ctl_x[4] = {128, 208, 288, 436};
+    uint8_t ca = has_media ? 245 : 110;
+    ico_track(ctl_x[0], ccy, -1, COL_WHITE, ca);
+    if (media_playing) ico_pause(ctl_x[1], ccy, COL_WHITE, ca);
+    else ico_play_outline(ctl_x[1], ccy, COL_WHITE, ca);
+    ico_track(ctl_x[2], ccy, 1, COL_WHITE, ca);
+    ico_target(ctl_x[3], ccy, COL_WHITE, 235);
 
-        /* Route progress bar */
-        fill_rounded_pill(42, 138, 300, 3, 1, 0xFF1B2638, 220);
-        fill_rounded_pill(42, 138, 178, 3, 1, COL_BMW_SKY, 245);
+    if (has_media && hit_box(ctl_x[0] - 26, ccy - 26, 52, 52)) link_cmd("media prev");
+    if (has_media && hit_box(ctl_x[1] - 26, ccy - 26, 52, 52)) link_cmd("media toggle");
+    if (has_media && hit_box(ctl_x[2] - 26, ccy - 26, 52, 52)) link_cmd("media next");
+    if (hit_box(ctl_x[3] - 26, ccy - 26, 52, 52) || hit_box(104, 276, 264, 70)) current_view = VIEW_MEDIA;
 
-        float spd = map_cruise ? (42.0f + 24.0f * sinf(anim_phase * 0.8f)) : 0.0f;
-        char eta[48];
-        snprintf(eta, sizeof(eta), "xDRIVE  |  14 min  |  8.4 km");
-        draw_text_sz(42, 154, eta, COL_SILVER, 13.0f);
-
-        /* Subtle 1px divider */
-        fill_rect_alpha(42, 188, 300, 1, COL_WHITE, 20);
-
-        unsigned long used_mb = total_mb > free_mb ? (total_mb - free_mb) : 0;
-        char sub[64];
-        snprintf(sub, sizeof(sub), "%d km/h   |   BAT %d%%   |   %lu MB", (int)spd, bat_pct, used_mb);
-        draw_text_sz(42, 206, sub, COL_SILVER, 13.0f);
-
-        if (hit_box(24, 120, 300, 120)) current_view = VIEW_SPORT;
-    }
-
-    /* Card 2 (Bottom-Left): Spotify Media Glass Card */
-    draw_idrive_3d_card(24, 268, 336, 200, 20, 0xFF101928, 0xFF080D16, 218, COL_CARD_BORDER, 0);
-
-    /* Pre-baked Studio Album Cover */
-    draw_argb_sprite(42, 286, 84, 84, asset_album_84);
-
-    draw_circle_aa(148, 297, 4.5f, COL_GREEN, 255);
-    draw_text_sz(158, 289, "SPOTIFY", COL_SILVER, 11.0f);
-    draw_text_sz(142, 312, tracks[media_track], COL_WHITE, 18.0f);
-    draw_text_sz(142, 338, artists[media_track], COL_SILVER, 13.0f);
-
-    /* Progress bar */
-    fill_rounded_pill(142, 366, 198, 3, 1, 0xFF1E293B, 220);
-    fill_rounded_pill(142, 366, (int)(198 * media_progress), 3, 1, COL_GREEN, 245);
-
-    /* Crisp Media Controls */
-    fill_rect_alpha(42, 388, 300, 1, COL_WHITE, 20);
-    draw_icon_media(92, 428, 0, COL_SILVER);
-    draw_circle_aa(192, 428, 19.0f, 0xFF1A2538, 235);
-    draw_aa_arc(192, 428, 19, 1, 0.0f, 360.0f, COL_WHITE, COL_WHITE, 35);
-    draw_icon_media(192, 428, media_playing ? 1 : 2, COL_WHITE);
-    draw_icon_media(292, 428, 3, COL_SILVER);
-
-    if (hit_box(58, 404, 68, 48)) { media_track = (media_track + 3) % 4; media_progress = 0.0f; }
-    if (hit_box(158, 404, 68, 48)) media_playing = !media_playing;
-    if (hit_box(258, 404, 68, 48)) { media_track = (media_track + 1) % 4; media_progress = 0.0f; }
+    /* Map overlay buttons */
+    draw_map_buttons(live_map);
+    draw_nav_banner();
 }
 
 /* SPORT VIEW: Dual-Pod M-Sport / xDrive Cluster */
@@ -1321,32 +2375,41 @@ static void render_sport(float temp_c) {
 /* MEDIA VIEW */
 static void render_media(void) {
     draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
-    draw_text_sz(68, 74, "CONNECTED MEDIA", COL_SILVER, 15.0f);
-    /* 2x scaled pre-baked studio album art (168x168) */
-    for (int sy = 0; sy < 168; sy++) {
-        for (int sx = 0; sx < 168; sx++) {
-            uint32_t c = asset_album_84[(sy >> 1) * 84 + (sx >> 1)];
-            uint8_t a = (uint8_t)(c >> 24);
-            if (a > 2) blend_px(88 + sx, 138 + sy, c | 0xFF000000u, a);
-        }
-    }
-    draw_text_sz(304, 140, tracks[media_track], COL_WHITE, 34.0f);
-    draw_text_sz(304, 188, artists[media_track], COL_SILVER, 18.0f);
+    int has_media = link_up() && media_title[0];
+    char hdr[80];
+    snprintf(hdr, sizeof(hdr), "CONNECTED MEDIA%s%s", has_media ? "  |  " : "", has_media ? media_app : "");
+    draw_text_sz(68, 74, hdr, COL_SILVER, 15.0f);
+    draw_argb_sprite_n(88, 138, 84, 84, 2, asset_album_84);
+    text_clip_x1 = 940; text_fade_w = 40;
+    draw_text_sz(304, 140, has_media ? media_title : "Nothing playing", COL_WHITE, 34.0f);
+    draw_text_sz(304, 188, has_media ? media_artist : (link_up() ? "Start music on your phone" : "Phone not connected"),
+                 COL_SILVER, 18.0f);
+    text_clip_x1 = 1 << 30; text_fade_w = 0;
     for (int b = 0; b < 24; b++) {
         int bh = media_playing ? (12 + (int)(58.0f * fabsf(sinf(anim_phase * 3.4f + b * 0.55f)))) : 10;
         fill_rounded_pill(304 + b * 25, 306 - bh, 13, bh, 4, b > 18 ? COL_M_RED : COL_BMW_SKY, 230);
     }
+    uint32_t pos = media_pos_base + (media_playing ? (uint32_t)(frame_ms - media_pos_t0) : 0);
+    if (media_dur && pos > media_dur) pos = media_dur;
+    float prog = media_dur ? (float)pos / (float)media_dur : 0.0f;
     fill_rounded_pill(304, 334, 596, 6, 3, 0xFF1D2940, 220);
-    fill_rounded_pill(304, 334, (int)(596 * media_progress), 6, 3, COL_BMW_SKY, 245);
+    if (prog > 0.0f) fill_rounded_pill(304, 334, 6 + (int)(590 * prog), 6, 3, COL_BMW_SKY, 245);
+    if (media_dur) {
+        char tl[32], tr[32];
+        snprintf(tl, sizeof(tl), "%u:%02u", pos / 60000, (pos / 1000) % 60);
+        snprintf(tr, sizeof(tr), "%u:%02u", media_dur / 60000, (media_dur / 1000) % 60);
+        draw_text_sz(304, 346, tl, COL_TEXT_3, 12.0f);
+        draw_text_sz(900 - measure_text_w(tr, 12.0f), 346, tr, COL_TEXT_3, 12.0f);
+    }
     draw_frosted_card(304, 376, 178, 60, 16, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
     draw_text_centered(393, 397, "PREV", COL_WHITE, 18.0f);
-    if (hit_box(304, 376, 178, 60)) { media_track = (media_track + 3) % 4; media_progress = 0.0f; }
+    if (has_media && hit_box(304, 376, 178, 60)) link_cmd("media prev");
     draw_frosted_card(506, 376, 192, 60, 16, 0xFF162C4E, 0xFF0E1D36, 225, COL_BMW_SKY, 1);
     draw_text_centered(602, 397, media_playing ? "PAUSE" : "PLAY", COL_WHITE, 18.0f);
-    if (hit_box(506, 376, 192, 60)) media_playing = !media_playing;
+    if (has_media && hit_box(506, 376, 192, 60)) link_cmd("media toggle");
     draw_frosted_card(722, 376, 178, 60, 16, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
     draw_text_centered(811, 397, "NEXT", COL_WHITE, 18.0f);
-    if (hit_box(722, 376, 178, 60)) { media_track = (media_track + 1) % 4; media_progress = 0.0f; }
+    if (has_media && hit_box(722, 376, 178, 60)) link_cmd("media next");
 }
 
 /* APPS LAUNCHER OVERLAY */
@@ -1364,11 +2427,8 @@ static void render_apps(void) {
         draw_idrive_3d_card(ax, ay, 248, 140, 18, 0xFF141D2B, 0xFF0C121C, 225, COL_CARD_BORDER, 0);
         draw_text_centered(ax + 124, ay + 58, app_names[i], COL_WHITE, 18.0f);
         if (hit_box(ax, ay, 248, 140)) {
-            if (i == 0 && openauto_available) {
-                FILE *f = fopen("/tmp/launch_openauto", "w");
-                if (f) { fputs("1\n", f); fclose(f); }
-                launch_openauto = 1;
-                running = 0;
+            if (i == 0 && (openauto_available || frame_aa_live)) {
+                request_projection(frame_aa_live);
             } else if (targets[i] >= 0) {
                 current_view = targets[i];
             } else {
@@ -1380,18 +2440,163 @@ static void render_apps(void) {
 }
 
 /* VEHICLE TELEMETRY VIEW */
+/* GPU car stage (logical coords) */
+#define CAR_SX 424
+#define CAR_SY 66
+#define CAR_SW 560
+#define CAR_SH 280
+
+static float car_yaw = -38.0f, car_pitch = 13.0f, car_vyaw = 0.0f;
+static int car_dragging = 0, car_last_x = 0, car_last_y = 0;
+static int car_gpu = -2;
+static uint32_t car_bg[CAR_SW * SS * CAR_SH * SS];
+static int car_bg_valid = 0;
+static int car_settled = 1;
+static float car_drawn_yaw = 1e9f, car_drawn_pitch = 1e9f;
+static const uint32_t *car_img = NULL;
+
+static void blit_premul(int x, int y, int w, int h, const uint32_t *src) {
+    for (int r = 0; r < h; r++) {
+        int py = y + r;
+        if ((unsigned)py >= (unsigned)cv_h) continue;
+        const uint32_t *s = src + (size_t)r * w;
+        uint32_t *d = cv + (size_t)py * cv_w;
+        for (int c = 0; c < w; c++) {
+            int px = x + c;
+            if ((unsigned)px >= (unsigned)cv_w) continue;
+            uint32_t p = s[c];
+            uint32_t a = p >> 24;
+            if (!a) continue;
+            if (a == 255) { d[px] = p; continue; }
+            uint32_t q = d[px], ia = 255 - a;
+            uint32_t rr = ((p >> 16) & 0xFF) + (((q >> 16) & 0xFF) * ia + 127) / 255;
+            uint32_t gg = ((p >> 8) & 0xFF) + (((q >> 8) & 0xFF) * ia + 127) / 255;
+            uint32_t bb = (p & 0xFF) + ((q & 0xFF) * ia + 127) / 255;
+            d[px] = 0xFF000000u | (rr > 255 ? 255 : rr) << 16 | (gg > 255 ? 255 : gg) << 8 | (bb > 255 ? 255 : bb);
+        }
+    }
+}
+
+static void update_car_controls(void) {
+    int inside = touch_x >= CAR_SX && touch_x < CAR_SX + CAR_SW && touch_y >= CAR_SY && touch_y < CAR_SY + CAR_SH;
+    if (touch_down && (car_dragging || (touch_just_pressed && inside))) {
+        if (!car_dragging) {
+            car_dragging = 1;
+            car_vyaw = 0.0f;
+        } else {
+            float dx = (float)(touch_x - car_last_x);
+            car_vyaw = car_vyaw * 0.4f + dx * 0.55f * 0.6f;
+            car_yaw += dx * 0.55f;
+            car_pitch += (float)(touch_y - car_last_y) * 0.22f;
+            if (car_pitch < 3.0f) car_pitch = 3.0f;
+            if (car_pitch > 38.0f) car_pitch = 38.0f;
+        }
+        car_last_x = touch_x;
+        car_last_y = touch_y;
+        return;
+    }
+    car_dragging = 0;
+    static int bench = -1;
+    if (bench < 0) bench = getenv("APACHEOS_CAR_BENCH") != NULL;
+    if (bench) car_vyaw = 2.0f;
+    car_yaw += car_vyaw;
+    car_vyaw *= 0.94f;
+    if (fabsf(car_vyaw) < 0.02f) car_vyaw = 0.0f;
+    if (car_yaw > 360.0f) car_yaw -= 360.0f;
+    if (car_yaw < -360.0f) car_yaw += 360.0f;
+}
+
+static void draw_car_stage(void) {
+    if (car_gpu == -2) {
+        car_gpu = car3d_init(CAR_SW * SS, CAR_SH * SS);
+        if (getenv("APACHEOS_CAR_YAW")) car_yaw = (float)atof(getenv("APACHEOS_CAR_YAW"));
+        if (getenv("APACHEOS_CAR_PITCH")) car_pitch = (float)atof(getenv("APACHEOS_CAR_PITCH"));
+    }
+    if (car_gpu != 0) {
+        draw_argb_sprite(626, 134, 320, 170, asset_car_320x170);
+        return;
+    }
+    update_car_controls();
+    if (!car_img || car_yaw != car_drawn_yaw || car_pitch != car_drawn_pitch) {
+        static double car_ms_sum = 0;
+        static int car_ms_n = 0;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        car_img = car3d_render(car_yaw, car_pitch, 0);
+        car_settled = 1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        car_ms_sum += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+        if (++car_ms_n == 120) {
+            fprintf(stderr, "car3d: %s, avg render+readback %.2f ms\n", car3d_renderer(), car_ms_sum / car_ms_n);
+            car_ms_sum = 0;
+            car_ms_n = 0;
+        }
+        car_drawn_yaw = car_yaw;
+        car_drawn_pitch = car_pitch;
+    }
+    if (cv == backbuf) {
+        for (int r = 0; r < CAR_SH * SS; r++)
+            memcpy(&car_bg[r * CAR_SW * SS], &backbuf[(CAR_SY * SS + r) * PW + CAR_SX * SS], CAR_SW * SS * 4);
+        car_bg_valid = 1;
+    }
+    if (car_img) blit_premul(CAR_SX * SS, CAR_SY * SS, CAR_SW * SS, CAR_SH * SS, car_img);
+    draw_text_centered(CAR_SX + CAR_SW / 2, CAR_SY + CAR_SH - 26, "DRAG TO ROTATE", COL_SILVER, 11.0f);
+}
+
+/* While the car is being turned, redraw only its stage over the cached background. */
+static void car_fast_frame(void) {
+    update_car_controls();
+    int changed = car_yaw != car_drawn_yaw || car_pitch != car_drawn_pitch;
+    if (!changed && car_settled) return;
+    static uint64_t fps_t0 = 0;
+    static int fps_n = 0;
+    if (!fps_t0) fps_t0 = mono_ms();
+    if (++fps_n == 120) {
+        fprintf(stderr, "car3d: drag path %.1f fps\n", 120000.0 / (double)(mono_ms() - fps_t0));
+        fps_n = 0;
+        fps_t0 = mono_ms();
+    }
+    static int prof = -1;
+    if (prof < 0) prof = getenv("CAR3D_PROFILE") != NULL;
+    struct timespec ta, tb, tc, td;
+    clock_gettime(CLOCK_MONOTONIC, &ta);
+    car_img = car3d_render(car_yaw, car_pitch, changed);
+    car_settled = !changed;
+    car_drawn_yaw = car_yaw;
+    car_drawn_pitch = car_pitch;
+    clock_gettime(CLOCK_MONOTONIC, &tb);
+    for (int r = 0; r < CAR_SH * SS; r++)
+        memcpy(&backbuf[(CAR_SY * SS + r) * PW + CAR_SX * SS], &car_bg[r * CAR_SW * SS], CAR_SW * SS * 4);
+    if (car_img) blit_premul(CAR_SX * SS, CAR_SY * SS, CAR_SW * SS, CAR_SH * SS, car_img);
+    draw_text_centered(CAR_SX + CAR_SW / 2, CAR_SY + CAR_SH - 26, "DRAG TO ROTATE", COL_SILVER, 11.0f);
+    clock_gettime(CLOCK_MONOTONIC, &tc);
+    present_fb_region(CAR_SX, CAR_SY, CAR_SX + CAR_SW, CAR_SY + CAR_SH);
+    clock_gettime(CLOCK_MONOTONIC, &td);
+    if (prof) {
+        static double a1, a2, a3;
+        static int pn;
+#define MS(x, y) (((y).tv_sec - (x).tv_sec) * 1e3 + ((y).tv_nsec - (x).tv_nsec) / 1e6)
+        a1 += MS(ta, tb); a2 += MS(tb, tc); a3 += MS(tc, td);
+#undef MS
+        if (++pn == 60) {
+            fprintf(stderr, "car frame: render %.1f ms, composite %.1f ms, present %.1f ms\n", a1 / pn, a2 / pn, a3 / pn);
+            a1 = a2 = a3 = 0;
+            pn = 0;
+        }
+    }
+}
+
 static void render_vehicle(int bat_pct, int volt_mv, int curr_ma, float temp_c,
                            long uptime_s, unsigned long free_mb, unsigned long total_mb) {
     draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
     draw_text_sz(68, 74, "BMW xDRIVE  |  VEHICLE & KERNEL DIAGNOSTICS", COL_SILVER, 15.0f);
 
-    /* Studio-lit Top-Down 3D Car Render on Right */
-    draw_argb_sprite(626, 134, 320, 170, asset_car_320x170);
-    draw_frosted_card(646, 336, 280, 112, 16, 0xFF121B29, 0xFF0A0F18, 220, COL_CARD_BORDER, 0);
-    draw_text_centered(786, 356, "xDRIVE AWD  |  NOMINAL", COL_GREEN, 15.0f);
+    draw_car_stage();
+    draw_frosted_card(646, 360, 280, 100, 16, 0xFF121B29, 0xFF0A0F18, 220, COL_CARD_BORDER, 0);
+    draw_text_centered(786, 376, "xDRIVE AWD  |  NOMINAL", COL_GREEN, 15.0f);
     char vt[64];
     snprintf(vt, sizeof(vt), "MODE: %s   |   %.1f C", mode_names[ride_mode], temp_c);
-    draw_text_centered(786, 392, vt, COL_SILVER, 15.0f);
+    draw_text_centered(786, 410, vt, COL_SILVER, 15.0f);
 
     char b[128];
     unsigned long used_mb = total_mb > free_mb ? (total_mb - free_mb) : 0;
@@ -1447,33 +2652,397 @@ static void render_system(void) {
 #endif
 }
 
+/* =========================================================================
+ * PHONE LINK: status pills, phone & notification views, toast, incoming call
+ * ========================================================================= */
+
+static uint32_t avatar_col(const char *s) {
+    static const uint32_t pal[6] = {0xFF2563EB, 0xFF7C3AED, 0xFF0891B2, 0xFF059669, 0xFFD97706, 0xFFDB2777};
+    unsigned h = 5381;
+    for (; s && *s; s++) h = h * 33u + (unsigned char)*s;
+    return pal[h % 6];
+}
+
+static void draw_avatar(float cx, float cy, float r, const char *name, float px) {
+    draw_circle_f(cx, cy, r, avatar_col(name), 255);
+    char ini[2] = {'?', 0};
+    for (const char *p = name; p && *p; p++) {
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9')) {
+            ini[0] = (*p >= 'a' && *p <= 'z') ? (char)(*p - 32) : *p;
+            break;
+        }
+    }
+    draw_text_b_centered((int)cx, text_top_for_cy((int)cy, px), ini, COL_WHITE, px);
+}
+
+static void ico_bell(float cx, float cy, uint32_t col, uint8_t a) {
+    draw_ring_arc(cx, cy - 1.0f, 5.5f, 1.8f, 180.0f, 180.0f, col, a);
+    draw_line_f(cx - 5.5f, cy - 1.0f, cx - 6.5f, cy + 4.0f, 1.8f, col, a);
+    draw_line_f(cx + 5.5f, cy - 1.0f, cx + 6.5f, cy + 4.0f, 1.8f, col, a);
+    draw_line_f(cx - 7.5f, cy + 4.5f, cx + 7.5f, cy + 4.5f, 1.8f, col, a);
+    draw_circle_f(cx, cy + 7.0f, 1.6f, col, a);
+}
+
+static void fmt_dur(uint64_t ms, char *out, size_t n) {
+    unsigned s = (unsigned)(ms / 1000);
+    if (s >= 3600) snprintf(out, n, "%u:%02u:%02u", s / 3600, (s / 60) % 60, s % 60);
+    else snprintf(out, n, "%02u:%02u", s / 60, s % 60);
+}
+
+static int sorted_notifs(int *idx) {
+    int n = 0;
+    if (!link_up()) return 0;
+    for (int i = 0; i < LINK_MAX_NOTIFS; i++) if (link_shm->notifs[i].active) idx[n++] = i;
+    for (int a = 1; a < n; a++) {
+        int v = idx[a], b = a - 1;
+        while (b >= 0 && link_shm->notifs[idx[b]].time_ms < link_shm->notifs[v].time_ms) { idx[b + 1] = idx[b]; b--; }
+        idx[b + 1] = v;
+    }
+    return n;
+}
+
+/* Per-frame sync: media position base, call timer, new-notification toast */
+static void link_frame(void) {
+    if (!link_up()) {
+        media_playing = 0;
+        media_title[0] = 0;
+        notif_seen_init = 0;
+        last_call_state = LINK_CALL_IDLE;
+        return;
+    }
+    char t[96];
+    LINK_TEXT(link_shm->media_title, t);
+    uint32_t p = link_shm->media_pos_ms;
+    int pl = link_shm->media_playing;
+    static uint32_t last_raw_pos = 0xFFFFFFFFu;
+    if (strcmp(t, media_title) || p != last_raw_pos || pl != media_playing) {
+        snprintf(media_title, sizeof(media_title), "%s", t);
+        media_pos_base = p;
+        last_raw_pos = p;
+        media_pos_t0 = frame_ms;
+        media_playing = pl;
+    }
+    LINK_TEXT(link_shm->media_artist, media_artist);
+    LINK_TEXT(link_shm->media_app, media_app);
+    media_dur = link_shm->media_dur_ms;
+
+    int cs = link_shm->call_state;
+    if (cs == LINK_CALL_ACTIVE && last_call_state != LINK_CALL_ACTIVE) call_t0 = frame_ms;
+    last_call_state = cs;
+
+    int idx[LINK_MAX_NOTIFS];
+    int n = sorted_notifs(idx);
+    uint64_t newest = n ? link_shm->notifs[idx[0]].time_ms : 0;
+    if (!notif_seen_init) { notif_seen_ms = newest; notif_seen_init = 1; return; }
+    if (n && newest > notif_seen_ms) {
+        const link_notif_t *nt = &link_shm->notifs[idx[0]];
+        notif_seen_ms = newest;
+        LINK_TEXT(nt->app, toast_app);
+        LINK_TEXT(nt->title, toast_title);
+        LINK_TEXT(nt->text, toast_text);
+        toast_start = frame_ms;
+        toast_until = frame_ms + 6000;
+    }
+}
+
+static void draw_link_status(void) {
+    char dev[48], s[96];
+    int up = link_up();
+    int x = 54;
+    if (up) {
+        LINK_TEXT(link_shm->device, dev);
+        if (link_shm->battery_pct >= 0) snprintf(s, sizeof(s), "%s  %d%%", dev, link_shm->battery_pct);
+        else snprintf(s, sizeof(s), "%s", dev);
+    } else {
+        snprintf(s, sizeof(s), "Phone not connected");
+    }
+    int w = measure_text_ex(FACE_MED, s, 13.0f) + 44;
+    fill_rounded_pill(x, 8, w, 26, 13, 0xFF1B2440, 210);
+    draw_circle_f(x + 14.0f, 21.0f, 4.0f, up ? 0xFF3DDC84 : COL_MUTED, 255);
+    ico_phone_small(x + 28, 21, COL_WHITE, up ? 235 : 140);
+    draw_text_sz_alpha(x + 38, text_top_for_cy(21, 13.0f), s, COL_WHITE, 13.0f, up ? 240 : 150);
+    if (hit_box(x, 4, w, 34)) current_view = VIEW_PHONE;
+    x += w + 8;
+
+    int n = up ? (int)link_shm->notif_count : 0;
+    int bw = n ? 58 : 38;
+    fill_rounded_pill(x, 8, bw, 26, 13, n ? 0xFF1E3A8A : 0xFF1B2440, 210);
+    ico_bell(x + 19.0f, 19.0f, COL_WHITE, up ? 235 : 140);
+    if (n) {
+        char c[8];
+        snprintf(c, sizeof(c), "%d", n);
+        draw_text_b(x + 32, text_top_for_cy(21, 13.0f), c, COL_WHITE, 13.0f);
+    }
+    if (hit_box(x, 4, bw, 34)) current_view = VIEW_NOTIFS;
+
+    if (up && (link_shm->call_state == LINK_CALL_ACTIVE || link_shm->call_state == LINK_CALL_DIALING)) {
+        char name[64], d[16];
+        LINK_TEXT(link_shm->call_name, name);
+        if (link_shm->call_state == LINK_CALL_ACTIVE) fmt_dur(frame_ms - call_t0, d, sizeof(d));
+        else snprintf(d, sizeof(d), "calling");
+        snprintf(s, sizeof(s), "%s  %s", name[0] ? name : "Call", d);
+        int cw = measure_text_ex(FACE_BOLD, s, 13.0f) + 44;
+        int cx = 512 - cw / 2;
+        fill_rounded_pill(cx, 8, cw, 26, 13, 0xFF15803D, 235);
+        ico_phone_small(cx + 18, 21, COL_WHITE, 255);
+        draw_text_b(cx + 32, text_top_for_cy(21, 13.0f), s, COL_WHITE, 13.0f);
+        if (hit_box(cx, 4, cw, 34)) current_view = VIEW_PHONE;
+    }
+}
+
+static void draw_not_linked(int cx, int cy) {
+    draw_text_b_centered(cx, cy - 30, "Phone not connected", COL_WHITE, 22.0f);
+    draw_text_centered(cx, cy + 6, "Join the ApacheOS Wi-Fi and open ApacheOS Link", COL_TEXT_3, 15.0f);
+}
+
+static void render_phone(void) {
+    draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
+    if (!link_up()) { draw_text_sz(68, 74, "PHONE", COL_SILVER, 15.0f); draw_not_linked(512, 280); return; }
+
+    const int lx = 56, ly = 104, lw = 504, lh = 384, rh = 56;
+    int n = (int)link_shm->contact_count;
+    if (n > LINK_MAX_CONTACTS) n = LINK_MAX_CONTACTS;
+    char hdr[48];
+    snprintf(hdr, sizeof(hdr), "PHONE  |  %d CONTACTS", n);
+    draw_text_sz(68, 74, hdr, COL_SILVER, 15.0f);
+    if (sel_contact >= n) sel_contact = -1;
+
+    int max_scroll = n * rh - lh;
+    if (max_scroll < 0) max_scroll = 0;
+    if (touch_down && prev_touch_down && press_x0 >= lx && press_x0 <= lx + lw && press_y0 >= ly && press_y0 <= ly + lh)
+        contact_scroll -= touch_y - prev_touch_y;
+    if (contact_scroll < 0) contact_scroll = 0;
+    if (contact_scroll > max_scroll) contact_scroll = max_scroll;
+
+    if (n == 0) draw_text_centered(lx + lw / 2, ly + 150, "No contacts shared yet", COL_TEXT_3, 15.0f);
+    int first = contact_scroll / rh;
+    for (int i = first; i < n; i++) {
+        int y = ly + i * rh - contact_scroll;
+        if (y < ly - 1) continue;
+        if (y + rh > ly + lh + 1) break;
+        char name[48], num[24];
+        LINK_TEXT(link_shm->contacts[i].name, name);
+        LINK_TEXT(link_shm->contacts[i].number, num);
+        if (i == sel_contact) fill_rounded_pill(lx, y + 3, lw - 16, rh - 6, 12, COL_BMW_SKY, 70);
+        draw_avatar(lx + 30.0f, y + rh * 0.5f, 19.0f, name, 16.0f);
+        text_clip_x1 = lx + lw - 24; text_fade_w = 24;
+        draw_text_b(lx + 62, y + 9, name[0] ? name : num, COL_WHITE, 16.0f);
+        draw_text_sz(lx + 62, y + 31, num, COL_TEXT_3, 13.0f);
+        text_clip_x1 = 1 << 30; text_fade_w = 0;
+        if (i + 1 < n) fill_rect_alpha(lx + 62, y + rh - 1, lw - 90, 1, COL_WHITE, 14);
+        if (tap_box(lx, y, lw - 16, rh)) sel_contact = i;
+    }
+    if (max_scroll > 0) {
+        int th = lh * lh / (n * rh);
+        if (th < 30) th = 30;
+        int ty = ly + (lh - th) * contact_scroll / max_scroll;
+        fill_rounded_pill(lx + lw - 8, ty, 4, th, 2, COL_WHITE, 70);
+    }
+
+    const int px = 584, py = 104, pw = 368, ph = 384, pcx = px + pw / 2;
+    draw_frosted_card(px, py, pw, ph, 18, 0xFF121B29, 0xFF0A0F18, 220, COL_CARD_BORDER, 0);
+    int cs = link_shm->call_state;
+    if (cs != LINK_CALL_IDLE) {
+        char name[64], num[32], d[16];
+        LINK_TEXT(link_shm->call_name, name);
+        LINK_TEXT(link_shm->call_number, num);
+        const char *lbl = cs == LINK_CALL_RINGING ? "INCOMING CALL" : cs == LINK_CALL_DIALING ? "CALLING" : "ON CALL";
+        draw_text_centered(pcx, py + 24, lbl, cs == LINK_CALL_ACTIVE ? COL_GREEN : COL_TEXT_3, 13.0f);
+        draw_avatar((float)pcx, py + 112.0f, 44.0f, name[0] ? name : num, 34.0f);
+        text_clip_x1 = px + pw - 16; text_fade_w = 20;
+        draw_text_b_centered(pcx, py + 172, name[0] ? name : "Unknown", COL_WHITE, 22.0f);
+        text_clip_x1 = 1 << 30; text_fade_w = 0;
+        if (num[0] && strcmp(num, name)) draw_text_centered(pcx, py + 204, num, COL_TEXT_3, 15.0f);
+        if (cs == LINK_CALL_ACTIVE) {
+            fmt_dur(frame_ms - call_t0, d, sizeof(d));
+            draw_text_centered(pcx, py + 232, d, COL_WHITE, 26.0f);
+        }
+        draw_frosted_card(pcx - 120, py + 296, 240, 64, 32, 0xFF3A1016, 0xFF22090D, 235, COL_M_RED, 1);
+        ico_phone(pcx - 52.0f, py + 328.0f, COL_WHITE, 255);
+        draw_text_b(pcx - 32, text_top_for_cy(py + 328, 18.0f), "END CALL", COL_WHITE, 18.0f);
+        if (hit_box(pcx - 120, py + 296, 240, 64)) link_cmd("hangup");
+    } else if (sel_contact >= 0) {
+        char name[48], num[24];
+        LINK_TEXT(link_shm->contacts[sel_contact].name, name);
+        LINK_TEXT(link_shm->contacts[sel_contact].number, num);
+        draw_avatar((float)pcx, py + 100.0f, 48.0f, name, 34.0f);
+        text_clip_x1 = px + pw - 16; text_fade_w = 20;
+        draw_text_b_centered(pcx, py + 166, name, COL_WHITE, 22.0f);
+        text_clip_x1 = 1 << 30; text_fade_w = 0;
+        draw_text_centered(pcx, py + 200, num, COL_TEXT_3, 16.0f);
+        draw_frosted_card(pcx - 120, py + 296, 240, 64, 32, 0xFF0F3A22, 0xFF082414, 235, COL_GREEN, 1);
+        ico_phone(pcx - 34.0f, py + 328.0f, COL_WHITE, 255);
+        draw_text_b(pcx - 14, text_top_for_cy(py + 328, 18.0f), "CALL", COL_WHITE, 18.0f);
+        if (hit_box(pcx - 120, py + 296, 240, 64)) link_cmd("dial %s", link_shm->contacts[sel_contact].number);
+    } else {
+        char dev[48], b[64];
+        LINK_TEXT(link_shm->device, dev);
+        ico_phone((float)pcx, py + 120.0f, COL_TEXT_2, 200);
+        draw_text_b_centered(pcx, py + 170, dev, COL_WHITE, 18.0f);
+        if (link_shm->battery_pct >= 0) {
+            snprintf(b, sizeof(b), "Battery %d%%", link_shm->battery_pct);
+            draw_text_centered(pcx, py + 200, b, COL_TEXT_3, 15.0f);
+        }
+        draw_text_centered(pcx, py + 290, "Select a contact to call", COL_TEXT_3, 15.0f);
+    }
+}
+
+static void render_notifs(void) {
+    draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
+    draw_text_sz(68, 74, "NOTIFICATIONS", COL_SILVER, 15.0f);
+    if (!link_up()) { draw_not_linked(512, 280); return; }
+
+    int idx[LINK_MAX_NOTIFS];
+    int n = sorted_notifs(idx);
+    if (n == 0) {
+        ico_bell(512, 240, COL_TEXT_3, 200);
+        draw_text_centered(512, 268, "No notifications", COL_TEXT_3, 18.0f);
+        return;
+    }
+    draw_frosted_card(808, 62, 152, 38, 19, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
+    draw_text_b_centered(884, text_top_for_cy(81, 13.0f), "CLEAR ALL", COL_WHITE, 13.0f);
+    if (hit_box(808, 58, 152, 46)) {
+        for (int i = 0; i < n; i++) link_cmd("dismiss %s", link_shm->notifs[idx[i]].key);
+    }
+
+    const int lx = 56, ly = 112, lw = 912, lh = 376, rh = 76;
+    int max_scroll = n * rh - lh;
+    if (max_scroll < 0) max_scroll = 0;
+    if (touch_down && prev_touch_down && press_y0 >= ly && press_y0 <= ly + lh)
+        notif_scroll -= touch_y - prev_touch_y;
+    if (notif_scroll < 0) notif_scroll = 0;
+    if (notif_scroll > max_scroll) notif_scroll = max_scroll;
+
+    long long now_epoch = (long long)time(NULL) * 1000;
+    for (int k = notif_scroll / rh; k < n; k++) {
+        int y = ly + k * rh - notif_scroll;
+        if (y < ly - 1) continue;
+        if (y + rh > ly + lh + 1) break;
+        const link_notif_t *nt = &link_shm->notifs[idx[k]];
+        char app[40], title[96], text[160], meta[80];
+        LINK_TEXT(nt->app, app);
+        LINK_TEXT(nt->title, title);
+        LINK_TEXT(nt->text, text);
+        long long ago = (now_epoch - (long long)nt->time_ms) / 60000;
+        if (ago < 0 || ago > 7 * 24 * 60) snprintf(meta, sizeof(meta), "%s", app);
+        else if (ago < 1) snprintf(meta, sizeof(meta), "%s  -  now", app);
+        else if (ago < 60) snprintf(meta, sizeof(meta), "%s  -  %lldm", app, ago);
+        else if (ago < 1440) snprintf(meta, sizeof(meta), "%s  -  %lldh", app, ago / 60);
+        else snprintf(meta, sizeof(meta), "%s  -  %lldd", app, ago / 1440);
+
+        fill_rounded_grad(lx, y, lw, rh - 8, 14, 0xFF18233A, 0xFF111A2C, 235);
+        stroke_rounded(lx + 0.5f, y + 0.5f, lw - 1.0f, rh - 9.0f, 13.5f, 1.0f, COL_WHITE, 18);
+        draw_avatar(lx + 34.0f, y + (rh - 8) * 0.5f, 20.0f, app, 16.0f);
+        text_clip_x1 = lx + lw - 70; text_fade_w = 40;
+        draw_text_sz(lx + 68, y + 6, meta, COL_BMW_GLOW, 12.0f);
+        draw_text_b(lx + 68, y + 22, title[0] ? title : app, COL_WHITE, 16.0f);
+        draw_text_sz(lx + 68, y + 44, text, COL_TEXT_2, 13.0f);
+        text_clip_x1 = 1 << 30; text_fade_w = 0;
+
+        float bx = lx + lw - 34.0f, by = y + (rh - 8) * 0.5f;
+        draw_circle_f(bx, by, 16.0f, 0xFF26324D, 255);
+        draw_line_f(bx - 5, by - 5, bx + 5, by + 5, 2.0f, COL_WHITE, 220);
+        draw_line_f(bx + 5, by - 5, bx - 5, by + 5, 2.0f, COL_WHITE, 220);
+        if (tap_box((int)bx - 26, (int)by - 26, 52, 52)) link_cmd("dismiss %s", nt->key);
+    }
+}
+
+static int toast_visible(void) { return toast_until > frame_ms; }
+
+static void draw_toast(void) {
+    float t = (float)(frame_ms - toast_start) / 220.0f;
+    if (t > 1.0f) t = 1.0f;
+    float out = (float)(toast_until - frame_ms) / 300.0f;
+    if (out < 1.0f) t = out < 0.0f ? 0.0f : out;
+    int y = 48 - (int)((1.0f - t) * 30.0f);
+    uint8_t a = (uint8_t)(t * 245.0f);
+    draw_idrive_3d_card(262, y, 500, 76, 18, 0xFF15213A, 0xFF0C1426, a, COL_BMW_SKY, 1);
+    draw_avatar(300.0f, y + 38.0f, 20.0f, toast_app, 16.0f);
+    text_clip_x1 = 744; text_fade_w = 30;
+    draw_text_sz_alpha(334, y + 8, toast_app, COL_BMW_GLOW, 12.0f, a);
+    draw_text_ex(FACE_BOLD, 334, y + 24, toast_title[0] ? toast_title : toast_app, COL_WHITE, 16.0f, a);
+    draw_text_sz_alpha(334, y + 46, toast_text, COL_TEXT_2, 13.0f, a);
+    text_clip_x1 = 1 << 30; text_fade_w = 0;
+}
+
+static int call_ringing(void) { return link_up() && link_shm->call_state == LINK_CALL_RINGING; }
+
+#define CALL_BTN_Y 410
+static void incoming_call_hits(void) {
+    if (hit_box(400 - 56, CALL_BTN_Y - 56, 112, 112)) link_cmd("hangup");
+    if (hit_box(624 - 56, CALL_BTN_Y - 56, 112, 112)) link_cmd("answer");
+}
+
+static void draw_incoming_call(void) {
+    char name[64], num[32];
+    LINK_TEXT(link_shm->call_name, name);
+    LINK_TEXT(link_shm->call_number, num);
+    fill_rect_alpha(0, 0, W, H, 0xFF05070F, 175);
+    draw_idrive_3d_card(262, 100, 500, 400, 26, 0xFF14213A, 0xFF0B1324, 242, COL_GREEN, 1);
+    draw_text_centered(512, 126, "INCOMING CALL", COL_GREEN, 15.0f);
+    float pulse = 0.5f + 0.5f * sinf(anim_phase * 5.0f);
+    draw_ring_arc(512.0f, 214.0f, 54.0f + 8.0f * pulse, 2.0f, 0, 360, COL_GREEN, (uint8_t)(160 * (1.0f - pulse)));
+    draw_avatar(512.0f, 214.0f, 46.0f, name[0] ? name : num, 34.0f);
+    text_clip_x1 = 740; text_fade_w = 20;
+    draw_text_b_centered(512, 280, name[0] ? name : "Unknown caller", COL_WHITE, 26.0f);
+    text_clip_x1 = 1 << 30; text_fade_w = 0;
+    if (num[0] && strcmp(num, name)) draw_text_centered(512, 318, num, COL_TEXT_3, 15.0f);
+
+    draw_circle_f(400.0f, (float)CALL_BTN_Y, 36.0f, COL_M_RED, 255);
+    ico_phone(400.0f, (float)CALL_BTN_Y, COL_WHITE, 255);
+    draw_text_centered(400, CALL_BTN_Y + 44, "Decline", COL_TEXT_2, 13.0f);
+    draw_circle_f(624.0f, (float)CALL_BTN_Y, 36.0f, 0xFF16A34A, 255);
+    ico_phone(624.0f, (float)CALL_BTN_Y, COL_WHITE, 255);
+    draw_text_centered(624, CALL_BTN_Y + 44, "Answer", COL_TEXT_2, 13.0f);
+}
+
 int main(void) {
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
     if (init_fb() < 0) return 1;
     init_inputs();
     init_font();
+    init_vignette();
+    bake_world_map();
     init_aa_ipc();
+    init_link_ipc();
+    init_mirror_ipc();
     openauto_available = (access("/mnt/openauto/usr/local/bin/autoapp", X_OK) == 0);
     write_brightness(225);
 
+    if (getenv("APACHEOS_VIEW")) current_view = atoi(getenv("APACHEOS_VIEW"));
+
     int aa_poll_div = 0;
     while (running) {
-        if (!aa_shm && (++aa_poll_div % 30) == 0) init_aa_ipc();
+        ++aa_poll_div;
+        if (!aa_shm && (aa_poll_div % 30) == 0) init_aa_ipc();
+        if (!link_shm && (aa_poll_div % 30) == 0) init_link_ipc();
+        if (!mir_shm && (aa_poll_div % 30) == 15) init_mirror_ipc();
         poll_inputs();
+        update_gestures();
+        frame_ms = mono_ms();
         anim_phase += 0.016f;
-        if (map_cruise) map_cam_y -= 0.6f;
-        if (media_playing) {
-            media_progress += 0.0008f;
-            if (media_progress > 1.0f) { media_progress = 0.0f; media_track = (media_track + 1) % 4; }
-        }
         if (lap_running) lap_ms += 16;
+
+        /* Overlays take their taps first so nothing underneath reacts */
+        link_frame();
+        int ringing = call_ringing();
+        if (ringing) {
+            incoming_call_hits();
+            touch_just_pressed = 0;
+            touch_released = 0;
+        } else if (toast_visible() && hit_box(262, 44, 500, 84)) {
+            current_view = VIEW_NOTIFS;
+            toast_until = 0;
+            touch_just_pressed = 0;
+            touch_released = 0;
+        }
 
 #ifdef __APPLE__
         int bat_pct = 86;
         int volt_uv = 4120000;
         int curr_ua = 420000;
-        int temp_d = 190;
+        int temp_d = 200;
         unsigned long total_mb = 906;
         unsigned long free_mb = 778;
         long uptime_s = (long)anim_phase;
@@ -1491,10 +3060,60 @@ int main(void) {
 #endif
 
         int aa_live = (aa_shm && aa_shm->magic == AA_SHM_MAGIC && aa_shm->active == 1);
-        render_idrive_x_map();
+        frame_aa_live = aa_live;
 
-        if (aa_live && aa_fullscreen) {
-            /* Fullscreen Android Auto with floating BMW return pill */
+        /* Live-map fast path: while nothing but the map changes on Home, redraw only the map area
+         * right of the cards for each new video frame; the full UI is rebuilt every 500 ms or on input. */
+        {
+            static uint64_t last_full_ms = 0;
+            static int last_full_live_home = 0;
+            static uint32_t drawn_seq = 0;
+            int live = !aa_live && !aa_fullscreen && mirror_live();
+            int quiet = !touch_down && !touch_just_pressed && !touch_up_event && !ringing && !toast_visible();
+            int mode = map_full ? 2 : (current_view == VIEW_HOME ? 1 : 0);
+            if (live) {
+                if (mirror_landscape()) map_send_layout();
+                else map_full = 0;
+            }
+            if (live && quiet && mode && last_full_live_home == mode && frame_ms - last_full_ms < 500) {
+                if (mir_shm->seq == drawn_seq) { usleep(4000); continue; }
+                drawn_seq = mir_shm->seq;
+                if (mode == 2) {
+                    render_mirror_clip(0, 0, W, H);
+                    render_map_full(1);
+                } else {
+                    render_mirror_clip(504, 44, W, 512);
+                    apply_vignette_clip(504, VIG_X1, 44, 512);
+                    draw_map_buttons(1);
+                    draw_nav_banner();
+                }
+                present_fb();
+                continue;
+            }
+            last_full_ms = frame_ms;
+            last_full_live_home = live ? mode : 0;
+            if (live) drawn_seq = mir_shm->seq;
+        }
+        {
+            static uint64_t car_full_ms = 0;
+            int on_car = current_view == VIEW_VEHICLE && car_gpu == 0 && car_bg_valid && !aa_fullscreen && !ringing && !toast_visible();
+            int in_stage = touch_x >= CAR_SX && touch_x < CAR_SX + CAR_SW && touch_y >= CAR_SY && touch_y < CAR_SY + CAR_SH;
+            int moving = car_dragging || car_vyaw != 0.0f || (touch_just_pressed && in_stage);
+            int tap_elsewhere = (touch_just_pressed || touch_up_event) && !in_stage && !car_dragging;
+            if (on_car && !tap_elsewhere && (moving || frame_ms - car_full_ms < 1000)) {
+                car_fast_frame();
+                usleep(moving ? 2000 : 16000);
+                continue;
+            }
+            car_full_ms = frame_ms;
+            if (current_view != VIEW_VEHICLE) car_bg_valid = 0;
+        }
+        render_map(aa_live);
+
+        if (map_full && !aa_live) {
+            render_map_full(mirror_live());
+        } else if (aa_live && aa_fullscreen) {
+            /* Fullscreen Android Auto with floating return pill */
             if (hit_box(884, 14, 126, 36)) {
                 aa_fullscreen = 0;
             } else {
@@ -1503,35 +3122,44 @@ int main(void) {
                 else if (!touch_down && prev_touch_down) aa_send_touch(1, touch_x, touch_y);
             }
             draw_frosted_card(884, 14, 126, 36, 18, 0xFF0A1D42, 0xFF06122B, 220, COL_BMW_SKY, 0);
-            draw_text_centered(947, 25, "BMW iDrive", COL_WHITE, 13.5f);
+            draw_text_b_centered(947, text_top_for_cy(32, 13.0f), "iDrive", COL_WHITE, 13.0f);
         } else {
-            draw_top_status(bat_pct, temp_d / 10.0f);
+            apply_vignette();
+            draw_status_bar(bat_pct, temp_d / 10.0f);
+            draw_link_status();
 
-            if (current_view == VIEW_HOME) render_home(bat_pct, free_mb, total_mb);
+            if (current_view == VIEW_HOME) render_home(aa_live);
             else if (current_view == VIEW_SPORT) render_sport(temp_d / 10.0f);
             else if (current_view == VIEW_MEDIA) render_media();
             else if (current_view == VIEW_APPS) render_apps();
             else if (current_view == VIEW_VEHICLE) render_vehicle(bat_pct, volt_uv / 1000, curr_ua / 1000, temp_d / 10.0f, uptime_s, free_mb, total_mb);
+            else if (current_view == VIEW_PHONE) render_phone();
+            else if (current_view == VIEW_NOTIFS) render_notifs();
             else render_system();
 
-            if (openauto_available) {
-                draw_frosted_card(748, 14, 124, 34, 17, 0xFF0A2A42, 0xFF071A2E, 225, COL_BMW_SKY, 0);
-                draw_text_centered(810, 24, "OPENAUTO", COL_BMW_GLOW, 13.0f);
-                if (hit_box(748, 14, 124, 34)) {
-                    FILE *f = fopen("/tmp/launch_openauto", "w");
-                    if (f) { fputs("1\n", f); fclose(f); }
-                    launch_openauto = 1;
-                    running = 0;
-                }
-            } else if (aa_live) {
-                draw_frosted_card(748, 14, 124, 34, 17, 0xFF0A2A42, 0xFF071A2E, 225, COL_BMW_SKY, 0);
-                draw_text_centered(810, 24, "AA FULL", COL_BMW_GLOW, 13.0f);
-                if (hit_box(748, 14, 124, 34)) aa_fullscreen = 1;
-            }
-
-            draw_bottom_dock();
+            draw_dock();
         }
+        if (ringing) draw_incoming_call();
+        else if (toast_visible()) draw_toast();
         present_fb();
+#ifdef __APPLE__
+        {
+            static int frame_no = 0;
+            const char *dump = getenv("APACHEOS_DUMP");
+            if (dump && ++frame_no == 3) {
+                FILE *df = fopen(dump, "wb");
+                if (df) {
+                    fprintf(df, "P6\n%d %d\n255\n", PW, PH);
+                    for (int i = 0; i < PW * PH; i++) {
+                        uint8_t px[3] = {(uint8_t)(backbuf[i] >> 16), (uint8_t)(backbuf[i] >> 8), (uint8_t)backbuf[i]};
+                        fwrite(px, 1, 3, df);
+                    }
+                    fclose(df);
+                }
+                running = 0;
+            }
+        }
+#endif
         usleep(16000);
     }
 

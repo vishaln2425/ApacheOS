@@ -21,7 +21,7 @@
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     if (!self.pixels) return;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = CGBitmapContextCreate(
         self.pixels, (size_t)self.fbW, (size_t)self.fbH, 8, (size_t)self.fbW * 4, cs,
         kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
@@ -29,6 +29,7 @@
         CGImageRef img = CGBitmapContextCreateImage(ctx);
         if (img) {
             CGContextRef nsctx = [[NSGraphicsContext currentContext] CGContext];
+            CGContextSetInterpolationQuality(nsctx, kCGInterpolationNone);
             CGContextDrawImage(nsctx, CGRectMake(0, 0, self.bounds.size.width, self.bounds.size.height), img);
             CGImageRelease(img);
         }
@@ -53,7 +54,7 @@ static NSWindow *g_win = nil;
 static PreviewView *g_view = nil;
 static uint32_t *g_pix = NULL;
 
-int mac_init_window(int w, int h, const char *title) {
+int mac_init_window(int w, int h, int pw, int ph, const char *title) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -67,10 +68,10 @@ int mac_init_window(int w, int h, const char *title) {
         [g_win setTitle:[NSString stringWithUTF8String:title]];
         [g_win center];
 
-        g_pix = (uint32_t *)calloc((size_t)(w * h), sizeof(uint32_t));
+        g_pix = (uint32_t *)calloc((size_t)(pw * ph), sizeof(uint32_t));
         g_view = [[PreviewView alloc] initWithFrame:rect];
-        g_view.fbW = w;
-        g_view.fbH = h;
+        g_view.fbW = pw;
+        g_view.fbH = ph;
         g_view.pixels = g_pix;
         [g_win setContentView:g_view];
         [g_win makeKeyAndOrderFront:nil];

@@ -21,6 +21,34 @@ mdev -s
 [ -e /dev/zero ] || mknod -m 666 /dev/zero c 1 5
 [ -e /dev/urandom ] || mknod -m 666 /dev/urandom c 1 9
 
+# 2b. PowerVR GE8100 GPU: stock vendor blobs from the untouched vendor partition (mmcblk0p28)
+GPU_READY=0
+i=0
+while [ ! -b /dev/mmcblk0p28 ] && [ "$i" -lt 15 ]; do
+    sleep 0.2
+    mdev -s
+    i=$((i + 1))
+done
+mkdir -p /mnt/vendor /vendor/lib /vendor/etc
+if mount -t ext4 -o ro /dev/mmcblk0p28 /mnt/vendor 2>/dev/null; then
+    if [ -f /mnt/vendor/lib/egl/libGLESv2_mtk.so ]; then
+        mount --bind /mnt/vendor/lib /vendor/lib
+        mount --bind /mnt/vendor/etc /vendor/etc
+        GPU_READY=1
+    else
+        umount /mnt/vendor 2>/dev/null
+    fi
+fi
+for n in dri/card0 dri/renderD128 pvr_sync ion sw_sync; do
+    [ -e "/dev/$n" ] && chmod 666 "/dev/$n"
+done
+if [ "$GPU_READY" -eq 1 ] && [ -e /dev/dri/renderD128 ] && [ -x /system/bin/linker ]; then
+    echo "ApacheOS: PowerVR vendor driver mounted" > /dev/kmsg 2>/dev/null || true
+    gpu-env /usr/bin/gpu-probe --frames 120 >/var/log/gpu-probe.log 2>&1 &
+else
+    echo "ApacheOS: GPU unavailable (vendor=$GPU_READY render=$([ -e /dev/dri/renderD128 ] && echo y || echo n))" > /var/log/gpu-probe.log
+fi
+
 # 3. Wake display and set backlight
 echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null || true
 echo 200 > /sys/class/leds/lcd-backlight/brightness 2>/dev/null || true
@@ -59,6 +87,12 @@ if command -v dropbear >/dev/null 2>&1; then
 fi
 telnetd -l /bin/sh -b 172.16.42.1:23 >/dev/null 2>&1 &
 
+# 5b. Wi-Fi hotspot "ApacheOS" on ap0 (192.168.50.1) + phone companion link daemon (TCP :5300)
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
+[ -x /sbin/apacheos-wifi.sh ] && /sbin/apacheos-wifi.sh >/var/log/apacheos-wifi.log 2>&1 &
+[ -x /usr/bin/apacheos-link ] && (while true; do /usr/bin/apacheos-link >>/var/log/apacheos-link.log 2>&1; sleep 1; done) &
+[ -x /usr/bin/aa_receiver ] && (while true; do /usr/bin/aa_receiver --mirror >>/var/log/mirror.log 2>&1; sleep 1; done) &
+
 # 6. Mount external OpenAuto + AASDK system partition (/dev/mmcblk0p29) if present
 OPENAUTO_READY=0
 i=0
@@ -68,9 +102,11 @@ while [ ! -b /dev/mmcblk0p29 ] && [ "$i" -lt 15 ]; do
 done
 if [ -b /dev/mmcblk0p29 ]; then
     mkdir -p /mnt/openauto
-    if mount -t ext4 -o rw,noatime /dev/mmcblk0p29 /mnt/openauto 2>/dev/null || \
-       mount -t ext4 -o ro /dev/mmcblk0p29 /mnt/openauto 2>/dev/null; then
-        if [ -x /mnt/openauto/usr/local/bin/autoapp ]; then
+    if mount -t ext4 -o ro /dev/mmcblk0p29 /mnt/openauto 2>/dev/null; then
+        if [ ! -x /mnt/openauto/usr/local/bin/autoapp ]; then
+            umount /mnt/openauto 2>/dev/null
+        else
+            mount -o remount,rw,noatime /mnt/openauto 2>/dev/null || true
             for d in dev dev/pts proc sys tmp run; do
                 mkdir -p "/mnt/openauto/$d"
                 mount --bind "/$d" "/mnt/openauto/$d" 2>/dev/null || true
