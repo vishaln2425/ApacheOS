@@ -38,6 +38,7 @@
 #include "font_roboto.h"
 #include "assets.h"
 #include "car3d.h"
+#include "icons_svg.h"
 
 #define W 1024
 #define H 600
@@ -88,6 +89,8 @@
 #define COL_AMBER        0xFFF59E0B
 #define COL_CYAN         0xFF0EA5E9
 #define COL_CARD_BORDER  0xFF263244
+#define COL_SEL          0xFF6CB2FF /* selected menu text / icon (iDrive light blue) */
+#define COL_MISSED       0xFFF0525F
 
 static volatile int running = 1;
 static int launch_openauto = 0;
@@ -325,7 +328,6 @@ static uint64_t media_pos_t0 = 0;
 /* Phone/notification UI state */
 static uint64_t frame_ms = 0;
 static int sel_contact = -1;
-static int contact_scroll = 0;
 static int notif_scroll = 0;
 static uint64_t notif_seen_ms = 0;
 static int notif_seen_init = 0;
@@ -339,19 +341,19 @@ static int lap_running = 0;
 static int lap_ms = 0;
 
 /* Font cache: Roboto Medium + Bold, 2x oversampled, gamma-corrected, kerned */
-enum { FACE_MED = 0, FACE_BOLD = 1 };
-static stbtt_fontinfo font_face[2];
+enum { FACE_MED = 0, FACE_BOLD = 1, FACE_LIGHT = 2 };
+static stbtt_fontinfo font_face[3];
 static int font_ready = 0;
 static uint8_t gamma_lut[256];
-#define NUM_FONT_SIZES 10
-static const float font_sizes[NUM_FONT_SIZES] = {11.0f, 12.0f, 13.0f, 15.0f, 16.0f, 18.0f, 22.0f, 26.0f, 34.0f, 60.0f};
+#define NUM_FONT_SIZES 12
+static const float font_sizes[NUM_FONT_SIZES] = {11.0f, 12.0f, 13.0f, 15.0f, 16.0f, 18.0f, 20.0f, 22.0f, 26.0f, 34.0f, 40.0f, 60.0f};
 typedef struct {
     uint8_t *bmp;
     int w, h, xoff, yoff;
     float advance;
 } CachedGlyph;
 #define GLYPH_PHASES 4
-static CachedGlyph glyph_cache[2][NUM_FONT_SIZES][96][GLYPH_PHASES];
+static CachedGlyph glyph_cache[3][NUM_FONT_SIZES][96][GLYPH_PHASES];
 
 /* Horizontal text clip with soft fade-out (used for truncated media titles) */
 static int text_clip_x1 = 1 << 30;
@@ -784,11 +786,12 @@ static void draw_aa_arc(int cx, int cy, int r_outer, int thickness,
     }
 }
 
-/* Font (Roboto Medium/Bold, 2x oversampled + gamma-corrected + kerning) */
+/* Font (Roboto Light/Medium/Bold, 2x oversampled + gamma-corrected + kerning) */
 static void init_font(void) {
     int ok_m = stbtt_InitFont(&font_face[FACE_MED], font_roboto_medium, stbtt_GetFontOffsetForIndex(font_roboto_medium, 0));
     int ok_b = stbtt_InitFont(&font_face[FACE_BOLD], font_roboto_bold, stbtt_GetFontOffsetForIndex(font_roboto_bold, 0));
-    font_ready = ok_m && ok_b;
+    int ok_l = stbtt_InitFont(&font_face[FACE_LIGHT], font_roboto_light, stbtt_GetFontOffsetForIndex(font_roboto_light, 0));
+    font_ready = ok_m && ok_b && ok_l;
     memset(glyph_cache, 0, sizeof(glyph_cache));
     for (int i = 0; i < 256; i++) {
         float t = (float)i / 255.0f;
@@ -1201,15 +1204,6 @@ static void ico_polyline(float cx, float cy, const float (*p)[2], int n, float t
     for (int i = 1; i < n - 1; i++) draw_circle_f(cx + p[i][0], cy + p[i][1], t * 0.5f, col, a);
 }
 
-static void ico_car_side(float cx, float cy, uint32_t col, uint8_t a) {
-    static const float body[][2] = {{-6.5f, 4}, {-10.5f, 4}, {-10.5f, 0}, {-7, -1.5f}, {-4, -6}, {4, -6},
-                                     {7.5f, -1.5f}, {10.5f, -0.5f}, {10.5f, 4}, {6.5f, 4}};
-    ico_polyline(cx, cy, body, 10, ICO_STROKE, col, a);
-    draw_line_f(cx - 1.8f, cy + 4, cx + 1.8f, cy + 4, ICO_STROKE, col, a);
-    draw_ring_arc(cx - 4.2f, cy + 4, 2.4f, ICO_STROKE, 0, 360, col, a);
-    draw_ring_arc(cx + 4.2f, cy + 4, 2.4f, ICO_STROKE, 0, 360, col, a);
-}
-
 static void ico_car_front(float cx, float cy, uint32_t col, uint8_t a) {
     static const float roof[][2] = {{-7, -1}, {-5, -6.5f}, {5, -6.5f}, {7, -1}};
     ico_polyline(cx, cy, roof, 4, ICO_STROKE, col, a);
@@ -1249,13 +1243,6 @@ static void ico_seat_heat(float cx, float cy, uint32_t col, uint8_t a) {
     ico_wave(cx + 9.5f, cy - 9, 9, col, a);
 }
 
-static void ico_seat_vent(float cx, float cy, uint32_t col, uint8_t a) {
-    ico_seat(cx + 2, cy, 0.9f, col, a);
-    draw_line_f(cx - 10, cy - 6, cx - 5, cy - 6, 1.6f, col, a);
-    draw_line_f(cx - 10, cy - 2, cx - 5, cy - 2, 1.6f, col, a);
-    draw_line_f(cx - 10, cy + 2, cx - 6, cy + 2, 1.6f, col, a);
-}
-
 static void ico_music(float cx, float cy, uint32_t col, uint8_t a) {
     cx -= 1.5f;
     draw_circle_f(cx - 5, cy + 6, 3.4f, col, a);
@@ -1283,18 +1270,6 @@ static void ico_apps(float cx, float cy, uint32_t col, uint8_t a) {
     for (int gy = 0; gy < 2; gy++)
         for (int gx = 0; gx < 2; gx++)
             fill_rounded_pill((int)(cx - 9 + gx * 10.5f), (int)(cy - 9 + gy * 10.5f), 8, 8, 2, col, a);
-}
-
-static void ico_fan(float cx, float cy, uint32_t col, uint8_t a) {
-    /* Three teardrop blades pointing into the hub */
-    for (int i = 0; i < 3; i++) {
-        float b = i * 2.0944f - 1.5708f;
-        float bx = cx + cosf(b) * 6.0f, by = cy + sinf(b) * 6.0f;
-        float px = -sinf(b) * 3.7f, py = cosf(b) * 3.7f;
-        draw_circle_f(bx, by, 3.9f, col, a);
-        fill_tri_aa(cx, cy, bx + px, by + py, bx - px, by - py, col, a);
-    }
-    draw_circle_f(cx, cy, 1.8f, COL_DOCK_TOP, 255);
 }
 
 static void ico_wifi(float cx, float cy, uint32_t col, uint8_t a) {
@@ -1360,12 +1335,6 @@ static void ico_target(float cx, float cy, uint32_t col, uint8_t a) {
 static void ico_suggest(float cx, float cy, uint32_t col, uint8_t a) {
     fill_tri_aa(cx - 7, cy, cx - 1, cy - 5.5f, cx - 1, cy + 5.5f, col, a);
     fill_rounded_pill((int)(cx - 2), (int)(cy - 2.5f), 9, 5, 1, col, a);
-}
-
-static void ico_minus(float cx, float cy, uint32_t col) { draw_line_f(cx - 6, cy, cx + 6, cy, 2.2f, col, 255); }
-static void ico_plus(float cx, float cy, uint32_t col) {
-    draw_line_f(cx - 6, cy, cx + 6, cy, 2.2f, col, 255);
-    draw_line_f(cx, cy - 6, cx, cy + 6, 2.2f, col, 255);
 }
 
 static void draw_degree(float x, float y, float r, uint32_t col) { draw_ring_arc(x, y, r, 1.6f, 0, 360, col, 255); }
@@ -1783,25 +1752,116 @@ static void draw_status_bar(int bat_pct, float temp_c) {
     draw_text_ex(FACE_MED, 1006 - measure_text_ex(FACE_MED, s, 15.0f), text_top_for_cy(cy, 15.0f), s, COL_WHITE, 15.0f, 255);
 }
 
-static void draw_climate_group(int x_minus, float temp, int right_side, float *target) {
-    const int cy = 548;
-    ico_minus((float)x_minus, (float)cy, COL_WHITE);
+/* ---- Icons rasterised from SVG (tools/icons) ---- */
+static void draw_icon(int id, float cx, float cy, uint32_t col, uint8_t alpha) {
+    if (id < 0 || id >= ICON_COUNT) return;
+    int px = icon_tab[id].px;
+    const uint8_t *m = icon_tab[id].a;
+    int x0 = (int)lroundf((cx - px * 0.5f) * SS), y0 = (int)lroundf((cy - px * 0.5f) * SS);
+    for (int y = 0; y < px * SS; y++) {
+        const uint8_t *row = &m[(y / SS) * px];
+        for (int x = 0; x < px * SS; x++) {
+            uint32_t a = row[x / SS];
+            if (a) blend_px(x0 + x, y0 + y, col, (uint8_t)((a * alpha + 127) / 255));
+        }
+    }
+}
+
+/* Liquid glass: frosted backdrop, smoked black-blue body, curved sheen, lit rim and top highlight. */
+static void liquid_glass(int x, int y, int w, int h, int r, int active) {
+    blur_backdrop_rounded(x, y, w, h, r);
+    fill_rounded_grad(x, y, w, h, r, active ? 0xFF1F4A9A : 0xFF18213A, active ? 0xFF0E2556 : 0xFF080C16, active ? 215 : 190);
+    for (int k = 0; k < 5; k++) {
+        int hh = h * 48 / 100 - k * 3;
+        if (hh <= 2) break;
+        fill_rounded_pill(x + 1, y + 1, w - 2, hh, r - 1 > 0 ? r - 1 : 0, COL_WHITE, 5);
+    }
+    stroke_rounded(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, r - 0.5f, 1.0f, active ? COL_SEL : COL_WHITE, active ? 170 : 34);
+    if (w - 2 * r > 0) fill_rect_alpha(x + r, y + 1, w - 2 * r, 1, COL_WHITE, active ? 90 : 64);
+}
+
+/* Full-screen backdrop for Media / Telephone: deep black-blue with a soft glow; on Media the glow
+ * is tinted from the album art (4x4 colour grid, bilinear), like iDrive's blurred cover background. */
+static uint32_t view_bg[PW * PH];
+static uint32_t view_bg_key = 0;
+
+static void build_view_bg(int media) {
+    uint32_t key = media ? (0x80000000u | (link_up() ? link_shm->art_seq * 2u + 1u : 2u)) : 1u;
+    if (key == view_bg_key) return;
+    view_bg_key = key;
+    float grid[4][4][3];
+    int have = 0;
+    if (media && link_up() && link_shm->art_w >= 16 && link_shm->art_h >= 16) {
+        int aw = (int)link_shm->art_w, ah = (int)link_shm->art_h;
+        for (int gy = 0; gy < 4; gy++) {
+            for (int gx = 0; gx < 4; gx++) {
+                float sr = 0, sg = 0, sb = 0;
+                int n = 0;
+                for (int y = gy * ah / 4; y < (gy + 1) * ah / 4; y += 2) {
+                    for (int x = gx * aw / 4; x < (gx + 1) * aw / 4; x += 2) {
+                        uint32_t c = link_shm->art[y * aw + x];
+                        sr += (c >> 16) & 255; sg += (c >> 8) & 255; sb += c & 255; n++;
+                    }
+                }
+                float r = sr / n, g = sg / n, b = sb / n, l = 0.3f * r + 0.59f * g + 0.11f * b;
+                grid[gy][gx][0] = l + (r - l) * 1.35f;
+                grid[gy][gx][1] = l + (g - l) * 1.35f;
+                grid[gy][gx][2] = l + (b - l) * 1.35f;
+            }
+        }
+        have = 1;
+    }
+    for (int y = 0; y < PH; y++) {
+        float fy = (float)y / (float)(PH - 1);
+        uint32_t base = lerp_col(0xFF04060B, 0xFF0A0F1D, fy);
+        for (int x = 0; x < PW; x++) {
+            float fx = (float)x / (float)(PW - 1);
+            uint32_t c = base;
+            if (have) {
+                float gx = fx * 3.0f, gy = fy * 3.0f;
+                int ix = (int)gx, iy = (int)gy;
+                if (ix > 2) ix = 2;
+                if (iy > 2) iy = 2;
+                float tx = gx - ix, ty = gy - iy, rgb[3];
+                for (int k = 0; k < 3; k++) {
+                    float a = grid[iy][ix][k] + (grid[iy][ix + 1][k] - grid[iy][ix][k]) * tx;
+                    float b = grid[iy + 1][ix][k] + (grid[iy + 1][ix + 1][k] - grid[iy + 1][ix][k]) * tx;
+                    rgb[k] = (a + (b - a) * ty) * 0.42f;
+                    if (rgb[k] < 0) rgb[k] = 0;
+                    if (rgb[k] > 255) rgb[k] = 255;
+                }
+                uint32_t tint = 0xFF000000u | ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2];
+                c = mix_px(base, tint, (uint32_t)(255.0f * (0.30f + 0.55f * fx)));
+            } else {
+                float dx = (fx - 0.62f) * 1.7f, dy = fy - 0.42f, d = sqrtf(dx * dx + dy * dy);
+                float g = 1.0f - d / 0.8f;
+                if (g > 0) c = mix_px(c, 0xFF1B3570, (uint32_t)(g * g * 150.0f));
+            }
+            float e = fminf(fminf(fx, 1.0f - fx) * 3.0f, fminf(fy, 1.0f - fy) * 4.0f);
+            if (e < 1.0f) c = mix_px(c, 0xFF000000, (uint32_t)((1.0f - e) * 110.0f));
+            view_bg[y * PW + x] = dither_px(x, y, c);
+        }
+    }
+}
+
+static void draw_climate_group(int x0, float temp, int right_side, float *target) {
+    const int cy = 552;
+    draw_line_f(x0 + 8, cy, x0 + 18, cy, 1.6f, COL_WHITE, 220);
     char t[16];
     snprintf(t, sizeof(t), "%.1f", temp);
-    int tw = measure_text_ex(FACE_MED, t, 26.0f);
-    int tcx = x_minus + 60;
-    draw_text_ex(FACE_MED, tcx - tw / 2, text_top_for_cy(cy, 26.0f), t, COL_WHITE, 26.0f, 255);
-    draw_degree(tcx + tw / 2 + 4.5f, cy - 8.0f, 2.6f, COL_WHITE);
-    if (right_side) ico_seat((float)(x_minus + 106), (float)cy + 1, 0.9f, COL_WHITE, 235);
-    else ico_seat_vent((float)(x_minus + 108), (float)cy + 1, COL_WHITE, 235);
-    ico_plus((float)(x_minus + 152), (float)cy, COL_WHITE);
-
-    fill_rounded_pill(x_minus - 12, 568, 66, 3, 1, COL_CLIM_BLUE, 255);
-    fill_rounded_pill(x_minus + 72, 568, 92, 3, 1, COL_CLIM_RED, 255);
-    draw_text_centered(x_minus + 74, 574, "AUTO OFF", COL_TEXT_3, 12.0f);
-
-    if (hit_box(x_minus - 22, 518, 46, 78)) { *target -= 0.5f; if (*target < 16.0f) *target = 16.0f; }
-    if (hit_box(x_minus + 128, 518, 46, 78)) { *target += 0.5f; if (*target > 28.0f) *target = 28.0f; }
+    int tw = measure_text_ex(FACE_LIGHT, t, 26.0f);
+    int tcx = x0 + 70;
+    draw_text_ex(FACE_LIGHT, tcx - tw / 2, text_top_for_cy(cy, 26.0f), t, COL_WHITE, 26.0f, 255);
+    draw_degree(tcx + tw / 2 + 4.5f, cy - 8.0f, 2.4f, COL_WHITE);
+    if (right_side) ico_seat((float)(x0 + 128), (float)cy + 1, 0.9f, COL_WHITE, 235);
+    else ico_seat_heat((float)(x0 + 128), (float)cy, COL_WHITE, 235);
+    draw_line_f(x0 + 158, cy, x0 + 168, cy, 1.6f, COL_WHITE, 220);
+    draw_line_f(x0 + 163, cy - 5, x0 + 163, cy + 5, 1.6f, COL_WHITE, 220);
+    /* Blue (cool) under the set-point, red (warm) under the seat, as on iDrive */
+    fill_rounded_pill(x0 + 4, 570, 84, 3, 1, COL_CLIM_BLUE, 255);
+    fill_rounded_pill(x0 + 92, 570, 80, 3, 1, COL_CLIM_RED, 255);
+    if (hit_box(x0 - 8, 518, 44, 78)) { *target -= 0.5f; if (*target < 16.0f) *target = 16.0f; }
+    if (hit_box(x0 + 140, 518, 44, 78)) { *target += 0.5f; if (*target > 28.0f) *target = 28.0f; }
 }
 
 static void request_projection(int aa_live) {
@@ -1816,36 +1876,46 @@ static void request_projection(int aa_live) {
 }
 
 static void draw_dock(void) {
+    /* Black glass floor with a blue rim, then the control strip */
     for (int y = 512 * SS; y < PH; y++) {
-        uint32_t c = lerp_col(COL_DOCK_TOP, COL_DOCK_BOT, (float)(y - 512 * SS) / (PH - 512 * SS));
+        uint32_t c = lerp_col(0xFF05070D, 0xFF02030A, (float)(y - 512 * SS) / (PH - 512 * SS));
         uint32_t *row = &backbuf[y * PW];
         for (int x = 0; x < PW; x++) row[x] = dither_px(x, y, c);
     }
-    fill_rect_alpha(0, 512, W, 1, COL_WHITE, 22);
+    fill_rect_alpha(0, 512, W, 1, COL_SEL, 46);
+    for (int k = 1; k < 10; k++) fill_rect_alpha(0, 512 + k, W, 1, COL_BMW_GLOW, (uint8_t)(18 - k * 2 > 0 ? 18 - k * 2 : 0));
+    fill_rounded_grad(56, 522, 912, 64, 22, 0xFF121A30, 0xFF070A14, 200);
+    for (int k = 0; k < 4; k++) fill_rounded_pill(57, 523, 910, 28 - k * 6, 21, COL_WHITE, 4);
+    stroke_rounded(56.5f, 522.5f, 911.0f, 63.0f, 21.5f, 1.0f, COL_WHITE, 26);
+    fill_rect_alpha(78, 523, 868, 1, COL_WHITE, 50);
 
-    ico_seat_heat(34, 549, COL_WHITE, 235);
-    draw_climate_group(86, climate_left, 0, &climate_left);
+    ico_seat((float)26, 552.0f, 0.9f, COL_WHITE, 225);
+    draw_climate_group(70, climate_left, 0, &climate_left);
 
-    const int targets[7] = {VIEW_MEDIA, VIEW_HOME, VIEW_PHONE, VIEW_APPS, VIEW_SYSTEM, VIEW_SPORT, VIEW_VEHICLE};
     const int cy = 552;
     for (int i = 0; i < 7; i++) {
-        int cx = 304 + i * 66;
-        int active = targets[i] >= 0 && current_view == targets[i];
-        uint8_t a = active ? 255 : 205;
+        int cx = 316 + i * 66, target, icon = -1;
         switch (i) {
-            case 0: ico_music((float)cx, (float)cy, COL_WHITE, a); break;
-            case 1: ico_nav_arrow((float)cx, (float)cy, 10.0f, -0.785f, COL_WHITE, a); break;
-            case 2: ico_phone((float)cx, (float)cy, COL_WHITE, a); break;
-            case 3: ico_apps((float)cx, (float)cy, COL_WHITE, a); break;
-            case 4: ico_fan((float)cx, (float)cy, COL_WHITE, a); break;
-            case 5: ico_car_side((float)cx, (float)cy, COL_WHITE, a); break;
-            default: ico_car_front((float)cx, (float)cy, COL_WHITE, a); break;
+            case 0: target = VIEW_MEDIA; icon = ICON_DOCK_MUSIC; break;
+            case 1: target = VIEW_HOME; icon = ICON_DOCK_NAV; break;
+            case 2: target = VIEW_PHONE; icon = ICON_DOCK_PHONE; break;
+            case 3: target = current_view == VIEW_HOME ? VIEW_APPS : VIEW_HOME;
+                    icon = current_view == VIEW_HOME ? ICON_DOCK_APPS : ICON_DOCK_HOME; break;
+            case 4: target = VIEW_SYSTEM; icon = ICON_DOCK_FAN; break;
+            case 5: target = VIEW_VEHICLE; icon = ICON_DOCK_CAR; break;
+            default: target = VIEW_SPORT; break;
         }
-        if (hit_box(cx - 30, 516, 60, 84)) current_view = targets[i];
+        int active = current_view == target && i != 1 && i != 3;
+        uint32_t col = active ? COL_SEL : COL_WHITE;
+        if (icon >= 0) draw_icon(icon, (float)cx, (float)cy, col, 240);
+        else for (int b = 0; b < 3; b++) fill_rounded_pill(cx - 14 + b * 10, cy - 3, 8, 7, 2, col, 235);
+        if (hit_box(cx - 30, 516, 60, 84)) {
+            current_view = target;
+            if (i == 1) map_full = 0;
+        }
     }
 
-    draw_climate_group(778, climate_right, 1, &climate_right);
-    ico_seat(992, 549, 1.0f, COL_WHITE, 235);
+    draw_climate_group(782, climate_right, 1, &climate_right);
 }
 
 /* Suggestion app tile (rounded gradient square + white glyph) */
@@ -2751,46 +2821,112 @@ static void render_sport(float temp_c) {
 }
 
 /* MEDIA VIEW */
-static void render_media(void) {
-    draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
-    int has_media = link_up() && media_title[0];
-    char hdr[80];
-    snprintf(hdr, sizeof(hdr), "CONNECTED MEDIA%s%s", has_media ? "  |  " : "", has_media ? media_app : "");
-    draw_text_sz(68, 74, hdr, COL_SILVER, 15.0f);
-    draw_argb_sprite_n(88, 138, 84, 84, 2, asset_album_84);
-    text_clip_x1 = 940; text_fade_w = 40;
-    draw_text_sz(304, 140, has_media ? media_title : "Nothing playing", COL_WHITE, 34.0f);
-    draw_text_sz(304, 188, has_media ? media_artist : (link_up() ? "Start music on your phone" : "Phone not connected"),
-                 COL_SILVER, 18.0f);
-    text_clip_x1 = 1 << 30; text_fade_w = 0;
-    for (int b = 0; b < 24; b++) {
-        int bh = media_playing ? (12 + (int)(58.0f * fabsf(sinf(anim_phase * 3.4f + b * 0.55f)))) : 10;
-        fill_rounded_pill(304 + b * 25, 306 - bh, 13, bh, 4, b > 18 ? COL_M_RED : COL_BMW_SKY, 230);
-    }
-    uint32_t pos = media_pos_base + (media_playing ? (uint32_t)(frame_ms - media_pos_t0) : 0);
-    if (media_dur && pos > media_dur) pos = media_dur;
-    float prog = media_dur ? (float)pos / (float)media_dur : 0.0f;
-    fill_rounded_pill(304, 334, 596, 6, 3, 0xFF1D2940, 220);
-    if (prog > 0.0f) fill_rounded_pill(304, 334, 6 + (int)(590 * prog), 6, 3, COL_BMW_SKY, 245);
-    if (media_dur) {
-        char tl[32], tr[32];
-        snprintf(tl, sizeof(tl), "%u:%02u", pos / 60000, (pos / 1000) % 60);
-        snprintf(tr, sizeof(tr), "%u:%02u", media_dur / 60000, (media_dur / 1000) % 60);
-        draw_text_sz(304, 346, tl, COL_TEXT_3, 12.0f);
-        draw_text_sz(900 - measure_text_w(tr, 12.0f), 346, tr, COL_TEXT_3, 12.0f);
-    }
-    draw_frosted_card(304, 376, 178, 60, 16, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
-    draw_text_centered(393, 397, "PREV", COL_WHITE, 18.0f);
-    if (has_media && hit_box(304, 376, 178, 60)) link_cmd("media prev");
-    draw_frosted_card(506, 376, 192, 60, 16, 0xFF162C4E, 0xFF0E1D36, 225, COL_BMW_SKY, 1);
-    draw_text_centered(602, 397, media_playing ? "PAUSE" : "PLAY", COL_WHITE, 18.0f);
-    if (has_media && hit_box(506, 376, 192, 60)) link_cmd("media toggle");
-    draw_frosted_card(722, 376, 178, 60, 16, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
-    draw_text_centered(811, 397, "NEXT", COL_WHITE, 18.0f);
-    if (has_media && hit_box(722, 376, 178, 60)) link_cmd("media next");
+static void fmt_mss(uint32_t ms, char *out, size_t n) {
+    uint32_t sec = ms / 1000;
+    if (sec >= 3600) snprintf(out, n, "%u:%02u:%02u", sec / 3600, (sec / 60) % 60, sec % 60);
+    else snprintf(out, n, "%u:%02u", sec / 60, sec % 60);
 }
 
-/* APPS LAUNCHER OVERLAY */
+/* Album art (or a placeholder) at x,y size sz with rounded corners, drop shadow and a glass sheen. */
+static void draw_album_art(int x, int y, int sz) {
+    for (int k = 0; k < 8; k++)
+        fill_rounded_pill(x - 6 + k, y + 2 + k * 2, sz + 12 - 2 * k, sz + 8 - 2 * k, 14, 0xFF000000, 10);
+    int aw = link_up() ? (int)link_shm->art_w : 0, ah = link_up() ? (int)link_shm->art_h : 0;
+    const float r = 8.0f * SS;
+    int X = x * SS, Y = y * SS, S = sz * SS;
+    for (int yy = 0; yy < S; yy++) {
+        for (int xx = 0; xx < S; xx++) {
+            float qx = fabsf(xx + 0.5f - S * 0.5f) - (S * 0.5f - r), qy = fabsf(yy + 0.5f - S * 0.5f) - (S * 0.5f - r);
+            float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+            float d = sqrtf(ox * ox + oy * oy) - r;
+            if (d > 0.5f) continue;
+            uint32_t c;
+            if (aw > 0) {
+                c = 0xFF000000u | link_shm->art[(yy * ah / S) * aw + xx * aw / S];
+            } else {
+                c = lerp_col(0xFF2B4C9E, 0xFF0D1A3E, (float)(xx + yy) / (2.0f * S));
+            }
+            blend_px(X + xx, Y + yy, c, d > -0.5f ? (uint8_t)(255 * (0.5f - d)) : 255);
+        }
+    }
+    if (aw <= 0) draw_icon(ICON_DOCK_MUSIC, x + sz * 0.5f, y + sz * 0.5f, COL_WHITE, 160);
+    for (int k = 0; k < 5; k++) fill_rounded_pill(x + 1, y + 1, sz - 2, sz * 40 / 100 - k * 4, 7, COL_WHITE, 4);
+    stroke_rounded(x + 0.5f, y + 0.5f, sz - 1.0f, sz - 1.0f, 7.5f, 1.0f, COL_WHITE, 40);
+}
+
+static void draw_skip15(int icon, float cx, float cy) {
+    draw_icon(icon, cx, cy, COL_WHITE, 235);
+    draw_text_b_centered((int)cx, text_top_for_cy((int)cy + 1, 11.0f), "15", COL_WHITE, 11.0f);
+}
+
+/* Media: iDrive "now playing" - big light title, progress, transport row, cover art on the right */
+static void render_media(void) {
+    int has = link_up() && media_title[0];
+    draw_icon(ICON_BACK, 66, 96, COL_WHITE, 235);
+    if (hit_box(34, 64, 64, 64)) current_view = VIEW_HOME;
+    draw_icon(ICON_SETTINGS, 962, 96, COL_WHITE, 215);
+    if (hit_box(932, 66, 60, 60)) current_view = VIEW_SYSTEM;
+    ico_car_top(40, 300, COL_WHITE, 200);
+
+    char album[96];
+    album[0] = 0;
+    if (has) LINK_TEXT(link_shm->media_album, album);
+    const int lx = 124, rx = 606;
+    text_clip_x1 = rx; text_fade_w = 56;
+    draw_text_ex(FACE_LIGHT, lx, 112, has ? media_title : "Nothing playing", COL_WHITE, 40.0f, 255);
+    text_clip_x1 = rx; text_fade_w = 40;
+    draw_text_ex(FACE_LIGHT, lx, 168, has ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"),
+                 COL_TEXT_2, 20.0f, 255);
+    if (album[0]) draw_text_sz(lx, 216, album, COL_TEXT_3, 13.0f);
+    text_clip_x1 = 1 << 30; text_fade_w = 0;
+
+    /* Progress */
+    uint32_t pos = media_pos_base + (media_playing ? (uint32_t)(frame_ms - media_pos_t0) : 0);
+    if (media_dur && pos > media_dur) pos = media_dur;
+    float f = (has && media_dur) ? (float)pos / (float)media_dur : 0.0f;
+    char t0[16], t1[18];
+    fmt_mss(has ? pos : 0, t0, sizeof(t0));
+    t1[0] = '-';
+    fmt_mss(has && media_dur > pos ? media_dur - pos : 0, t1 + 1, sizeof(t1) - 1);
+    draw_text_sz(lx, 258, t0, COL_TEXT_2, 13.0f);
+    draw_text_sz(rx - measure_text_w(t1, 13.0f), 258, t1, COL_TEXT_2, 13.0f);
+    const int py = 288, pw = rx - lx;
+    fill_rounded_pill(lx, py - 1, pw, 3, 1, COL_WHITE, 52);
+    if (f > 0.0f) fill_rounded_pill(lx, py - 1, (int)(pw * f), 3, 1, COL_WHITE, 235);
+    draw_circle_f(lx + pw * f, (float)py + 0.5f, 6.0f, COL_WHITE, 255);
+    if (has && media_dur && tap_box(lx - 8, py - 22, pw + 16, 44)) {
+        float nf = (float)(press_x0 - lx) / (float)pw;
+        if (nf < 0) nf = 0;
+        if (nf > 1) nf = 1;
+        link_cmd("media seek %d", (int)(nf * media_dur) - (int)pos);
+    }
+
+    /* Transport row under the progress bar */
+    const int cy = 344;
+    uint8_t ca = has ? 235 : 110;
+    draw_icon(ICON_ADD, 266, cy, COL_WHITE, ca);
+    draw_skip15(ICON_REWIND, 332, cy);
+    draw_icon(media_playing ? ICON_PAUSE : ICON_PLAY, 400, cy, COL_WHITE, ca);
+    draw_skip15(ICON_FORWARD, 468, cy);
+    if (has && tap_box(240, cy - 26, 52, 52)) link_cmd("media like");
+    if (has && tap_box(306, cy - 26, 52, 52)) link_cmd("media seek -15000");
+    if (has && tap_box(370, cy - 30, 60, 60)) link_cmd("media toggle");
+    if (has && tap_box(442, cy - 26, 52, 52)) link_cmd("media seek 15000");
+
+    /* Cover art with previous / speed / next beneath it */
+    draw_album_art(664, 104, 200);
+    draw_icon(ICON_PREV, 704, cy, COL_WHITE, ca);
+    char sp[8];
+    int spd = link_up() && link_shm->media_speed_x100 > 0 ? link_shm->media_speed_x100 : 100;
+    if (spd % 100 == 0) snprintf(sp, sizeof(sp), "%dx", spd / 100);
+    else snprintf(sp, sizeof(sp), "%d.%dx", spd / 100, (spd % 100) / 10);
+    draw_text_ex(FACE_MED, 764 - measure_text_ex(FACE_MED, sp, 15.0f) / 2, text_top_for_cy(cy, 15.0f), sp, COL_WHITE, 15.0f, ca);
+    draw_icon(ICON_NEXT, 824, cy, COL_WHITE, ca);
+    if (has && tap_box(678, cy - 26, 52, 52)) link_cmd("media prev");
+    if (has && tap_box(740, cy - 26, 48, 52)) link_cmd("media speed");
+    if (has && tap_box(798, cy - 26, 52, 52)) link_cmd("media next");
+}
+
 static void render_apps(void) {
     draw_idrive_3d_card(64, 54, 896, 444, 22, 0xFF0D131D, 0xFF080B12, 232, COL_CARD_BORDER, 0);
     draw_text_sz(100, 78, "APPLICATIONS", COL_SILVER, 18.0f);
@@ -3127,6 +3263,14 @@ static void draw_link_status(void) {
     char dev[48], s[96];
     int up = link_up();
     int x = 54;
+    /* Full-screen apps show their name top-left instead of the phone/notification pills */
+    if (current_view == VIEW_MEDIA || current_view == VIEW_PHONE) {
+        const char *title = current_view == VIEW_PHONE ? "Telephone" : (up && media_app[0] ? media_app : "Media");
+        draw_text_ex(FACE_MED, 96, text_top_for_cy(21, 16.0f), title, COL_WHITE, 16.0f, 245);
+        if (current_view == VIEW_MEDIA && up && media_title[0])
+            draw_circle_f(96 + measure_text_ex(FACE_MED, title, 16.0f) + 14.0f, 21.0f, 4.5f, media_playing ? 0xFF3DDC84 : COL_MUTED, 255);
+        goto call_pill;
+    }
     if (up) {
         LINK_TEXT(link_shm->device, dev);
         if (link_shm->battery_pct >= 0) snprintf(s, sizeof(s), "%s  %d%%", dev, link_shm->battery_pct);
@@ -3153,6 +3297,7 @@ static void draw_link_status(void) {
     }
     if (hit_box(x, 4, bw, 34)) current_view = VIEW_NOTIFS;
 
+call_pill:
     if (up && (link_shm->call_state == LINK_CALL_ACTIVE || link_shm->call_state == LINK_CALL_DIALING)) {
         char name[64], d[16];
         LINK_TEXT(link_shm->call_name, name);
@@ -3173,95 +3318,177 @@ static void draw_not_linked(int cx, int cy) {
     draw_text_centered(cx, cy + 6, "Join the ApacheOS Wi-Fi and open ApacheOS Link", COL_TEXT_3, 15.0f);
 }
 
+/* Telephone: iDrive layout - phone + menu on the left, the selected list on the right */
+enum { TAB_CALLS, TAB_FAVS, TAB_CONTACTS, TAB_DIAL };
+static int phone_tab = TAB_CALLS, calls_missed_only = 0;
+static float phone_scroll[4];
+static char dial_buf[32];
+
+static void draw_phone_glyph(int x, int y) {
+    for (int k = 0; k < 6; k++) fill_rounded_pill(x - 3 + k, y + 3 + k, 50 - 2 * k, 86 - 2 * k, 12, 0xFF000000, 12);
+    fill_rounded_grad(x, y, 44, 82, 9, 0xFF6F93E8, 0xFF1A2C63, 255);
+    fill_rounded_grad(x + 3, y + 3, 38, 76, 7, 0xFF4F78D4, 0xFF0E1B42, 255);
+    for (int k = 0; k < 4; k++) fill_rounded_pill(x + 4, y + 4, 36, 30 - k * 6, 6, COL_WHITE, 9);
+    stroke_rounded(x + 0.5f, y + 0.5f, 43.0f, 81.0f, 8.5f, 1.0f, COL_WHITE, 70);
+}
+
+/* One list row: icon or avatar, two lines of text, optional right-hand detail. Returns 1 on tap. */
+static int phone_row(int y, int icon, uint32_t icol, const char *avatar, const char *l1, const char *l2, const char *right,
+                     int card) {
+    if (icon >= 0) draw_icon(icon, 432, y + 22, icol, 235);
+    else if (avatar) draw_avatar(434.0f, y + 26.0f, 17.0f, avatar, 14.0f);
+    text_clip_x1 = right ? 780 : 900; text_fade_w = 28;
+    draw_text_ex(FACE_LIGHT, 462, y + 6, l1, COL_WHITE, 20.0f, 255);
+    if (l2 && l2[0]) draw_text_sz(462, y + 32, l2, COL_TEXT_3, 13.0f);
+    text_clip_x1 = 1 << 30; text_fade_w = 0;
+    if (right) draw_text_sz((card ? 918 : 966) - measure_text_w(right, 13.0f), y + 10, right, COL_TEXT_2, 13.0f);
+    if (card) {
+        liquid_glass(934, y + 6, 40, 40, 10, 0);
+        draw_icon(ICON_CARD, 954, y + 26, COL_WHITE, 220);
+    }
+    return 0;
+}
+
+static void phone_list_scroll(int tab, int n, int rh, int y0, int y1) {
+    float mx = (float)(n * rh - (y1 - y0));
+    if (mx < 0) mx = 0;
+    if (touch_down && prev_touch_down && press_moved && press_x0 >= 400 && press_y0 >= y0 && press_y0 < y1)
+        phone_scroll[tab] -= (float)(touch_y - prev_touch_y);
+    if (phone_scroll[tab] < 0) phone_scroll[tab] = 0;
+    if (phone_scroll[tab] > mx) phone_scroll[tab] = mx;
+}
+
+static int phone_row_tap(int y, int y0, int y1, int x1) {
+    return press_y0 >= y0 && press_y0 < y1 && tap_box(400, y, x1 - 400, 56);
+}
+
 static void render_phone(void) {
-    draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
-    if (!link_up()) { draw_text_sz(68, 74, "PHONE", COL_SILVER, 15.0f); draw_not_linked(512, 280); return; }
+    draw_icon(ICON_BACK, 66, 96, COL_WHITE, 235);
+    if (hit_box(34, 64, 64, 64)) current_view = VIEW_HOME;
+    draw_icon(ICON_SETTINGS, 962, 96, COL_WHITE, 215);
+    if (hit_box(932, 66, 60, 60)) current_view = VIEW_SYSTEM;
+    ico_car_top(40, 300, COL_WHITE, 200);
 
-    const int lx = 56, ly = 104, lw = 504, lh = 384, rh = 56;
-    int n = (int)link_shm->contact_count;
-    if (n > LINK_MAX_CONTACTS) n = LINK_MAX_CONTACTS;
-    char hdr[48];
-    snprintf(hdr, sizeof(hdr), "PHONE  |  %d CONTACTS", n);
-    draw_text_sz(68, 74, hdr, COL_SILVER, 15.0f);
-    if (sel_contact >= n) sel_contact = -1;
-
-    int max_scroll = n * rh - lh;
-    if (max_scroll < 0) max_scroll = 0;
-    if (touch_down && prev_touch_down && press_x0 >= lx && press_x0 <= lx + lw && press_y0 >= ly && press_y0 <= ly + lh)
-        contact_scroll -= touch_y - prev_touch_y;
-    if (contact_scroll < 0) contact_scroll = 0;
-    if (contact_scroll > max_scroll) contact_scroll = max_scroll;
-
-    if (n == 0) draw_text_centered(lx + lw / 2, ly + 150, "No contacts shared yet", COL_TEXT_3, 15.0f);
-    int first = contact_scroll / rh;
-    for (int i = first; i < n; i++) {
-        int y = ly + i * rh - contact_scroll;
-        if (y < ly - 1) continue;
-        if (y + rh > ly + lh + 1) break;
-        char name[48], num[24];
-        LINK_TEXT(link_shm->contacts[i].name, name);
-        LINK_TEXT(link_shm->contacts[i].number, num);
-        if (i == sel_contact) fill_rounded_pill(lx, y + 3, lw - 16, rh - 6, 12, COL_BMW_SKY, 70);
-        draw_avatar(lx + 30.0f, y + rh * 0.5f, 19.0f, name, 16.0f);
-        text_clip_x1 = lx + lw - 24; text_fade_w = 24;
-        draw_text_b(lx + 62, y + 9, name[0] ? name : num, COL_WHITE, 16.0f);
-        draw_text_sz(lx + 62, y + 31, num, COL_TEXT_3, 13.0f);
-        text_clip_x1 = 1 << 30; text_fade_w = 0;
-        if (i + 1 < n) fill_rect_alpha(lx + 62, y + rh - 1, lw - 90, 1, COL_WHITE, 14);
-        if (tap_box(lx, y, lw - 16, rh)) sel_contact = i;
-    }
-    if (max_scroll > 0) {
-        int th = lh * lh / (n * rh);
-        if (th < 30) th = 30;
-        int ty = ly + (lh - th) * contact_scroll / max_scroll;
-        fill_rounded_pill(lx + lw - 8, ty, 4, th, 2, COL_WHITE, 70);
-    }
-
-    const int px = 584, py = 104, pw = 368, ph = 384, pcx = px + pw / 2;
-    draw_frosted_card(px, py, pw, ph, 18, 0xFF121B29, 0xFF0A0F18, 220, COL_CARD_BORDER, 0);
-    int cs = link_shm->call_state;
-    if (cs != LINK_CALL_IDLE) {
-        char name[64], num[32], d[16];
-        LINK_TEXT(link_shm->call_name, name);
-        LINK_TEXT(link_shm->call_number, num);
-        const char *lbl = cs == LINK_CALL_RINGING ? "INCOMING CALL" : cs == LINK_CALL_DIALING ? "CALLING" : "ON CALL";
-        draw_text_centered(pcx, py + 24, lbl, cs == LINK_CALL_ACTIVE ? COL_GREEN : COL_TEXT_3, 13.0f);
-        draw_avatar((float)pcx, py + 112.0f, 44.0f, name[0] ? name : num, 34.0f);
-        text_clip_x1 = px + pw - 16; text_fade_w = 20;
-        draw_text_b_centered(pcx, py + 172, name[0] ? name : "Unknown", COL_WHITE, 22.0f);
-        text_clip_x1 = 1 << 30; text_fade_w = 0;
-        if (num[0] && strcmp(num, name)) draw_text_centered(pcx, py + 204, num, COL_TEXT_3, 15.0f);
-        if (cs == LINK_CALL_ACTIVE) {
-            fmt_dur(frame_ms - call_t0, d, sizeof(d));
-            draw_text_centered(pcx, py + 232, d, COL_WHITE, 26.0f);
-        }
-        draw_frosted_card(pcx - 120, py + 296, 240, 64, 32, 0xFF3A1016, 0xFF22090D, 235, COL_M_RED, 1);
-        ico_phone(pcx - 52.0f, py + 328.0f, COL_WHITE, 255);
-        draw_text_b(pcx - 32, text_top_for_cy(py + 328, 18.0f), "END CALL", COL_WHITE, 18.0f);
-        if (hit_box(pcx - 120, py + 296, 240, 64)) link_cmd("hangup");
-    } else if (sel_contact >= 0) {
-        char name[48], num[24];
-        LINK_TEXT(link_shm->contacts[sel_contact].name, name);
-        LINK_TEXT(link_shm->contacts[sel_contact].number, num);
-        draw_avatar((float)pcx, py + 100.0f, 48.0f, name, 34.0f);
-        text_clip_x1 = px + pw - 16; text_fade_w = 20;
-        draw_text_b_centered(pcx, py + 166, name, COL_WHITE, 22.0f);
-        text_clip_x1 = 1 << 30; text_fade_w = 0;
-        draw_text_centered(pcx, py + 200, num, COL_TEXT_3, 16.0f);
-        draw_frosted_card(pcx - 120, py + 296, 240, 64, 32, 0xFF0F3A22, 0xFF082414, 235, COL_GREEN, 1);
-        ico_phone(pcx - 34.0f, py + 328.0f, COL_WHITE, 255);
-        draw_text_b(pcx - 14, text_top_for_cy(py + 328, 18.0f), "CALL", COL_WHITE, 18.0f);
-        if (hit_box(pcx - 120, py + 296, 240, 64)) link_cmd("dial %s", link_shm->contacts[sel_contact].number);
+    int up = link_up();
+    draw_phone_glyph(124, 72);
+    draw_text_ex(FACE_MED, 186, 84, "My Phone", up ? COL_SEL : COL_TEXT_3, 18.0f, 255);
+    if (up) {
+        int lvl = link_shm->signal_level;
+        draw_icon(ICON_SIGNAL, 196, 124, COL_WHITE, lvl < 0 ? 90 : (uint8_t)(120 + lvl * 33));
+        int b = link_shm->battery_pct;
+        ico_battery_h(212, 119, b < 0 ? 0 : b, b >= 0 && b <= 20 ? COL_MISSED : 0xFF3DDC84, 255);
     } else {
-        char dev[48], b[64];
-        LINK_TEXT(link_shm->device, dev);
-        ico_phone((float)pcx, py + 120.0f, COL_TEXT_2, 200);
-        draw_text_b_centered(pcx, py + 170, dev, COL_WHITE, 18.0f);
-        if (link_shm->battery_pct >= 0) {
-            snprintf(b, sizeof(b), "Battery %d%%", link_shm->battery_pct);
-            draw_text_centered(pcx, py + 200, b, COL_TEXT_3, 15.0f);
+        draw_text_sz(186, 112, "Not connected", COL_TEXT_3, 13.0f);
+    }
+
+    static const char *menu[4] = {"Calls", "Favourites", "Contacts", "Dial"};
+    static const int micon[4] = {ICON_CALLS, ICON_FAV, ICON_CONTACTS, ICON_DIAL};
+    if (sel_contact >= 0) { phone_tab = TAB_CONTACTS; }
+    for (int i = 0; i < 4; i++) {
+        int my = 212 + i * 48;
+        uint32_t c = phone_tab == i ? COL_SEL : COL_WHITE;
+        draw_icon(micon[i], 138, my, c, 240);
+        draw_text_ex(FACE_LIGHT, 162, text_top_for_cy(my, 20.0f), menu[i], c, 20.0f, 255);
+        if (tap_box(116, my - 22, 220, 44)) { phone_tab = i; sel_contact = -1; }
+    }
+
+    if (!up) { draw_not_linked(700, 280); return; }
+    const int ly0 = 128, ly1 = 504, rh = 60;
+
+    if (phone_tab == TAB_CALLS) {
+        /* All / Missed filter pills */
+        liquid_glass(512, 78, 108, 34, 17, !calls_missed_only);
+        draw_icon(ICON_CALLS, 540, 95, calls_missed_only ? COL_WHITE : COL_SEL, 235);
+        draw_text_ex(FACE_MED, 556, text_top_for_cy(95, 15.0f), "All", calls_missed_only ? COL_WHITE : COL_SEL, 15.0f, 255);
+        if (calls_missed_only) liquid_glass(636, 78, 124, 34, 17, 1);
+        draw_icon(ICON_CALL_MISSED, 662, 95, calls_missed_only ? COL_SEL : COL_MISSED, 235);
+        draw_text_ex(FACE_MED, 678, text_top_for_cy(95, 15.0f), "Missed", calls_missed_only ? COL_SEL : COL_WHITE, 15.0f, 255);
+        if (tap_box(512, 70, 108, 50)) { calls_missed_only = 0; phone_scroll[TAB_CALLS] = 0; }
+        if (tap_box(636, 70, 124, 50)) { calls_missed_only = 1; phone_scroll[TAB_CALLS] = 0; }
+
+        int idx[LINK_MAX_CALLS], n = 0;
+        for (uint32_t i = 0; i < link_shm->call_count && i < LINK_MAX_CALLS; i++)
+            if (!calls_missed_only || link_shm->calls[i].kind == LINK_CALL_MISSED) idx[n++] = (int)i;
+        if (n == 0) {
+            draw_text_ex(FACE_LIGHT, 462, 160, calls_missed_only ? "No missed calls" : "No recent calls", COL_TEXT_3, 20.0f, 255);
+            draw_text_sz(462, 194, "Allow call log access in ApacheOS Link to see calls here", COL_TEXT_3, 13.0f);
+            return;
         }
-        draw_text_centered(pcx, py + 290, "Select a contact to call", COL_TEXT_3, 15.0f);
+        phone_list_scroll(TAB_CALLS, n, rh, ly0, ly1);
+        clip_y0 = ly0 * SS; clip_y1 = ly1 * SS;
+        for (int k = 0; k < n; k++) {
+            int y = ly0 + k * rh - (int)phone_scroll[TAB_CALLS];
+            if (y + rh < ly0 || y > ly1) continue;
+            const link_calllog_t *c = &link_shm->calls[idx[k]];
+            char name[48], num[24], lbl[24], when[24];
+            LINK_TEXT(c->name, name);
+            LINK_TEXT(c->number, num);
+            LINK_TEXT(c->kind_label, lbl);
+            LINK_TEXT(c->when, when);
+            int ic = c->kind == LINK_CALL_MISSED ? ICON_CALL_MISSED : c->kind == LINK_CALL_OUT ? ICON_CALL_OUT : ICON_CALL_IN;
+            phone_row(y, ic, c->kind == LINK_CALL_MISSED ? COL_MISSED : COL_WHITE, NULL, name[0] ? name : (num[0] ? num : "Unknown"),
+                      lbl, when, 1);
+            if (num[0] && press_y0 >= ly0 && press_y0 < ly1 && tap_box(926, y, 56, 56)) {
+                snprintf(dial_buf, sizeof(dial_buf), "%s", num);
+                phone_tab = TAB_DIAL;
+            } else if (num[0] && phone_row_tap(y, ly0, ly1, 924)) {
+                link_cmd("dial %s", num);
+            }
+        }
+        clip_y0 = 0; clip_y1 = PH;
+    } else if (phone_tab == TAB_FAVS || phone_tab == TAB_CONTACTS) {
+        int favs = phone_tab == TAB_FAVS;
+        int n = 0, total = (int)link_shm->contact_count;
+        static int idx[LINK_MAX_CONTACTS];
+        for (int i = 0; i < total && i < LINK_MAX_CONTACTS; i++)
+            if (!favs || link_shm->contacts[i].fav) idx[n++] = i;
+        char hdr[48];
+        snprintf(hdr, sizeof(hdr), favs ? "%d favourites" : "%d contacts", n);
+        draw_text_sz(462, 88, hdr, COL_TEXT_3, 13.0f);
+        if (n == 0) {
+            draw_text_ex(FACE_LIGHT, 462, 160, favs ? "No favourites" : "No contacts", COL_TEXT_3, 20.0f, 255);
+            if (favs) draw_text_sz(462, 194, "Star contacts on your phone to see them here", COL_TEXT_3, 13.0f);
+            return;
+        }
+        if (!favs && sel_contact >= 0 && sel_contact < total) {
+            phone_scroll[TAB_CONTACTS] = (float)(sel_contact * rh);
+        }
+        phone_list_scroll(phone_tab, n, rh, ly0, ly1);
+        clip_y0 = ly0 * SS; clip_y1 = ly1 * SS;
+        int first = (int)phone_scroll[phone_tab] / rh;
+        for (int k = first; k < n && k < first + 9; k++) {
+            int y = ly0 + k * rh - (int)phone_scroll[phone_tab];
+            const link_contact_t *c = &link_shm->contacts[idx[k]];
+            char name[48], num[24];
+            LINK_TEXT(c->name, name);
+            LINK_TEXT(c->number, num);
+            if (!favs && idx[k] == sel_contact) fill_rounded_pill(404, y + 2, 584, rh - 4, 12, COL_BMW_SKY, 60);
+            phone_row(y, -1, 0, name, name, num, NULL, 0);
+            if (c->fav && !favs) draw_icon(ICON_FAV, 966, y + 26, COL_SEL, 200);
+            if (phone_row_tap(y, ly0, ly1, 1000)) link_cmd("dial %s", num);
+        }
+        clip_y0 = 0; clip_y1 = PH;
+        if (touch_down && press_moved) sel_contact = -1;
+    } else {
+        /* Dial pad */
+        size_t dl = strlen(dial_buf);
+        int tw = measure_text_ex(FACE_LIGHT, dial_buf, 34.0f);
+        if (dl) draw_text_ex(FACE_LIGHT, 700 - tw / 2, 84, dial_buf, COL_WHITE, 34.0f, 255);
+        else draw_text_ex(FACE_LIGHT, 700 - measure_text_ex(FACE_LIGHT, "Enter a number", 20.0f) / 2, 94, "Enter a number", COL_TEXT_3, 20.0f, 255);
+        static const char *keys[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"};
+        for (int k = 0; k < 12; k++) {
+            int kx = 610 + (k % 3) * 90, ky = 176 + (k / 3) * 62;
+            liquid_glass(kx - 36, ky - 26, 72, 52, 26, 0);
+            draw_text_ex(FACE_LIGHT, kx - measure_text_ex(FACE_LIGHT, keys[k], 26.0f) / 2, text_top_for_cy(ky, 26.0f), keys[k],
+                         COL_WHITE, 26.0f, 255);
+            if (tap_box(kx - 40, ky - 30, 80, 60) && dl < sizeof(dial_buf) - 1) { dial_buf[dl++] = keys[k][0]; dial_buf[dl] = 0; }
+        }
+        fill_rounded_grad(664, 430, 72, 56, 28, 0xFF34D36A, 0xFF138A3E, 255);
+        for (int k = 0; k < 4; k++) fill_rounded_pill(665, 431, 70, 24 - k * 5, 27, COL_WHITE, 8);
+        draw_icon(ICON_CALL, 700, 458, COL_WHITE, 255);
+        if (dl && tap_box(660, 426, 80, 64)) link_cmd("dial %s", dial_buf);
+        draw_icon(ICON_BACKSPACE, 790, 458, COL_WHITE, dl ? 220 : 90);
+        if (dl && tap_box(760, 430, 60, 56)) dial_buf[--dl] = 0;
     }
 }
 
@@ -3497,7 +3724,13 @@ int main(void) {
             if (current_view != VIEW_VEHICLE) car_bg_valid = 0;
         }
         wg_fast_ok = 0; /* set again below if this full frame is Home */
-        render_map(aa_live);
+        int app_bg = !aa_live && !map_full && (current_view == VIEW_MEDIA || current_view == VIEW_PHONE);
+        if (app_bg) {
+            build_view_bg(current_view == VIEW_MEDIA);
+            memcpy(backbuf, view_bg, sizeof(backbuf));
+        } else {
+            render_map(aa_live);
+        }
 
         if (map_full && !aa_live) {
             render_map_full(mirror_live());
@@ -3513,7 +3746,7 @@ int main(void) {
             draw_frosted_card(884, 14, 126, 36, 18, 0xFF0A1D42, 0xFF06122B, 220, COL_BMW_SKY, 0);
             draw_text_b_centered(947, text_top_for_cy(32, 13.0f), "iDrive", COL_WHITE, 13.0f);
         } else {
-            apply_vignette();
+            if (!app_bg) apply_vignette();
             draw_status_bar(bat_pct, temp_d / 10.0f);
             draw_link_status();
 

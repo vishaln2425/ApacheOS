@@ -15,7 +15,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.graphics.Bitmap
+import android.provider.CallLog
 import android.provider.ContactsContract
+import android.text.format.DateUtils
+import android.util.Base64
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.telecom.TelecomManager
@@ -36,6 +43,7 @@ class LinkService : NotificationListenerService() {
     private var callState = TelephonyManager.CALL_STATE_IDLE
     private var dialedNumber = ""
     private var lastMediaJson = ""
+    private var lastArtKey = ""
 
     private val component by lazy { ComponentName(this, LinkService::class.java) }
     private val sessions by lazy { getSystemService(MediaSessionManager::class.java) }
@@ -50,7 +58,7 @@ class LinkService : NotificationListenerService() {
 
     private val batteryTick = object : Runnable {
         override fun run() {
-            if (link.isConnected) link.send(JSONObject().put("t", "batt").put("pct", batteryPct()))
+            if (link.isConnected) link.send(JSONObject().put("t", "batt").put("pct", batteryPct()).put("signal", signalLevel()))
             main.postDelayed(this, 60_000)
         }
     }
@@ -101,13 +109,15 @@ class LinkService : NotificationListenerService() {
     private fun fullSync() {
         link.send(
             JSONObject().put("t", "hello").put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
-                .put("battery", batteryPct())
+                .put("battery", batteryPct()).put("signal", signalLevel())
         )
         runCatching { activeNotifications }.getOrNull()?.forEach { sbn -> notifJson(sbn)?.let { link.send(it) } }
         lastMediaJson = ""
+        lastArtKey = ""
         sendMedia()
         sendCallState()
         sendContacts()
+        sendCallLog()
     }
 
     private fun notifJson(sbn: StatusBarNotification): JSONObject? {
@@ -166,6 +176,7 @@ class LinkService : NotificationListenerService() {
                 callState = state
                 if (state != TelephonyManager.CALL_STATE_OFFHOOK) dialedNumber = ""
                 sendCallState()
+                if (state == TelephonyManager.CALL_STATE_IDLE) main.postDelayed({ sendCallLog() }, 2000)
             }
         }
         runCatching {
@@ -209,6 +220,7 @@ class LinkService : NotificationListenerService() {
                     arrayOf(
                         ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
                         ContactsContract.CommonDataKinds.Phone.NUMBER,
+                        ContactsContract.CommonDataKinds.Phone.STARRED,
                     ),
                     null, null,
                     "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} COLLATE NOCASE ASC",
@@ -217,7 +229,10 @@ class LinkService : NotificationListenerService() {
                         val name = c.getString(0).orEmpty()
                         val number = c.getString(1).orEmpty().filter { it.isDigit() || it == '+' }
                         if (number.isEmpty() || !seen.add(number.takeLast(10))) continue
-                        link.send(JSONObject().put("t", "contact").put("name", name).put("number", number))
+                        link.send(
+                            JSONObject().put("t", "contact").put("name", name).put("number", number)
+                                .put("fav", if (c.getInt(2) != 0) 1 else 0)
+                        )
                     }
                 }
             }
@@ -255,6 +270,8 @@ class LinkService : NotificationListenerService() {
             .put("playing", playing)
             .put("pos", pos.coerceAtLeast(0))
             .put("dur", md?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0) ?: 0)
+        json.put("speed", ps?.playbackSpeed ?: 1f)
+        sendArt(md)
         val dedupe = json.toString().replace(Regex("\"pos\":\\d+"), "")
         if (dedupe == lastMediaJson) return
         lastMediaJson = dedupe
@@ -270,8 +287,104 @@ class LinkService : NotificationListenerService() {
             "next" -> tc.skipToNext()
             "prev" -> tc.skipToPrevious()
             "toggle" -> if (c.playbackState?.state == PlaybackState.STATE_PLAYING) tc.pause() else tc.play()
+            "like" -> c.playbackState?.customActions?.firstOrNull { a ->
+                val n = a.name.toString().lowercase()
+                listOf("like", "heart", "save", "favourite", "favorite", "add").any { it in n }
+            }?.let { tc.sendCustomAction(it, null) }
+            "speed" -> {
+                val cur = c.playbackState?.playbackSpeed ?: 1f
+                tc.setPlaybackSpeed(if (cur < 1.25f) 1.5f else if (cur < 1.75f) 2f else 1f)
+            }
+            else -> if (cmd.startsWith("seek ")) {
+                val delta = cmd.removePrefix("seek ").trim().toLongOrNull() ?: return
+                val ps = c.playbackState ?: return
+                var pos = ps.position
+                if (ps.state == PlaybackState.STATE_PLAYING && ps.lastPositionUpdateTime > 0) {
+                    pos += ((SystemClock.elapsedRealtime() - ps.lastPositionUpdateTime) * ps.playbackSpeed).toLong()
+                }
+                tc.seekTo((pos + delta).coerceAtLeast(0))
+            }
         }
     }
+
+    /** Album art as raw RGB at ART_DIM square, sent once per track (the tablet has no image decoder). */
+    private fun sendArt(md: MediaMetadata?) {
+        val bmp = md?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: md?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: md?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        val key = if (bmp == null) "none" else "${System.identityHashCode(bmp)}:${bmp.generationId}:${md?.getString(MediaMetadata.METADATA_KEY_TITLE)}"
+        if (key == lastArtKey) return
+        lastArtKey = key
+        if (bmp == null) {
+            link.send(JSONObject().put("t", "art").put("w", 0).put("h", 0))
+            return
+        }
+        val scaled = Bitmap.createScaledBitmap(bmp.copy(Bitmap.Config.ARGB_8888, false), ART_DIM, ART_DIM, true)
+        val px = IntArray(ART_DIM * ART_DIM)
+        scaled.getPixels(px, 0, ART_DIM, 0, 0, ART_DIM, ART_DIM)
+        val rgb = ByteArray(px.size * 3)
+        for (i in px.indices) {
+            rgb[i * 3] = (px[i] shr 16).toByte()
+            rgb[i * 3 + 1] = (px[i] shr 8).toByte()
+            rgb[i * 3 + 2] = px[i].toByte()
+        }
+        link.send(
+            JSONObject().put("t", "art").put("w", ART_DIM).put("h", ART_DIM)
+                .put("rgb", Base64.encodeToString(rgb, Base64.NO_WRAP))
+        )
+    }
+
+    /** Recent calls, newest first, with the time already formatted for the tablet's list. */
+    private fun sendCallLog() {
+        if (!::link.isInitialized || !granted(Manifest.permission.READ_CALL_LOG)) return
+        link.send(JSONObject().put("t", "calls_begin"))
+        runCatching {
+            contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(
+                    CallLog.Calls.CACHED_NAME, CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE,
+                    CallLog.Calls.CACHED_NUMBER_TYPE, CallLog.Calls.CACHED_NUMBER_LABEL, CallLog.Calls.NUMBER_PRESENTATION,
+                ),
+                null, null, "${CallLog.Calls.DATE} DESC",
+            )?.use { c ->
+                var n = 0
+                while (c.moveToNext() && n < MAX_CALLS) {
+                    val type = c.getInt(2)
+                    val kind = when (type) {
+                        CallLog.Calls.MISSED_TYPE, CallLog.Calls.REJECTED_TYPE -> "missed"
+                        CallLog.Calls.OUTGOING_TYPE -> "out"
+                        else -> "in"
+                    }
+                    val presentation = c.getInt(6)
+                    val label = if (presentation != CallLog.Calls.PRESENTATION_ALLOWED) "Private"
+                    else ContactsContract.CommonDataKinds.Phone.getTypeLabel(resources, c.getInt(4), c.getString(5).orEmpty()).toString()
+                    link.send(
+                        JSONObject().put("t", "call_log")
+                            .put("name", c.getString(0).orEmpty())
+                            .put("number", c.getString(1).orEmpty())
+                            .put("kind", kind)
+                            .put("label", label)
+                            .put("when", whenLabel(c.getLong(3)))
+                    )
+                    n++
+                }
+            }
+        }
+        link.send(JSONObject().put("t", "calls_end"))
+    }
+
+    private fun whenLabel(ms: Long): String {
+        val time = SimpleDateFormat("H:mm", Locale.getDefault()).format(ms)
+        if (DateUtils.isToday(ms)) return "Today, $time"
+        val y = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+        val d = Calendar.getInstance().apply { timeInMillis = ms }
+        if (y.get(Calendar.YEAR) == d.get(Calendar.YEAR) && y.get(Calendar.DAY_OF_YEAR) == d.get(Calendar.DAY_OF_YEAR)) return "Yesterday, $time"
+        return SimpleDateFormat("d MMM, H:mm", Locale.getDefault()).format(ms)
+    }
+
+    private fun signalLevel(): Int = runCatching {
+        getSystemService(TelephonyManager::class.java).signalStrength?.level ?: -1
+    }.getOrDefault(-1)
 
     private fun appLabel(pkg: String): String = runCatching {
         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
@@ -284,6 +397,8 @@ class LinkService : NotificationListenerService() {
 
     companion object {
         private const val MAX_CONTACTS = 1000
+        private const val MAX_CALLS = 40
+        private const val ART_DIM = 192
 
         @Volatile var instance: LinkService? = null
         @Volatile var status: String = "Notification access not enabled"

@@ -11,6 +11,8 @@
 
 #define LINK_MAX_NOTIFS   16
 #define LINK_MAX_CONTACTS 1000
+#define LINK_MAX_CALLS    40
+#define LINK_ART_DIM      192
 
 /* Same order as RTR Dash's Maneuver enum. */
 enum {
@@ -35,7 +37,20 @@ typedef struct {
 typedef struct {
     char name[48];
     char number[24];
+    uint8_t fav; /* starred on the phone */
+    uint8_t pad[3];
 } link_contact_t;
+
+enum { LINK_CALL_IN = 0, LINK_CALL_OUT = 1, LINK_CALL_MISSED = 2 };
+
+typedef struct {
+    char name[48];   /* empty for unknown numbers */
+    char number[24];
+    char kind_label[24]; /* number type from the phone, e.g. "Mobile", or "Private" */
+    char when[24];       /* formatted on the phone, e.g. "Today, 8:54" */
+    uint8_t kind;
+    uint8_t pad[3];
+} link_calllog_t;
 
 typedef struct {
     uint32_t magic;
@@ -75,6 +90,17 @@ typedef struct {
     int32_t nav_rem_s;    /* -1 unknown */
     char nav_road[96];
     char nav_instr[64];
+
+    int32_t signal_level; /* 0-4, -1 unknown */
+    int32_t media_speed_x100; /* playback speed x100, e.g. 150 */
+    char media_album_name[96];
+    uint32_t call_count;
+    link_calllog_t calls[LINK_MAX_CALLS];
+
+    /* Album art, RGB packed 0x00RRGGBB, art_w x art_h (0 when none); art_seq bumps on change */
+    volatile uint32_t art_seq;
+    uint32_t art_w, art_h;
+    uint32_t art[LINK_ART_DIM * LINK_ART_DIM];
 } link_shm_t;
 
 #endif

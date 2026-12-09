@@ -45,7 +45,7 @@ class MainActivity : Activity() {
         checklistView = TextView(this).apply { textSize = 15f; setPadding(0, 0, 0, pad) }
         root.addView(statusView)
         root.addView(checklistView)
-        root.addView(button("1. Grant phone, contacts & notification permissions") {
+        root.addView(button("1. Grant phone, contacts, call log & notification permissions") {
             requestPermissions(PERMISSIONS, 1)
         })
         root.addView(button("2. Enable notification access") {
@@ -120,6 +120,7 @@ class MainActivity : Activity() {
         private const val REQ_MIRROR = 7
         private val PERMISSIONS = arrayOf(
             Manifest.permission.READ_CONTACTS,
+            Manifest.permission.READ_CALL_LOG,
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.CALL_PHONE,
             Manifest.permission.ANSWER_PHONE_CALLS,

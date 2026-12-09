@@ -1,0 +1,31 @@
+# id            svg            px  stroke  fill  flip
+# Rasterised by gen_icons.swift into ui/icons_svg.h (alpha masks, tinted at draw time).
+DOCK_MUSIC      music          26  1.9     1     0
+DOCK_NAV        navigation     24  1.9     1     1
+DOCK_PHONE      phone          24  1.9     0     0
+DOCK_HOME       house          24  1.9     0     0
+DOCK_APPS       layout-grid    24  1.9     1     0
+DOCK_FAN        fan            26  1.9     0     0
+DOCK_CAR        car-front      26  1.9     0     0
+BACK            chevron-left   28  2.0     0     0
+SETTINGS        settings       24  1.8     0     0
+REWIND          rotate-ccw     34  1.6     0     0
+FORWARD         rotate-cw      34  1.6     0     0
+PLAY            play           34  1.6     0     0
+PAUSE           pause          34  1.6     0     0
+PREV            skip-back      26  1.8     1     0
+NEXT            skip-forward   26  1.8     1     0
+ADD             circle-plus    26  1.6     0     0
+CALLS           phone-call     22  1.8     0     0
+FAV             star           22  1.8     0     0
+CONTACTS        contact        22  1.8     0     0
+DIAL            grid-3x3       22  1.8     0     0
+CALL_IN         phone-incoming 20  1.8     0     0
+CALL_OUT        phone-outgoing 20  1.8     0     0
+CALL_MISSED     phone-missed   20  1.8     0     0
+CALL            phone          26  2.0     0     0
+HANGUP          phone-off      26  2.0     0     0
+BACKSPACE       delete         26  1.8     0     0
+SIGNAL          signal-high    16  2.2     0     0
+CARD            square-user    20  1.8     0     0
+ALL             list           16  2.0     0     0
