@@ -57,7 +57,9 @@ make install || true
 mkdir -p /usr/local/lib /usr/local/include
 cp -a /src/aasdk/lib/libaasdk*.so* /usr/local/lib/ 2>/dev/null || true
 cp -a /src/aasdk/include/* /usr/local/include/ 2>/dev/null || true
-cp -a /src/aasdk/build/aasdk_proto/*.h /usr/local/include/ 2>/dev/null || true
+mkdir -p /usr/local/include/aasdk_proto
+find /src/aasdk/build -name '*.pb.h' -exec cp -a {} /usr/local/include/aasdk_proto/ \;
+[ -f /usr/local/include/aasdk_proto/ButtonCodeEnum.pb.h ] || { echo "aasdk_proto headers missing"; exit 1; }
 
 # 2. Build & install OpenAuto (standard Linux/QtMultimedia build, NOPI=ON)
 git clone --depth=1 https://github.com/f1xpl/openauto.git /src/openauto
