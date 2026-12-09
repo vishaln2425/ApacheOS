@@ -98,6 +98,10 @@ static uint32_t blurtmp[PW * PH];
 /* Active draw target (screen backbuf, or the offscreen world map while it is baked) */
 static uint32_t *cv = backbuf;
 static int cv_w = PW, cv_h = PH;
+/* Vertical clip in canvas pixels (the Home widget stack scrolls inside it) */
+static int clip_y0 = 0, clip_y1 = PH;
+/* Set while widget cards are baked offscreen: no backdrop blur (it reads the live screen) */
+static int wg_baking = 0;
 
 static void set_canvas(uint32_t *buf, int w, int h) { cv = buf; cv_w = w; cv_h = h; }
 
@@ -394,7 +398,7 @@ static inline uint32_t mix_px(uint32_t dst, uint32_t col, uint32_t a) {
 }
 
 static inline void blend_px(int x, int y, uint32_t col, uint8_t a) {
-    if ((unsigned)x >= (unsigned)cv_w || (unsigned)y >= (unsigned)cv_h || a == 0) return;
+    if ((unsigned)x >= (unsigned)cv_w || (unsigned)y >= (unsigned)cv_h || y < clip_y0 || y >= clip_y1 || a == 0) return;
     uint32_t *p = &cv[y * cv_w + x];
     *p = (a == 255) ? col : mix_px(*p, col, a);
 }
@@ -403,6 +407,8 @@ static void fill_rect(int x, int y, int w, int h, uint32_t col) {
     x *= SS; y *= SS; w *= SS; h *= SS;
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     int x1 = (x + w) > cv_w ? cv_w : (x + w), y1 = (y + h) > cv_h ? cv_h : (y + h);
+    if (y0 < clip_y0) y0 = clip_y0;
+    if (y1 > clip_y1) y1 = clip_y1;
     for (int yy = y0; yy < y1; yy++) {
         uint32_t *row = &cv[yy * cv_w];
         for (int xx = x0; xx < x1; xx++) row[xx] = col;
@@ -639,6 +645,8 @@ static void blur_pass(int x0, int y0, int x1, int y1, int rad) {
 static void blur_backdrop_rounded_px(int x, int y, int w, int h, int r) {
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     int x1 = (x + w) > PW ? PW : (x + w), y1 = (y + h) > PH ? PH : (y + h);
+    if (y0 < clip_y0) y0 = clip_y0;
+    if (y1 > clip_y1) y1 = clip_y1;
     if (x1 <= x0 || y1 <= y0) return;
 
     /* Save unblurred pixels in corner regions so blur never leaks outside rounded corners */
@@ -1711,7 +1719,7 @@ static void draw_slab_card(int x, int y, int w, int h, int r) {
             blend_px(xx, yy, 0xFF05070F, (uint8_t)(s * s * 130.0f));
         }
     }
-    blur_backdrop_rounded_px(x, y, w, h, r);
+    if (!wg_baking) blur_backdrop_rounded_px(x, y, w, h, r);
     for (int yy = y; yy < y + h; yy++) {
         float ty = (float)(yy - y) / (float)(h - 1);
         uint32_t face = lerp_col(COL_CARD_TOP, COL_CARD_BOT, ty);
@@ -2208,6 +2216,417 @@ static void render_map_full(int live_map) {
     }
 }
 
+
+/* ---- Home widget stack: vertically swipeable cards that snap one card at a time ---- */
+static int sorted_notifs(int *idx);
+static void draw_avatar(float cx, float cy, float r, const char *name, float px);
+static void ico_bell(float cx, float cy, uint32_t col, uint8_t a);
+
+#define WG_X 80
+#define WG_W 424
+#define WG_Y0 48
+#define WG_Y1 504
+#define WG_GAP 16
+enum { WG_MEDIA, WG_SHORTCUTS, WG_NAV, WG_NOTIFS, WG_CONTACTS, WG_SUGGEST, WG_COUNT };
+static const int wg_h[WG_COUNT] = {208, 176, 136, 176, 144, 176};
+static float wg_scroll = 0.0f, wg_target = 0.0f, wg_vel = 0.0f;
+static int wg_dragging = 0;
+static float wg_drag_from = 0.0f;
+static uint64_t wg_last_ms = 0;
+
+static int wg_total(void) {
+    int t = 0;
+    for (int i = 0; i < WG_COUNT; i++) t += wg_h[i] + (i ? WG_GAP : 0);
+    return t;
+}
+static float wg_max(void) {
+    float m = (float)(wg_total() - (WG_Y1 - WG_Y0));
+    return m > 0.0f ? m : 0.0f;
+}
+static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f; }
+
+/* A tap inside the visible part of the stack (never the end of a swipe). */
+static int wg_tap(int x, int y, int w, int h) {
+    return !wg_baking && press_y0 >= WG_Y0 && press_y0 < WG_Y1 && tap_box(x, y, w, h);
+}
+
+static void wg_scroll_update(void) {
+    float dt = wg_last_ms ? (float)(frame_ms - wg_last_ms) / 1000.0f : 0.016f;
+    if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
+    wg_last_ms = frame_ms;
+    int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= 44 && press_y0 < 508;
+    float mx = wg_max();
+    if (touch_down && prev_touch_down && in_col && press_moved && abs(touch_y - press_y0) >= abs(touch_x - press_x0)) {
+        float dy = (float)(touch_y - prev_touch_y);
+        if (wg_scroll < 0.0f || wg_scroll > mx) dy *= 0.35f; /* rubber band past the ends */
+        wg_scroll -= dy;
+        wg_vel = wg_vel * 0.6f + (-dy / dt) * 0.4f;
+        if (!wg_dragging) wg_drag_from = wg_scroll;
+        wg_dragging = 1;
+        wg_target = wg_scroll;
+        return;
+    }
+    if (wg_dragging && !touch_down) {
+        wg_dragging = 0;
+        /* Snap to the nearest card top; a flick moves exactly one card from where the swipe began */
+        float mx2 = wg_max(), snaps[WG_COUNT], top = 0.0f;
+        int ns = 0;
+        for (int i = 0; i < WG_COUNT; i++) {
+            float c = top > mx2 ? mx2 : top;
+            if (ns == 0 || c > snaps[ns - 1] + 0.5f) snaps[ns++] = c;
+            top += (float)(wg_h[i] + WG_GAP);
+        }
+        int near = 0, start = 0;
+        for (int i = 1; i < ns; i++) {
+            if (fabsf(snaps[i] - wg_scroll) < fabsf(snaps[near] - wg_scroll)) near = i;
+            if (fabsf(snaps[i] - wg_drag_from) < fabsf(snaps[start] - wg_drag_from)) start = i;
+        }
+        /* Paging: a flick, or a drag of more than ~a fifth of a card, moves one card that way */
+        float moved = wg_scroll - wg_drag_from;
+        if (near == start && (fabsf(wg_vel) > 400.0f || fabsf(moved) > 48.0f))
+            near = start + ((fabsf(moved) > 8.0f ? moved : wg_vel) > 0.0f ? 1 : -1);
+        if (near < 0) near = 0;
+        if (near >= ns) near = ns - 1;
+        wg_target = snaps[near];
+        wg_vel = 0.0f;
+    }
+    float k = 1.0f - expf(-dt * 14.0f);
+    wg_scroll += (wg_target - wg_scroll) * k;
+    if (fabsf(wg_target - wg_scroll) < 0.5f) wg_scroll = wg_target;
+}
+
+static void wg_header(int y, const char *title) {
+    draw_text_sz(WG_X + 48, text_top_for_cy(y + 24, 16.0f), title, COL_TEXT_2, 16.0f);
+}
+
+static void wg_pill(int x, int y, int w, int h) {
+    fill_rounded_pill(x, y, w, h, 12, COL_WHITE, 16);
+    stroke_rounded(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, 11.5f, 1.0f, COL_WHITE, 26);
+}
+
+static void wg_media(int y) {
+    int has_media = link_up() && media_title[0];
+    if (has_media && strstr(media_app, "Spotify")) ico_spotify(112, y + 24);
+    else ico_music(112, y + 24, COL_TEXT_2, 255);
+    draw_text_sz(128, text_top_for_cy(y + 24, 16.0f), has_media ? media_app : "Media", COL_TEXT_2, 16.0f);
+    text_clip_x1 = 376; text_fade_w = 32;
+    draw_text_ex(FACE_MED, 104, y + 40, has_media ? media_title : "Nothing playing", COL_WHITE, 34.0f, 255);
+    text_clip_x1 = 376; text_fade_w = 26;
+    draw_text_b(104, y + 84, has_media ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"),
+                COL_TEXT_2, 16.0f);
+    text_clip_x1 = 1 << 30; text_fade_w = 0;
+    draw_media_art(392, y + 16, 88);
+    const int ccy = y + 160;
+    const int ctl_x[4] = {128, 208, 288, 436};
+    uint8_t ca = has_media ? 245 : 110;
+    ico_track(ctl_x[0], ccy, -1, COL_WHITE, ca);
+    if (media_playing) ico_pause(ctl_x[1], ccy, COL_WHITE, ca);
+    else ico_play_outline(ctl_x[1], ccy, COL_WHITE, ca);
+    ico_track(ctl_x[2], ccy, 1, COL_WHITE, ca);
+    ico_target(ctl_x[3], ccy, COL_WHITE, 235);
+    if (has_media && wg_tap(ctl_x[0] - 26, ccy - 26, 52, 52)) link_cmd("media prev");
+    if (has_media && wg_tap(ctl_x[1] - 26, ccy - 26, 52, 52)) link_cmd("media toggle");
+    if (has_media && wg_tap(ctl_x[2] - 26, ccy - 26, 52, 52)) link_cmd("media next");
+    if (wg_tap(ctl_x[3] - 26, ccy - 26, 52, 52) || wg_tap(104, y + 36, 264, 70)) current_view = VIEW_MEDIA;
+}
+
+static void wg_shortcuts(int y) {
+    ico_apps(108, y + 24, COL_TEXT_2, 255);
+    wg_header(y, "Shortcuts");
+    static const char *lbl[4] = {"Phone", "Notifications", "Full map", "Vehicle"};
+    for (int i = 0; i < 4; i++) {
+        int px = 100 + (i & 1) * 196, py = y + 52 + (i >> 1) * 60, pw = 184, ph = 50;
+        wg_pill(px, py, pw, ph);
+        float icx = px + 26.0f, icy = py + 25.0f;
+        if (i == 0) ico_phone(icx, icy, COL_WHITE, 240);
+        else if (i == 1) ico_bell(icx, icy, COL_WHITE, 240);
+        else if (i == 2) ico_nav_arrow(icx, icy, 7.0f, 0.785f, COL_WHITE, 240);
+        else ico_car_front(icx, icy, COL_WHITE, 240);
+        draw_text_sz(px + 48, text_top_for_cy(py + 25, 15.0f), lbl[i], COL_WHITE, 15.0f);
+        char num[4];
+        snprintf(num, sizeof(num), "%d", i + 1);
+        draw_text_sz(px + pw - 16, py + ph - 18, num, COL_TEXT_3, 11.0f);
+        if (wg_tap(px, py, pw, ph)) {
+            if (i == 0) current_view = VIEW_PHONE;
+            else if (i == 1) current_view = VIEW_NOTIFS;
+            else if (i == 2) { map_full = 1; map_last_layout = -1; }
+            else current_view = VIEW_VEHICLE;
+        }
+    }
+}
+
+static void wg_nav(int y) {
+    ico_nav_arrow(110, y + 24, 7.0f, 0.785f, COL_TEXT_2, 255);
+    wg_header(y, "Navigation");
+    if (nav_banner_live()) {
+        const link_shm_t *n = link_shm;
+        fill_rounded_grad(104, y + 48, 64, 64, 12, COL_BMW_GLOW, COL_BMW_BLUE, 255);
+        ico_maneuver(136, y + 80, n->nav_maneuver, n->nav_exit, COL_WHITE);
+        char big[24], road[96], instr[64], rem[48], rd[24];
+        if (n->nav_maneuver == NAV_ARRIVED) snprintf(big, sizeof(big), "Arrived");
+        else fmt_nav_dist(n->nav_dist_m, big, sizeof(big));
+        LINK_TEXT(n->nav_road, road);
+        LINK_TEXT(n->nav_instr, instr);
+        fmt_nav_dist(n->nav_rem_m, rd, sizeof(rd));
+        if (n->nav_rem_s >= 0) snprintf(rem, sizeof(rem), "%d min  -  %s left", (n->nav_rem_s + 59) / 60, rd);
+        else snprintf(rem, sizeof(rem), "%s left", rd);
+        text_clip_x1 = WG_X + WG_W - 16; text_fade_w = 24;
+        draw_text_ex(FACE_BOLD, 184, y + 46, big, COL_WHITE, 26.0f, 255);
+        draw_text_sz(184, y + 80, road[0] ? road : instr, COL_TEXT_2, 14.0f);
+        draw_text_sz(184, y + 100, rem, COL_TEXT_3, 13.0f);
+        text_clip_x1 = 1 << 30; text_fade_w = 0;
+    } else {
+        draw_text_ex(FACE_MED, 104, y + 50, "No active route", COL_WHITE, 24.0f, 255);
+        draw_text_sz(104, y + 88, mirror_live() ? "Start a route in RTR Dash" : "Map not connected", COL_TEXT_3, 14.0f);
+        wg_pill(352, y + 56, 128, 44);
+        draw_text_b_centered(416, text_top_for_cy(y + 78, 14.0f), "Full map", COL_WHITE, 14.0f);
+    }
+    if (wg_tap(WG_X, y, WG_W, wg_h[WG_NAV])) { map_full = 1; map_last_layout = -1; }
+}
+
+static void wg_notifs(int y) {
+    ico_bell(110, y + 24, COL_TEXT_2, 255);
+    wg_header(y, "Notifications");
+    if (!link_up()) {
+        draw_text_sz(104, y + 64, "Connect phone: ApacheOS Link", COL_TEXT_3, 15.0f);
+    } else {
+        int idx[LINK_MAX_NOTIFS];
+        int n = sorted_notifs(idx);
+        if (n > 0) {
+            char cnt[8];
+            snprintf(cnt, sizeof(cnt), "%d", n);
+            int bw = measure_text_w(cnt, 12.0f) + 16;
+            fill_rounded_pill(WG_X + WG_W - 24 - bw, y + 14, bw, 20, 10, COL_BMW_SKY, 230);
+            draw_text_b_centered(WG_X + WG_W - 24 - bw / 2, text_top_for_cy(y + 24, 12.0f), cnt, COL_WHITE, 12.0f);
+        }
+        if (n == 0) draw_text_sz(104, y + 64, "No notifications", COL_TEXT_3, 15.0f);
+        for (int i = 0; i < n && i < 2; i++) {
+            const link_notif_t *nt = &link_shm->notifs[idx[i]];
+            char app[40], title[96], text[256];
+            LINK_TEXT(nt->app, app);
+            LINK_TEXT(nt->title, title);
+            LINK_TEXT(nt->text, text);
+            int ry = y + 48 + i * 60;
+            draw_avatar(122.0f, ry + 24.0f, 17.0f, app, 14.0f);
+            text_clip_x1 = WG_X + WG_W - 20; text_fade_w = 24;
+            draw_text_ex(FACE_BOLD, 150, ry + 6, title[0] ? title : app, COL_WHITE, 15.0f, 255);
+            draw_text_sz(150, ry + 28, text, COL_TEXT_2, 13.0f);
+            text_clip_x1 = 1 << 30; text_fade_w = 0;
+        }
+    }
+    if (wg_tap(WG_X, y, WG_W, wg_h[WG_NOTIFS])) current_view = VIEW_NOTIFS;
+}
+
+static void wg_contacts(int y) {
+    ico_phone(110, y + 24, COL_TEXT_2, 255);
+    wg_header(y, "Contacts");
+    int n = link_up() ? (int)link_shm->contact_count : 0;
+    if (n == 0) {
+        draw_text_sz(104, y + 64, link_up() ? "No contacts synced" : "Connect phone: ApacheOS Link", COL_TEXT_3, 15.0f);
+        return;
+    }
+    int shown = 0;
+    for (int i = 0; i < n && shown < 4; i++) {
+        char name[48], first[16];
+        LINK_TEXT(link_shm->contacts[i].name, name);
+        if (!((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z'))) continue;
+        int cx = 132 + shown++ * 96;
+        size_t k = 0;
+        while (name[k] && name[k] != ' ' && k < sizeof(first) - 1) { first[k] = name[k]; k++; }
+        first[k] = 0;
+        draw_avatar((float)cx, y + 74.0f, 24.0f, name, 18.0f);
+        text_clip_x1 = cx + 44; text_fade_w = 12;
+        draw_text_centered(cx, y + 108, first, COL_TEXT_2, 13.0f);
+        text_clip_x1 = 1 << 30; text_fade_w = 0;
+        if (wg_tap(cx - 44, y + 44, 88, 90)) { sel_contact = i; current_view = VIEW_PHONE; }
+    }
+}
+
+static void wg_suggest(int y) {
+    ico_suggest(110, y + 24, COL_TEXT_2, 255);
+    draw_text_sz(124, text_top_for_cy(y + 24, 16.0f), "Suggestions", COL_TEXT_2, 16.0f);
+    const int tile_cx[3] = {167, 292, 417};
+    for (int i = 0; i < 3; i++) draw_tile(tile_cx[i], y + 48, i);
+    draw_tile_label(tile_cx[0], y + 104, "Weather", 0);
+    draw_tile_label(tile_cx[1], y + 104, "My Modes", 0);
+    draw_tile_label(tile_cx[1], y + 122, "and My Modes", 1);
+    draw_tile_label(tile_cx[2], y + 104, "Connected-", 0);
+    draw_tile_label(tile_cx[2], y + 122, "Drive", 0);
+    if (wg_tap(tile_cx[1] - 48, y + 40, 96, 104)) current_view = VIEW_SYSTEM;
+    if (wg_tap(tile_cx[2] - 48, y + 40, 96, 104)) current_view = VIEW_VEHICLE;
+}
+
+static void wg_content(int i, int y) {
+    if (i == WG_MEDIA) wg_media(y);
+    else if (i == WG_SHORTCUTS) wg_shortcuts(y);
+    else if (i == WG_NAV) wg_nav(y);
+    else if (i == WG_NOTIFS) wg_notifs(y);
+    else if (i == WG_CONTACTS) wg_contacts(y);
+    else wg_suggest(y);
+}
+
+/* Each card is baked once into an offscreen band (premultiplied ARGB, the card drawn at band row
+ * WG_BAND_TOP), then composited over the live map. The slab is baked once; the content layer is
+ * re-baked only when its data changes. Alpha comes from drawing each layer on black and on white. */
+#define WG_BW 528
+#define WG_BAND_TOP 8
+#define WG_BAND_EXTRA 24
+#define WG_MAXBH (208 + WG_BAND_EXTRA)
+static uint32_t wg_bg[WG_COUNT][WG_BW * SS * WG_MAXBH * SS];
+static uint32_t wg_band[WG_COUNT][WG_BW * SS * WG_MAXBH * SS];
+static uint32_t wg_tmp_b[WG_BW * SS * WG_MAXBH * SS], wg_tmp_w[WG_BW * SS * WG_MAXBH * SS];
+static uint32_t wg_sig_done[WG_COUNT];
+static uint8_t wg_bg_done[WG_COUNT];
+
+static void wg_two_pass(int i, int slab, uint32_t *out) {
+    int bw = WG_BW * SS, bh = (wg_h[i] + WG_BAND_EXTRA) * SS, n = bw * bh;
+    uint32_t *save = cv;
+    int sw = cv_w, sh = cv_h, c0 = clip_y0, c1 = clip_y1, tx = text_clip_x1, tf = text_fade_w;
+    wg_baking = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t *buf = pass ? wg_tmp_w : wg_tmp_b, fill = pass ? 0xFFFFFFFFu : 0xFF000000u;
+        for (int k = 0; k < n; k++) buf[k] = fill;
+        set_canvas(buf, bw, bh);
+        clip_y0 = 0; clip_y1 = bh;
+        if (slab) draw_slab_card(WG_X, WG_BAND_TOP, WG_W, wg_h[i], 12);
+        else wg_content(i, WG_BAND_TOP);
+    }
+    wg_baking = 0;
+    set_canvas(save, sw, sh);
+    clip_y0 = c0; clip_y1 = c1; text_clip_x1 = tx; text_fade_w = tf;
+    for (int k = 0; k < n; k++) {
+        uint32_t b = wg_tmp_b[k], w = wg_tmp_w[k];
+        int d = (int)(((w >> 16) & 255) - ((b >> 16) & 255)) + (int)(((w >> 8) & 255) - ((b >> 8) & 255)) + (int)((w & 255) - (b & 255));
+        int a = 255 - d / 3;
+        if (a < 0) a = 0; else if (a > 255) a = 255;
+        out[k] = ((uint32_t)a << 24) | (b & 0xFFFFFFu);
+    }
+}
+
+static inline uint32_t premul_over(uint32_t src, uint32_t dst) {
+    uint32_t a = src >> 24, inv = 255 - a;
+    uint32_t r = ((src >> 16) & 255) + ((((dst >> 16) & 255) * inv + 127) / 255);
+    uint32_t g = ((src >> 8) & 255) + ((((dst >> 8) & 255) * inv + 127) / 255);
+    uint32_t b = (src & 255) + (((dst & 255) * inv + 127) / 255);
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    uint32_t da = dst >> 24, oa = a + (da * inv + 127) / 255;
+    return (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
+static void wg_bake(int i) {
+    int n = WG_BW * SS * (wg_h[i] + WG_BAND_EXTRA) * SS;
+    if (!wg_bg_done[i]) { wg_two_pass(i, 1, wg_bg[i]); wg_bg_done[i] = 1; }
+    wg_two_pass(i, 0, wg_band[i]);
+    for (int k = 0; k < n; k++) wg_band[i][k] = premul_over(wg_band[i][k], wg_bg[i][k]);
+}
+
+static uint32_t fnv(uint32_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t k = 0; k < n; k++) h = (h ^ b[k]) * 16777619u;
+    return h;
+}
+static uint32_t fnv_s(uint32_t h, const char *s) { return fnv(h, s, strlen(s) + 1); }
+
+static uint32_t wg_sig(int i) {
+    uint32_t h = 2166136261u;
+    int up = link_up();
+    h = fnv(h, &up, sizeof(up));
+    if (i == WG_MEDIA) {
+        h = fnv_s(h, media_title); h = fnv_s(h, media_artist); h = fnv_s(h, media_app);
+        h = fnv(h, &media_playing, sizeof(media_playing));
+    } else if (i == WG_NAV) {
+        int live = nav_banner_live(), ml = mirror_live();
+        h = fnv(h, &live, sizeof(live)); h = fnv(h, &ml, sizeof(ml));
+        if (live) {
+            const link_shm_t *n = link_shm;
+            h = fnv(h, &n->nav_maneuver, 4); h = fnv(h, &n->nav_dist_m, 4); h = fnv(h, &n->nav_rem_m, 4);
+            h = fnv(h, &n->nav_rem_s, 4); h = fnv_s(h, n->nav_road); h = fnv_s(h, n->nav_instr);
+        }
+    } else if (i == WG_NOTIFS && up) {
+        int idx[LINK_MAX_NOTIFS];
+        int n = sorted_notifs(idx);
+        h = fnv(h, &n, sizeof(n));
+        for (int k = 0; k < n && k < 2; k++) {
+            h = fnv_s(h, link_shm->notifs[idx[k]].key);
+            h = fnv_s(h, link_shm->notifs[idx[k]].title);
+            h = fnv_s(h, link_shm->notifs[idx[k]].text);
+        }
+    } else if (i == WG_CONTACTS && up) {
+        uint32_t c = link_shm->contact_count;
+        h = fnv(h, &c, sizeof(c));
+        for (uint32_t k = 0; k < c && k < 8; k++) h = fnv_s(h, link_shm->contacts[k].name);
+    }
+    return h | 1u;
+}
+
+static void wg_compose(void) {
+    int y = WG_Y0 - (int)lroundf(wg_scroll);
+    int cy0 = (WG_Y0 - 6) * SS, cy1 = WG_Y1 * SS, bw = WG_BW * SS;
+    for (int i = 0; i < WG_COUNT; i++) {
+        int bh = (wg_h[i] + WG_BAND_EXTRA) * SS, top = (y - WG_BAND_TOP) * SS;
+        y += wg_h[i] + WG_GAP;
+        if (top + bh <= cy0 || top >= cy1) continue;
+        if (wg_sig_done[i] != wg_sig(i)) { wg_bake(i); wg_sig_done[i] = wg_sig(i); }
+        for (int r = 0; r < bh; r++) {
+            int sy = top + r;
+            if (sy < cy0 || sy >= cy1) continue;
+            const uint32_t *src = &wg_band[i][r * bw];
+            uint32_t *dst = &backbuf[sy * PW];
+            for (int x = (WG_X - 12) * SS; x < bw; x++) {
+                uint32_t px = src[x], a = px >> 24;
+                if (!a) continue;
+                dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, dst[x]) | 0xFF000000u);
+            }
+        }
+    }
+}
+
+static void wg_rail(void) {
+    float view = (float)(WG_Y1 - WG_Y0), total = (float)wg_total();
+    float th = 428.0f * view / total, f = wg_max() > 0.0f ? wg_scroll / wg_max() : 0.0f;
+    if (f < 0.0f) f = 0.0f; else if (f > 1.0f) f = 1.0f;
+    fill_rounded_pill(68, 60, 3, 428, 1, COL_WHITE, 26);
+    fill_rounded_pill(67, 60 + (int)((428.0f - th) * f), 5, (int)th, 2, COL_BMW_GLOW, 220);
+}
+
+static void render_widgets(void) {
+    wg_scroll_update();
+    wg_compose();
+    /* Taps: run the cards' hit tests with drawing clipped away */
+    if (touch_released) {
+        int c0 = clip_y0, c1 = clip_y1;
+        clip_y0 = clip_y1 = 0;
+        int y = WG_Y0 - (int)lroundf(wg_scroll);
+        for (int i = 0; i < WG_COUNT; i++) {
+            if (y + wg_h[i] > WG_Y0 && y < WG_Y1) wg_content(i, y);
+            y += wg_h[i] + WG_GAP;
+        }
+        clip_y0 = c0; clip_y1 = c1;
+    }
+    wg_rail();
+}
+
+/* Swipe frames redraw only the widget column over the live map. */
+#define WG_RX0 56
+#define WG_RX1 516
+static int wg_fast_ok = 0;
+static void wg_fast_frame(void) {
+    if (mirror_live()) {
+        render_mirror_clip(WG_RX0, 44, WG_RX1, 512);
+    } else {
+        int ox = (int)map_cam_x * SS, oy = (int)map_cam_y * SS;
+        for (int y = 44 * SS; y < 512 * SS; y++)
+            memcpy(&backbuf[y * PW + WG_RX0 * SS], &world_map[(y + oy) * WMW + ox + WG_RX0 * SS], (size_t)(WG_RX1 - WG_RX0) * SS * 4);
+    }
+    apply_vignette_clip(WG_RX0, WG_RX1, 44, 512);
+    wg_scroll_update();
+    wg_compose();
+    wg_rail();
+    present_fb_region(WG_RX0, 44, WG_RX1, 512);
+}
+
 static void render_home(int aa_live) {
     (void)aa_live;
     /* Map drag-to-pan and recentre animation */
@@ -2244,48 +2663,7 @@ static void render_home(int aa_live) {
     if (hit_box(16, 216, 48, 48)) current_view = VIEW_VEHICLE;
     if (hit_box(16, 288, 48, 48)) current_view = VIEW_SYSTEM;
 
-    /* Card 1: Suggestions */
-    const int cx0 = 80, cw = 424;
-    draw_slab_card(cx0, 48, cw, 176, 12);
-    ico_suggest(110, 72, COL_TEXT_2, 255);
-    draw_text_sz(124, text_top_for_cy(72, 16.0f), "Suggestions", COL_TEXT_2, 16.0f);
-    const int tile_cx[3] = {167, 292, 417};
-    for (int i = 0; i < 3; i++) draw_tile(tile_cx[i], 96, i);
-    draw_tile_label(tile_cx[0], 152, "Weather", 0);
-    draw_tile_label(tile_cx[1], 152, "My Modes", 0);
-    draw_tile_label(tile_cx[1], 170, "and My Modes", 1);
-    draw_tile_label(tile_cx[2], 152, "Connected-", 0);
-    draw_tile_label(tile_cx[2], 170, "Drive", 0);
-    if (hit_box(tile_cx[1] - 48, 88, 96, 104)) current_view = VIEW_SYSTEM;
-    if (hit_box(tile_cx[2] - 48, 88, 96, 104)) current_view = VIEW_VEHICLE;
-
-    /* Card 2: Now playing */
-    draw_slab_card(cx0, 240, cw, 208, 12);
-    int has_media = link_up() && media_title[0];
-    if (has_media && strstr(media_app, "Spotify")) ico_spotify(112, 264);
-    else ico_music(112, 264, COL_TEXT_2, 255);
-    draw_text_sz(128, text_top_for_cy(264, 16.0f), has_media ? media_app : "Media", COL_TEXT_2, 16.0f);
-    text_clip_x1 = 376; text_fade_w = 32;
-    draw_text_ex(FACE_MED, 104, 280, has_media ? media_title : "Nothing playing", COL_WHITE, 34.0f, 255);
-    text_clip_x1 = 376; text_fade_w = 26;
-    draw_text_b(104, 324, has_media ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"),
-                COL_TEXT_2, 16.0f);
-    text_clip_x1 = 1 << 30; text_fade_w = 0;
-    draw_media_art(392, 256, 88);
-
-    const int ccy = 400;
-    const int ctl_x[4] = {128, 208, 288, 436};
-    uint8_t ca = has_media ? 245 : 110;
-    ico_track(ctl_x[0], ccy, -1, COL_WHITE, ca);
-    if (media_playing) ico_pause(ctl_x[1], ccy, COL_WHITE, ca);
-    else ico_play_outline(ctl_x[1], ccy, COL_WHITE, ca);
-    ico_track(ctl_x[2], ccy, 1, COL_WHITE, ca);
-    ico_target(ctl_x[3], ccy, COL_WHITE, 235);
-
-    if (has_media && hit_box(ctl_x[0] - 26, ccy - 26, 52, 52)) link_cmd("media prev");
-    if (has_media && hit_box(ctl_x[1] - 26, ccy - 26, 52, 52)) link_cmd("media toggle");
-    if (has_media && hit_box(ctl_x[2] - 26, ccy - 26, 52, 52)) link_cmd("media next");
-    if (hit_box(ctl_x[3] - 26, ccy - 26, 52, 52) || hit_box(104, 276, 264, 70)) current_view = VIEW_MEDIA;
+    render_widgets();
 
     /* Map overlay buttons */
     draw_map_buttons(live_map);
@@ -3062,6 +3440,16 @@ int main(void) {
         int aa_live = (aa_shm && aa_shm->magic == AA_SHM_MAGIC && aa_shm->active == 1);
         frame_aa_live = aa_live;
 
+        /* Widget swipe fast path: a press in the stack (or its snap animation) redraws only the column */
+        {
+            int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= 44 && press_y0 < 508;
+            int col_active = (touch_down && in_col) || (!touch_down && wg_animating());
+            if (wg_fast_ok && col_active && !touch_released && current_view == VIEW_HOME && !map_full && !aa_live &&
+                !aa_fullscreen && !ringing && !toast_visible()) {
+                wg_fast_frame();
+                continue;
+            }
+        }
         /* Live-map fast path: while nothing but the map changes on Home, redraw only the map area
          * right of the cards for each new video frame; the full UI is rebuilt every 500 ms or on input. */
         {
@@ -3069,7 +3457,7 @@ int main(void) {
             static int last_full_live_home = 0;
             static uint32_t drawn_seq = 0;
             int live = !aa_live && !aa_fullscreen && mirror_live();
-            int quiet = !touch_down && !touch_just_pressed && !touch_up_event && !ringing && !toast_visible();
+            int quiet = !touch_down && !touch_just_pressed && !touch_up_event && !ringing && !toast_visible() && !wg_animating();
             int mode = map_full ? 2 : (current_view == VIEW_HOME ? 1 : 0);
             if (live) {
                 if (mirror_landscape()) map_send_layout();
@@ -3108,6 +3496,7 @@ int main(void) {
             car_full_ms = frame_ms;
             if (current_view != VIEW_VEHICLE) car_bg_valid = 0;
         }
+        wg_fast_ok = 0; /* set again below if this full frame is Home */
         render_map(aa_live);
 
         if (map_full && !aa_live) {
@@ -3128,7 +3517,7 @@ int main(void) {
             draw_status_bar(bat_pct, temp_d / 10.0f);
             draw_link_status();
 
-            if (current_view == VIEW_HOME) render_home(aa_live);
+            if (current_view == VIEW_HOME) { render_home(aa_live); wg_fast_ok = !map_full; }
             else if (current_view == VIEW_SPORT) render_sport(temp_d / 10.0f);
             else if (current_view == VIEW_MEDIA) render_media();
             else if (current_view == VIEW_APPS) render_apps();
