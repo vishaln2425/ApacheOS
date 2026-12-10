@@ -37,6 +37,11 @@
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#include "stb_image.h"
 #include "font_roboto.h"
 #include "assets.h"
 #include "car3d.h"
@@ -1515,30 +1520,18 @@ static void draw_poi(float x, float y, int kind) {
     }
 }
 
-/* Optional picture map (tools/make_map_image.py): "AMAP", u32 w, u32 h, then w*h RGB bytes. It is
- * cover-scaled (bilinear) into the world buffer and replaces the vector map when present. */
+/* Optional picture map (tools/make_map_image.py writes map.jpg). It is cover-scaled (bilinear) into
+ * the world buffer and replaces the vector map when present. */
 static int load_map_image(void) {
-    const char *paths[] = { getenv("APACHEOS_MAP"), "/usr/share/apacheos/map.amap",
-                            "rootfs/usr/share/apacheos/map.amap", "../rootfs/usr/share/apacheos/map.amap" };
-    FILE *f = NULL;
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !f; i++)
-        if (paths[i]) f = fopen(paths[i], "rb");
-    if (!f) return 0;
-    uint8_t hdr[12];
-    uint32_t iw = 0, ih = 0;
+    const char *paths[] = { getenv("APACHEOS_MAP"), "/usr/share/apacheos/map.jpg",
+                            "rootfs/usr/share/apacheos/map.jpg", "../rootfs/usr/share/apacheos/map.jpg" };
     uint8_t *px = NULL;
-    int ok = 0;
-    if (fread(hdr, 1, 12, f) == 12 && memcmp(hdr, "AMAP", 4) == 0) {
-        iw = hdr[4] | hdr[5] << 8 | hdr[6] << 16 | (uint32_t)hdr[7] << 24;
-        ih = hdr[8] | hdr[9] << 8 | hdr[10] << 16 | (uint32_t)hdr[11] << 24;
-        if (iw >= 2 && ih >= 2 && iw <= 8192 && ih <= 8192) {
-            size_t n = (size_t)iw * ih * 3;
-            px = malloc(n);
-            ok = px && fread(px, 1, n, f) == n;
-        }
-    }
-    fclose(f);
-    if (!ok) { free(px); return 0; }
+    int w = 0, h = 0, n = 0;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !px; i++)
+        if (paths[i]) px = stbi_load(paths[i], &w, &h, &n, 3);
+    if (!px) return 0;
+    if (w < 2 || h < 2) { stbi_image_free(px); return 0; }
+    uint32_t iw = (uint32_t)w, ih = (uint32_t)h;
     float sc = fmaxf((float)WMW / iw, (float)WMH / ih);
     float ox = ((float)iw - WMW / sc) * 0.5f, oy = ((float)ih - WMH / sc) * 0.5f;
     for (int y = 0; y < WMH; y++) {
@@ -1563,7 +1556,7 @@ static int load_map_image(void) {
             world_map[y * WMW + x] = c;
         }
     }
-    free(px);
+    stbi_image_free(px);
     return 1;
 }
 

@@ -154,9 +154,9 @@ jobs:
           cp build/apacheos-ui-bionic build/rootfs/usr/bin/apacheos-ui-bionic
           cp tools/gpu/gpu-env build/rootfs/usr/bin/gpu-env
           chmod +x build/rootfs/usr/bin/gpu-probe build/rootfs/usr/bin/gpu-env build/rootfs/usr/bin/apacheos-ui-bionic
-          if [ -f rootfs/usr/share/apacheos/map.amap ]; then
+          if [ -f rootfs/usr/share/apacheos/map.jpg ]; then
             mkdir -p build/rootfs/usr/share/apacheos
-            cp rootfs/usr/share/apacheos/map.amap build/rootfs/usr/share/apacheos/map.amap
+            cp rootfs/usr/share/apacheos/map.jpg build/rootfs/usr/share/apacheos/map.jpg
           fi
           echo "apacheos-rtr" > build/rootfs/etc/hostname
           cd build/rootfs
