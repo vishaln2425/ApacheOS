@@ -291,7 +291,8 @@ enum {
     VIEW_VEHICLE = 4,
     VIEW_SYSTEM = 5,
     VIEW_PHONE = 6,
-    VIEW_NOTIFS = 7
+    VIEW_NOTIFS = 7,
+    VIEW_CHARGING = 8
 };
 static int current_view = VIEW_HOME;
 static int brightness_level = 225;
@@ -346,8 +347,8 @@ enum { FACE_MED = 0, FACE_BOLD = 1, FACE_LIGHT = 2 };
 static stbtt_fontinfo font_face[3];
 static int font_ready = 0;
 static uint8_t gamma_lut[256];
-#define NUM_FONT_SIZES 12
-static const float font_sizes[NUM_FONT_SIZES] = {11.0f, 12.0f, 13.0f, 15.0f, 16.0f, 18.0f, 20.0f, 22.0f, 26.0f, 34.0f, 40.0f, 60.0f};
+#define NUM_FONT_SIZES 13
+static const float font_sizes[NUM_FONT_SIZES] = {11.0f, 12.0f, 13.0f, 15.0f, 16.0f, 18.0f, 20.0f, 22.0f, 26.0f, 34.0f, 40.0f, 60.0f, 132.0f};
 typedef struct {
     uint8_t *bmp;
     int w, h, xoff, yoff;
@@ -1773,6 +1774,8 @@ static void glass_button(int x, int y, int w, int h, int r) {
     fill_rect_alpha(x + r, y + 1, w - 2 * r, 1, COL_WHITE, 44);
 }
 
+static void open_charging(void);
+
 static void draw_status_bar(int bat_pct, float temp_c) {
     /* Top-left drive-ready indicator */
     stroke_rounded(16, 13, 25, 12, 3.0f, 1.4f, 0xFF3DDC84, 255);
@@ -1792,6 +1795,7 @@ static void draw_status_bar(int bat_pct, float temp_c) {
     ico_bt(876, cy, COL_WHITE, 235);
     ico_wifi(899, cy - 1, COL_WHITE, 235);
     ico_battery_h(916, cy - 5, bat_pct, COL_WHITE, 230);
+    if (hit_box(906, 2, 40, 38)) open_charging();
     ico_avatar(954, cy);
 
     time_t now = time(NULL);
@@ -3751,7 +3755,10 @@ static void compose_rows(int y0, int y1, int off_old, int off_new, uint32_t t) {
 
 /* p: linear progress 0..1. Content glides in from the side it belongs to while the old screen
  * drifts the other way and fades; status bar cross-fades in place; the dock stays live. */
+static void warp_compose(float p);
+static int trans_kind;
 static void trans_compose(float p) {
+    if (trans_kind == 1) { warp_compose(p); return; }
     float e = ease_out_quart(p);
     float fade = ease_out_quart(p * 1.15f);
     uint32_t t = (uint32_t)(fade * 256.0f);
@@ -3761,6 +3768,270 @@ static void trans_compose(float p) {
     compose_rows(0, 44 * SS, 0, 0, t);
     compose_rows(44 * SS, content_end, oo, on, t);
     if (trans_dock_live) dock_paint();
+}
+
+/* ---- Warp transition (iDrive X full-screen map / charging): the old screen smears into
+ * horizontal light streaks under a blue bloom that sweeps across, and the new screen resolves
+ * out of the blue wash, blurred first and then sharp. ---- */
+static int trans_kind = 0, trans_ms = TRANS_MS;
+#define WARP_MS 780
+static float smooth01(float a, float b, float x) {
+    float t = (x - a) / (b - a);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void blur_row(const uint32_t *src, uint32_t *dst, int n, int r, uint32_t *sr, uint32_t *sg, uint32_t *sb) {
+    if (r < 1) { memcpy(dst, src, (size_t)n * 4); return; }
+    sr[0] = sg[0] = sb[0] = 0;
+    for (int x = 0; x < n; x++) {
+        uint32_t c = src[x];
+        sr[x + 1] = sr[x] + ((c >> 16) & 255);
+        sg[x + 1] = sg[x] + ((c >> 8) & 255);
+        sb[x + 1] = sb[x] + (c & 255);
+    }
+    /* sums stay under 2^20, so a 12-bit reciprocal keeps the product within 32 bits */
+    const uint32_t inv_in = 4096u / (uint32_t)(2 * r + 1);
+    for (int x = 0; x < n; x++) {
+        int a = x - r, b = x + r + 1;
+        uint32_t inv = inv_in;
+        if (a < 0 || b > n) {
+            if (a < 0) a = 0;
+            if (b > n) b = n;
+            inv = 4096u / (uint32_t)(b - a);
+        }
+        uint32_t R = ((sr[b] - sr[a]) * inv) >> 12, G = ((sg[b] - sg[a]) * inv) >> 12, B = ((sb[b] - sb[a]) * inv) >> 12;
+        dst[x] = 0xFF000000u | (R << 16) | (G << 8) | B;
+    }
+}
+
+typedef struct { float p; const uint16_t *light; } warp_ctx;
+static void warp_slice(int i0, int i1, void *vctx) {
+    const warp_ctx *c = (const warp_ctx *)vctx;
+    float p = c->p;
+    float eo = smooth01(0.0f, 0.55f, p), ei = smooth01(0.30f, 1.0f, p);
+    int ro = (int)(eo * 46.0f * SS), rn = (int)((1.0f - ei) * 60.0f * SS);
+    uint32_t t = (uint32_t)(smooth01(0.26f, 0.72f, p) * 256.0f);
+    uint32_t tint = (uint32_t)((1.0f - ei) * 0.62f * 256.0f);
+    uint32_t *buf = malloc(sizeof(uint32_t) * (size_t)(PW * 2 + (PW + 1) * 3));
+    if (!buf) return;
+    uint32_t *A = buf, *B = buf + PW, *sr = buf + 2 * PW, *sg = sr + PW + 1, *sb = sg + PW + 1;
+    /* While every visible layer is smeared, adjacent scanlines are indistinguishable: compute one
+     * row in two and copy it down (halves the cost in the middle of the warp). */
+    int pair = (t >= 256 || ro >= 4 * SS) && (t == 0 || rn >= 4 * SS);
+    for (int y = i0; y < i1; y += pair ? 2 : 1) {
+        if (t < 256) blur_row(&snap_old[y * PW], A, PW, ro, sr, sg, sb);
+        if (t > 0) blur_row(&snap_new[y * PW], B, PW, rn, sr, sg, sb);
+        /* streaks: each scanline gets its own brightness so the light reads as horizontal rays */
+        uint32_t h = (uint32_t)(y / SS) * 2654435761u;
+        uint32_t rowk = 184 + (((h >> 16) & 255) * 128 >> 8); /* 0.72..1.22 in 1/256 */
+        uint32_t *d = &backbuf[y * PW];
+        for (int x = 0; x < PW; x++) {
+            uint32_t m;
+            if (t == 0) m = A[x];
+            else {
+                uint32_t n = tint ? mix256(B[x], 0xFF0E3A8C, tint) : B[x];
+                m = t >= 256 ? n : mix256(A[x], n, t);
+            }
+            uint32_t L = (c->light[x] * rowk) >> 8;
+            if (L > 256) L = 256;
+            if (L) {
+                /* screen-blend a cyan-blue light: c += (255 - c) * L * k */
+                uint32_t r = (m >> 16) & 255, g = (m >> 8) & 255, b = m & 255;
+                r += ((255 - r) * L * 108) >> 16;
+                g += ((255 - g) * L * 184) >> 16;
+                b += ((255 - b) * L * 246) >> 16;
+                m = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+            d[x] = m;
+        }
+        if (pair && y + 1 < i1) memcpy(&backbuf[(y + 1) * PW], d, (size_t)PW * 4);
+    }
+    free(buf);
+}
+
+static void warp_compose(float p) {
+    static uint16_t light[PW];
+    float bump = sinf(3.14159265f * smooth01(0.0f, 0.92f, p));
+    float front = -0.45f + 1.9f * smooth01(0.0f, 0.82f, p);
+    for (int x = 0; x < PW; x++) {
+        float fx = (float)x / (float)PW;
+        if (trans_dir < 0) fx = 1.0f - fx;
+        float d = (fx - front) / 0.30f;
+        float l = bump * (0.32f + 0.95f * expf(-d * d));
+        light[x] = (uint16_t)((l > 1.0f ? 1.0f : l) * 256.0f);
+    }
+    warp_ctx c = {p, light};
+    par_for(PH, warp_slice, &c);
+}
+
+/* ---- Charging screen: flowing blue liquid, "CHARGING" label, big rolling percentage ---- */
+static int chg_prev_view = VIEW_HOME, chg_from = 0, chg_press_ok = 0;
+static int drawn_view = -1, drawn_full = 0;
+static uint64_t chg_t0 = 0;
+static int g_bat_pct = 0, g_charging = 0, g_fast = 0;
+#define LQ_CELL 8
+#define LQ_W (W / LQ_CELL + 2)
+#define LQ_H (H / LQ_CELL + 2)
+static uint32_t lq[LQ_W * LQ_H];
+
+static void open_charging(void) {
+    if (current_view == VIEW_CHARGING) return;
+    chg_prev_view = current_view;
+    current_view = VIEW_CHARGING;
+    chg_press_ok = 0;
+    chg_t0 = frame_ms + WARP_MS; /* the reveal starts once the warp has landed */
+    chg_from = g_bat_pct > 40 ? g_bat_pct - 37 : 0;
+}
+
+static void liquid_rows(int i0, int i1, void *ctx) {
+    float tm = *(const float *)ctx;
+    const float dr = 6, dg = 30, db = 90, mr = 28, mg = 112, mb = 205;
+    for (int gy = i0; gy < i1; gy++) {
+        float v = (float)gy / (LQ_H - 1);
+        for (int gx = 0; gx < LQ_W; gx++) {
+            float u = (float)gx / (LQ_W - 1) * 1.7f;
+            float a = sinf(u * 2.2f + tm * 0.35f + 1.3f * sinf(v * 1.9f - tm * 0.27f));
+            float b = sinf(v * 2.6f - tm * 0.31f + 1.5f * sinf(u * 1.7f + tm * 0.22f));
+            float c = sinf((u + v) * 1.6f + tm * 0.18f + a * 0.9f);
+            float f = 0.5f + 0.22f * a + 0.18f * b + 0.10f * c;
+            float k1 = fabsf(sinf(u * 3.0f + b * 2.2f + tm * 0.5f)), k2 = fabsf(sinf(v * 3.4f + a * 2.0f - tm * 0.4f));
+            k1 *= k1; k1 *= k1; k1 *= k1;
+            k2 *= k2; k2 *= k2; k2 *= k2;
+            float caust = k1 * 0.45f + k2 * 0.35f;
+            float ex = u / 1.7f - 0.5f, ey = v - 0.5f, e = 1.0f - 0.9f * (ex * ex * 1.4f + ey * ey * 2.0f);
+            float r = (dr + (mr - dr) * f + caust * 120.0f) * e, g = (dg + (mg - dg) * f + caust * 175.0f) * e,
+                  bl = (db + (mb - db) * f + caust * 230.0f) * e;
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (bl > 255) bl = 255;
+            if (r < 0) r = 0;
+            if (g < 0) g = 0;
+            if (bl < 0) bl = 0;
+            lq[gy * LQ_W + gx] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+        }
+    }
+}
+static void liquid_cells(float tm) { par_for(LQ_H, liquid_rows, &tm); }
+
+static void liquid_slice(int i0, int i1, void *ctx) {
+    (void)ctx;
+    static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    const int cs = LQ_CELL * SS;
+    int cr[LQ_W], cg[LQ_W], cb[LQ_W];
+    for (int y = i0; y < i1; y++) {
+        int gy = y / cs, fy = (y % cs) * 256 / cs;
+        const uint32_t *r0 = &lq[gy * LQ_W], *r1 = &lq[(gy + 1) * LQ_W];
+        for (int gx = 0; gx < LQ_W; gx++) {
+            uint32_t a = r0[gx], b = r1[gx];
+            cr[gx] = (int)((a >> 16) & 255) * (256 - fy) + (int)((b >> 16) & 255) * fy;
+            cg[gx] = (int)((a >> 8) & 255) * (256 - fy) + (int)((b >> 8) & 255) * fy;
+            cb[gx] = (int)(a & 255) * (256 - fy) + (int)(b & 255) * fy;
+        }
+        uint32_t *d = &backbuf[y * PW];
+        const uint8_t *bay = bayer[y & 3];
+        for (int gx = 0, x = 0; x < PW; gx++) {
+            int R = cr[gx], G = cg[gx], B = cb[gx];
+            int dR = (cr[gx + 1] - R) / cs, dG = (cg[gx + 1] - G) / cs, dB = (cb[gx + 1] - B) / cs;
+            for (int k = 0; k < cs && x < PW; k++, x++) {
+                int dv = bay[x & 3] * 16;
+                d[x] = 0xFF000000u | ((uint32_t)((R + dv) >> 8) << 16) | ((uint32_t)((G + dv) >> 8) << 8) | (uint32_t)((B + dv) >> 8);
+                R += dR; G += dG; B += dB;
+            }
+        }
+    }
+}
+
+static void draw_big_number_raw(const char *num, int x, int y, float smear, uint8_t a) {
+    int nw = measure_text_ex(FACE_LIGHT, num, 132.0f);
+    for (int k = 1; k <= 2; k++) {
+        draw_text_ex(FACE_LIGHT, x - 2 * k, y, num, 0xFF9FD0FF, 132.0f, (uint8_t)(a * 0.12f));
+        draw_text_ex(FACE_LIGHT, x + 2 * k, y, num, 0xFF9FD0FF, 132.0f, (uint8_t)(a * 0.12f));
+    }
+    if (smear > 1.0f) {
+        for (int k = -2; k <= 2; k++) {
+            if (!k) continue;
+            draw_text_ex(FACE_LIGHT, x, y + (int)(k * smear / 2.0f), num, COL_WHITE, 132.0f, (uint8_t)(a * 0.2f));
+        }
+        draw_text_ex(FACE_LIGHT, x, y, num, COL_WHITE, 132.0f, (uint8_t)(a * 0.6f));
+    } else {
+        draw_text_ex(FACE_LIGHT, x, y, num, COL_WHITE, 132.0f, a);
+    }
+    draw_text_ex(FACE_LIGHT, x + nw + 12, y + 70, "%", COL_TEXT_2, 40.0f, a);
+}
+
+/* The glowing number is baked (on black and on white, for exact alpha) into a cached layer and
+ * only re-baked while it counts or fades; afterwards each frame just composites it. */
+#define NUM_LW 640
+#define NUM_LH 220
+static uint32_t num_layer[NUM_LW * SS * NUM_LH * SS], num_b[NUM_LW * SS * NUM_LH * SS], num_w[NUM_LW * SS * NUM_LH * SS];
+static char num_key[48];
+
+static void draw_big_number(const char *num, int cx, int y, float smear, uint8_t a) {
+    int nw = measure_text_ex(FACE_LIGHT, num, 132.0f), pw = measure_text_ex(FACE_LIGHT, "%", 40.0f);
+    int x = cx - (nw + 12 + pw) / 2, lx = cx - NUM_LW / 2, ly = y - 40;
+    char key[48];
+    snprintf(key, sizeof(key), "%s|%d|%d|%d", num, (int)smear, a, y);
+    int bw = NUM_LW * SS, bh = NUM_LH * SS, n = bw * bh;
+    if (strcmp(key, num_key)) {
+        snprintf(num_key, sizeof(num_key), "%s", key);
+        uint32_t *save = cv;
+        int sw = cv_w, sh = cv_h, c0 = clip_y0, c1 = clip_y1;
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t *buf = pass ? num_w : num_b, fill = pass ? 0xFFFFFFFFu : 0xFF000000u;
+            for (int k = 0; k < n; k++) buf[k] = fill;
+            set_canvas(buf, bw, bh);
+            clip_y0 = 0; clip_y1 = bh;
+            draw_big_number_raw(num, x - lx, y - ly, smear, a);
+        }
+        set_canvas(save, sw, sh);
+        clip_y0 = c0; clip_y1 = c1;
+        for (int k = 0; k < n; k++) {
+            uint32_t b = num_b[k], w = num_w[k];
+            int d = (int)(((w >> 16) & 255) - ((b >> 16) & 255)) + (int)(((w >> 8) & 255) - ((b >> 8) & 255)) + (int)((w & 255) - (b & 255));
+            int al = 255 - d / 3;
+            if (al < 0) al = 0; else if (al > 255) al = 255;
+            num_layer[k] = ((uint32_t)al << 24) | (b & 0xFFFFFFu);
+        }
+    }
+    for (int r = 0; r < bh; r++) {
+        int sy = ly * SS + r;
+        if (sy < 0 || sy >= PH) continue;
+        const uint32_t *src = &num_layer[r * bw];
+        uint32_t *dst = &backbuf[sy * PW + lx * SS];
+        for (int c = 0; c < bw; c++) {
+            uint32_t px = src[c], al = px >> 24;
+            if (al) dst[c] = al == 255 ? (px | 0xFF000000u) : (premul_over(px, dst[c]) | 0xFF000000u);
+        }
+    }
+}
+
+static void render_charging(void) {
+    float tm = ((float)frame_ms - (float)chg_t0) / 1000.0f;
+    liquid_cells(tm + 40.0f);
+    par_for(PH, liquid_slice, NULL);
+
+    float la = smooth01(0.05f, 0.6f, tm);
+    if (la > 0.0f) {
+        const char *w1 = g_charging ? (g_fast ? "FAST" : "") : "BATTERY";
+        const char *w2 = g_charging ? "CHARGING" : "";
+        int a = measure_text_ex(FACE_BOLD, w1, 16.0f), b = measure_text_ex(FACE_MED, w2, 16.0f);
+        int gap = (w1[0] && w2[0]) ? 6 : 0, x = 512 - (a + gap + b) / 2;
+        int y = 150 - (int)((1.0f - la) * 10.0f);
+        draw_text_ex(FACE_BOLD, x, y, w1, COL_WHITE, 16.0f, (uint8_t)(255 * la));
+        draw_text_ex(FACE_MED, x + a + gap, y, w2, 0xFFD6E6FF, 16.0f, (uint8_t)(235 * la));
+    }
+    float na = smooth01(0.25f, 0.75f, tm);
+    if (na > 0.0f) {
+        float k = ease_out_quart(smooth01(0.25f, 1.9f, tm)), k2 = ease_out_quart(smooth01(0.25f, 1.9f, tm - 0.03f));
+        float v = chg_from + (g_bat_pct - chg_from) * k, speed = (k - k2) / 0.03f * (g_bat_pct - chg_from);
+        char num[8];
+        snprintf(num, sizeof(num), "%d", (int)(v + 0.5f));
+        float smear = speed * 0.22f;
+        if (smear > 22.0f) smear = 22.0f;
+        draw_big_number(num, 512, 196 + (int)((1.0f - na) * 18.0f), smear, (uint8_t)(255 * na));
+    }
 }
 
 /* ---- Overlays (0: touch ripple, 1: toast) ---- */
@@ -3897,6 +4168,7 @@ int main(void) {
         int volt_uv = 4120000;
         int curr_ua = 420000;
         int temp_d = 200;
+        g_bat_pct = bat_pct; g_charging = 1; g_fast = 1;
         unsigned long total_mb = 906;
         unsigned long free_mb = 778;
         long uptime_s = (long)anim_phase;
@@ -3905,6 +4177,35 @@ int main(void) {
         int volt_uv = read_sysfs_int("/sys/class/power_supply/battery/voltage_now", 0);
         int curr_ua = read_sysfs_int("/sys/class/power_supply/battery/current_now", 0);
         int temp_d = read_sysfs_int("/sys/class/power_supply/battery/temp", 300);
+        int charging = 0;
+        {
+            char st[16] = "";
+            FILE *sf = fopen("/sys/class/power_supply/battery/status", "r");
+            if (sf) { if (!fgets(st, sizeof(st), sf)) st[0] = 0; fclose(sf); }
+            charging = !strncmp(st, "Charging", 8) || !strncmp(st, "Full", 4);
+        }
+        /* This kernel's fuel gauge reports capacity -1 (Android computes it in userspace), so
+         * estimate from the cell voltage, corrected for the charge/discharge current. */
+        if (bat_pct < 0 || bat_pct > 100) {
+            static const float ocv[11] = {3.40f, 3.68f, 3.74f, 3.77f, 3.79f, 3.82f, 3.87f, 3.92f, 3.98f, 4.06f, 4.18f};
+            float v = (float)volt_uv / 1e6f, i = fabsf((float)curr_ua) / 1e6f;
+            v += charging ? -i * 0.12f : i * 0.12f;
+            float pct = 0.0f;
+            if (v >= ocv[10]) pct = 100.0f;
+            else for (int k = 0; k < 10; k++)
+                if (v >= ocv[k] && v < ocv[k + 1]) pct = (k + (v - ocv[k]) / (ocv[k + 1] - ocv[k])) * 10.0f;
+            static float smooth = -1.0f;
+            smooth = smooth < 0.0f ? pct : smooth + (pct - smooth) * 0.02f;
+            bat_pct = (int)(smooth + 0.5f);
+        }
+        g_bat_pct = bat_pct;
+        g_charging = charging;
+        g_fast = charging && abs(curr_ua) > 1500000;
+        {
+            static int last_chg = -1;
+            if (last_chg == 0 && charging && !ringing) open_charging();
+            last_chg = charging;
+        }
 
         struct sysinfo si;
         sysinfo(&si);
@@ -3918,7 +4219,7 @@ int main(void) {
 
         /* Screen change in progress: composite the two snapshots; a touch finishes it at once */
         if (trans_active) {
-            float p = (float)(mono_ms() - trans_t0) / (float)TRANS_MS;
+            float p = (float)(mono_ms() - trans_t0) / (float)trans_ms;
             if (p >= 1.0f || touch_just_pressed || ringing) {
                 trans_active = 0;
                 force_full = 1;
@@ -3929,6 +4230,20 @@ int main(void) {
             }
         }
         if (touch_just_pressed && !ringing) ripple_start(touch_x, touch_y);
+
+        /* Charging screen animates every frame on its own; a tap returns to where you were */
+        if (current_view == VIEW_CHARGING && drawn_view == VIEW_CHARGING && !aa_live && !ringing && !force_full &&
+            !trans_active) {
+            if (touch_just_pressed) chg_press_ok = 1;
+            if (touch_released && chg_press_ok) {
+                chg_press_ok = 0;
+                current_view = chg_prev_view == VIEW_CHARGING ? VIEW_HOME : chg_prev_view;
+            } else {
+                render_charging();
+                ov_present(0, 0, W, H);
+                continue;
+            }
+        }
 
         /* Widget swipe fast path: a press in the stack (or its snap animation) redraws only the column */
         {
@@ -4007,7 +4322,6 @@ int main(void) {
             last_lseq = lseq;
             force_full = 0;
         }
-        static int drawn_view = -1, drawn_full = 0;
         int render_view = current_view, render_full = map_full;
         int view_change = drawn_view >= 0 && (render_view != drawn_view || render_full != drawn_full) && !ringing && !aa_live;
         if (view_change) {
@@ -4016,14 +4330,19 @@ int main(void) {
         }
         wg_fast_ok = 0; /* set again below if this full frame is Home */
         int app_bg = !aa_live && !map_full && (current_view == VIEW_MEDIA || current_view == VIEW_PHONE);
-        if (app_bg) {
+        int chg_view = !aa_live && current_view == VIEW_CHARGING;
+        if (chg_view) {
+            render_charging();
+        } else if (app_bg) {
             build_view_bg(current_view == VIEW_MEDIA);
             memcpy(backbuf, view_bg, sizeof(backbuf));
         } else {
             render_map(aa_live);
         }
 
-        if (map_full && !aa_live) {
+        if (chg_view) {
+            /* drawn above */
+        } else if (map_full && !aa_live) {
             render_map_full(mirror_live());
         } else if (aa_live && aa_fullscreen) {
             /* Fullscreen Android Auto with floating return pill */
@@ -4059,7 +4378,12 @@ int main(void) {
             memcpy(snap_new, backbuf, sizeof(backbuf));
             trans_dir = (render_view == VIEW_HOME && !render_full) ? -1 : 1;
             trans_fade_only = render_full != drawn_full;
-            trans_dock_live = !render_full && !drawn_full;
+            trans_dock_live = !render_full && !drawn_full && render_view != VIEW_CHARGING && drawn_view != VIEW_CHARGING;
+            /* iDrive's warp for opening the full map or the charging screen; leaving the full map warps back */
+            trans_kind = 0;
+            trans_ms = TRANS_MS;
+            if ((render_full && !drawn_full) || render_view == VIEW_CHARGING) { trans_kind = 1; trans_ms = WARP_MS; trans_dir = 1; }
+            else if (drawn_full && !render_full) { trans_kind = 1; trans_ms = 600; trans_dir = -1; }
             trans_active = 1;
             trans_t0 = mono_ms();
             trans_compose(0.0f);
