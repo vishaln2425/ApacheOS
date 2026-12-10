@@ -80,6 +80,8 @@ int mac_init_window(int w, int h, int pw, int ph, const char *title) {
     return 0;
 }
 
+int mac_power_key = 0;
+
 void mac_poll_inputs(int *tx, int *ty, int *tdown, int *running_flag) {
     @autoreleasepool {
         NSEvent *ev;
@@ -90,6 +92,7 @@ void mac_poll_inputs(int *tx, int *ty, int *tdown, int *running_flag) {
             if (ev.type == NSEventTypeKeyDown && ev.keyCode == 53) { /* Esc */
                 *running_flag = 0;
             }
+            if (ev.type == NSEventTypeKeyDown && ev.keyCode == 37 && !ev.isARepeat) mac_power_key = 1; /* L = power key */
             [NSApp sendEvent:ev];
         }
         [NSApp updateWindows];

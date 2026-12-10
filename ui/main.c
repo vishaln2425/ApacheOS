@@ -170,6 +170,7 @@ static struct fb_fix_screeninfo finfo;
 extern int mac_init_window(int w, int h, int pw, int ph, const char *title);
 extern void mac_poll_inputs(int *tx, int *ty, int *tdown, int *running_flag);
 extern void mac_present_fb(const uint32_t *buf, int w, int h);
+extern int mac_power_key; /* 'L' in the preview stands in for the power key */
 #endif
 static size_t fb_size = 0;
 static int fb_page = 0;
@@ -348,6 +349,8 @@ enum {
 };
 static int current_view = VIEW_HOME;
 static int brightness_level = 225;
+static int power_pressed = 0;
+static int screen_off = 0;
 static float climate_left = 24.0f;
 static float climate_right = 21.0f;
 
@@ -405,15 +408,15 @@ enum { FACE_LIGHT, FACE_REGULAR, FACE_MEDIUM, FACE_COUNT };
 /* Left-rail signature, drawn rotated 90 deg CCW (reads bottom to top) */
 #define SIG_TEXT_PREFIX   "Inspired by"
 #define SIG_TEXT_BRAND    "BMW"
-#define SIG_PREFIX_PX     11.5f
-#define SIG_BRAND_PX      13.0f
-#define SIG_BRAND_TRACK   1.0f   /* extra letter spacing in the wordmark, logical px */
-#define SIG_GAP           6      /* either side of the roundel, logical px */
+#define SIG_PREFIX_PX     14.0f
+#define SIG_BRAND_PX      17.0f
+#define SIG_BRAND_TRACK   1.5f   /* extra letter spacing in the wordmark, logical px */
+#define SIG_GAP           7      /* either side of the roundel, logical px */
 #define SIG_COLOR_PREFIX  COL_TXT_SECONDARY /* #8E95A0 */
 #define SIG_COLOR_BRAND   COL_TXT_PRIMARY   /* #F2F4F7 */
 #define SIG_ALPHA_PREFIX  255
 #define SIG_ALPHA_BRAND   217    /* ~85% */
-#define SIG_LOGO_D        15     /* roundel diameter, logical px; sits between "Inspired by" and "BMW" */
+#define SIG_LOGO_D        20     /* roundel diameter, logical px; sits between "Inspired by" and "BMW" */
 #define SIG_LOGO_ALPHA    230
 #define SIG_X             40     /* centre of the rail column */
 #define SIG_CENTER_Y      278    /* midway between the status bar (44) and the bottom bar (512) */
@@ -427,7 +430,7 @@ enum {
     FONT_STATUS, FONT_STATUS_UNIT, FONT_BODY, FONT_SECONDARY, FONT_LABEL, FONT_TEMP, FONT_TEMP_UNIT,
     FONT_TINY, FONT_CAPTION, FONT_BUTTON, FONT_TITLE, FONT_TITLE_L, FONT_HEADLINE, FONT_HEADLINE_L,
     FONT_DISPLAY, FONT_DISPLAY_L, FONT_GAUGE, FONT_HERO, FONT_MAP_CITY, FONT_MAP_TOWN,
-    FONT_SIG_PREFIX, FONT_SIG_BRAND,
+    FONT_SIG_PREFIX, FONT_SIG_BRAND, FONT_SPLASH_PREFIX, FONT_SPLASH_BRAND, FONT_SPLASH_CREDIT,
     FONT_COUNT
 };
 static const TextStyle text_styles[FONT_COUNT] = {
@@ -453,6 +456,9 @@ static const TextStyle text_styles[FONT_COUNT] = {
     [FONT_MAP_TOWN]    = {FACE_REGULAR, 0,  11.0f, 0xFFE2E6F0},        /* map: town name */
     [FONT_SIG_PREFIX]  = {FACE_LIGHT,   0, SIG_PREFIX_PX, SIG_COLOR_PREFIX}, /* left-rail "Inspired by" */
     [FONT_SIG_BRAND]   = {FACE_MEDIUM,  0, SIG_BRAND_PX,  SIG_COLOR_BRAND},  /* left-rail "BMW" wordmark */
+    [FONT_SPLASH_PREFIX] = {FACE_LIGHT,  0, 20.0f, COL_TXT_SECONDARY}, /* boot splash "Inspired by" */
+    [FONT_SPLASH_BRAND]  = {FACE_MEDIUM, 0, 24.0f, COL_TXT_PRIMARY},   /* boot splash "BMW" */
+    [FONT_SPLASH_CREDIT] = {FACE_LIGHT,  0, 12.5f, COL_TXT_SECONDARY}, /* boot splash credit line */
 };
 /* Top of a line box to its baseline, in em (keeps the layouts that were set with Roboto in place) */
 #define TEXT_ASCENT_EM 0.9375f
@@ -1170,9 +1176,9 @@ static void sig_build(void) {
 /* BMW roundel from tools/logo (Wikimedia SVG), rotated 90 deg CCW with the text: dst(x, y) = src(n-1-y, x) */
 static void draw_sig_logo(int cx, int cy) {
 #if SS == 2
-    const uint8_t *src = logo_bmw_30; const int n = LOGO_BMW_30_PX;
+    const uint8_t *src = logo_bmw_40; const int n = LOGO_BMW_40_PX;
 #else
-    const uint8_t *src = logo_bmw_15; const int n = LOGO_BMW_15_PX;
+    const uint8_t *src = logo_bmw_20; const int n = LOGO_BMW_20_PX;
 #endif
     int x0 = cx - n / 2, y0 = cy - n / 2;
     for (int y = 0; y < n; y++) {
@@ -1300,6 +1306,7 @@ static void poll_inputs(void) {
     int r = 1;
     mac_poll_inputs(&touch_x, &touch_y, &touch_down, &r);
     if (!r) running = 0;
+    if (mac_power_key) { mac_power_key = 0; power_pressed = 1; }
     if (touch_down && !prev_touch_down) touch_just_pressed = 1;
     touch_up_event = (!touch_down && prev_touch_down);
 }
@@ -1327,6 +1334,7 @@ static int init_fb(void) {
     return 0;
 }
 
+static int pwr_fd = -1; /* PMIC power key, when it is not on mtk-kpd */
 static void init_inputs(void) {
     char path[64], name[64];
     for (int i = 0; i < 8; i++) {
@@ -1339,6 +1347,8 @@ static void init_inputs(void) {
             touch_fd = fd;
         } else if (strstr(name, "mtk-kpd")) {
             kpd_fd = fd;
+        } else if (pwr_fd < 0 && (strstr(name, "pmic") || strstr(name, "pwrkey") || strstr(name, "power"))) {
+            pwr_fd = fd;
         } else {
             close(fd);
         }
@@ -1386,11 +1396,16 @@ static void poll_inputs(void) {
             }
         }
     }
+    if (pwr_fd >= 0) {
+        while (read(pwr_fd, &ev, sizeof(ev)) == sizeof(ev))
+            if (ev.type == EV_KEY && ev.value == 1 && ev.code == KEY_POWER) power_pressed = 1;
+    }
     if (kpd_fd >= 0) {
         while (read(kpd_fd, &ev, sizeof(ev)) == sizeof(ev)) {
             if (ev.type == EV_KEY && ev.value == 1) {
                 if (ev.code == KEY_VOLUMEUP) write_brightness(brightness_level + 35);
                 if (ev.code == KEY_VOLUMEDOWN) write_brightness(brightness_level - 35);
+                if (ev.code == KEY_POWER) power_pressed = 1;
             }
         }
     }
@@ -5004,6 +5019,192 @@ static void ov_present(int rx0, int ry0, int rx1, int ry1) {
     if (bx1 > bx0 && by1 > by0) present_fb_region(bx0, by0, bx1, by1);
 }
 
+/* ---- Boot / wake splash: "Inspired by (roundel) BMW" and the credit line on black.
+ * The roundel spins in at the centre under a blue bloom, glides into its slot while the words
+ * slide in from either side, a light sweeps the line, a hairline draws out and the credit settles;
+ * then everything fades to black and the UI fades in. A tap skips to the fade. ---- */
+#define SPLASH_TEXT_PREFIX "Inspired by"
+#define SPLASH_TEXT_BRAND  "BMW"
+#define SPLASH_TEXT_CREDIT "Reverse engineered and built by Vishal Nikam"
+#define SPLASH_LOGO_D      32      /* roundel diameter, logical px */
+#define SPLASH_GAP         14      /* roundel to each word */
+#define SPLASH_BRAND_TRACK 3.0f
+#define SPLASH_LINE_CY     282     /* centre of the main line */
+#define SPLASH_CREDIT_Y    330     /* top of the credit line */
+#define SPLASH_RULE_Y      318
+#define SPLASH_RULE_W      260
+#define SPLASH_GLOW        0xFF1C69D4
+#define SPLASH_HOLD_MS     3400    /* fade-out starts here */
+#define SPLASH_FADE_MS     500
+#define SPLASH_REVEAL_MS   650     /* UI fade-in from black */
+
+static int splash_active = 0, splash_reveal = 0;
+static uint64_t splash_t0 = 0;
+
+static float splash_ease(float a, float b, float t) { return ease_out_quart((t - a) / (b - a)); }
+
+static float text_wf_tracked(int st, const char *s, float track) {
+    int n = 0;
+    for (const char *q = s; *q; q++) n += ((unsigned char)*q & 0xC0) != 0x80;
+    return text_wf(st, s) + track * (float)(n > 0 ? n - 1 : 0);
+}
+
+/* Text at a sub-pixel logical x with extra tracking; `sweep` (canvas px, <0 = off) lifts glyphs towards white */
+static void splash_text(int st, float x, float cy, const char *s, uint32_t col, int alpha, float track, float sweep) {
+    if (!font_ready || alpha <= 0) return;
+    if (alpha > 255) alpha = 255;
+    int baseline = (int)lroundf((cy - style_cap[st] * 0.5f + style_cap[st]) * SS);
+    float cx = x * SS;
+    int prev = 0;
+    while (*s) {
+        int cp = utf8_next(&s);
+        cx += text_kern(st, prev, cp);
+        int ix = (int)floorf(cx);
+        int phase = (int)((cx - (float)ix) * GLYPH_PHASES);
+        if (phase >= GLYPH_PHASES) phase = GLYPH_PHASES - 1;
+        CachedGlyph *g = get_glyph(st, style_cp(st, cp), phase);
+        for (int r = 0; r < g->h; r++) {
+            for (int c = 0; c < g->w; c++) {
+                uint32_t ga = gamma_lut[g->bmp[r * g->w + c]];
+                if (ga <= 2) continue;
+                int px = ix + g->xoff + c;
+                uint32_t pc = col;
+                uint32_t a = (ga * (uint32_t)alpha) >> 8;
+                if (sweep >= 0.0f) {
+                    float k = 1.0f - fabsf((float)px - sweep) / (36.0f * SS);
+                    if (k > 0.0f) { pc = lerp_col(col, 0xFFFFFFFF, k * 0.85f); a += (uint32_t)((float)(255 - a) * k * 0.5f * (float)alpha / 255.0f); }
+                }
+                blend_px(px, baseline + g->yoff + r, pc, (uint8_t)(a > 255 ? 255 : a));
+            }
+        }
+        cx += g->advance + (*s ? track * SS : 0.0f);
+        prev = cp;
+    }
+}
+
+/* Roundel at canvas centre (cx, cy), scaled and rotated, premultiplied bilinear */
+static void splash_logo(float cx, float cy, float scale, float ang, int alpha) {
+#if SS == 2
+    const uint8_t *src = logo_bmw_64; const int n = LOGO_BMW_64_PX;
+#else
+    const uint8_t *src = logo_bmw_32; const int n = LOGO_BMW_32_PX;
+#endif
+    if (alpha <= 0 || scale <= 0.01f) return;
+    float ca = cosf(ang), sa = sinf(ang), half = (float)n * 0.5f, rad = half * scale * 1.42f + 2.0f;
+    int x0 = (int)(cx - rad), x1 = (int)(cx + rad), y0 = (int)(cy - rad), y1 = (int)(cy + rad);
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            float dx = ((float)x + 0.5f - cx) / scale, dy = ((float)y + 0.5f - cy) / scale;
+            float u = ca * dx + sa * dy + half - 0.5f, v = -sa * dx + ca * dy + half - 0.5f;
+            int iu = (int)floorf(u), iv = (int)floorf(v);
+            if (iu < -1 || iv < -1 || iu >= n || iv >= n) continue;
+            float fu = u - (float)iu, fv = v - (float)iv, acc[4] = {0, 0, 0, 0};
+            for (int k = 0; k < 4; k++) {
+                int su = iu + (k & 1), sv = iv + (k >> 1);
+                if (su < 0 || sv < 0 || su >= n || sv >= n) continue;
+                float w = ((k & 1) ? fu : 1.0f - fu) * ((k >> 1) ? fv : 1.0f - fv);
+                const uint8_t *p = &src[(sv * n + su) * 4];
+                float pa = (float)p[3] * w;
+                acc[0] += p[0] * pa; acc[1] += p[1] * pa; acc[2] += p[2] * pa; acc[3] += pa;
+            }
+            if (acc[3] < 2.0f) continue;
+            uint32_t col = 0xFF000000u | ((uint32_t)(acc[0] / acc[3]) << 16) | ((uint32_t)(acc[1] / acc[3]) << 8) | (uint32_t)(acc[2] / acc[3]);
+            blend_px(x, y, col, (uint8_t)(acc[3] * (float)alpha / 255.0f));
+        }
+    }
+}
+
+static void splash_glow(float cx, float cy, float r, float peak) {
+    if (peak <= 0.002f) return;
+    int x0 = (int)(cx - r), x1 = (int)(cx + r), y0 = (int)(cy - r), y1 = (int)(cy + r);
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++) {
+            float dx = (float)x - cx, dy = (float)y - cy, d = sqrtf(dx * dx + dy * dy) / r;
+            if (d >= 1.0f) continue;
+            float f = (1.0f - d) * (1.0f - d);
+            blend_px(x, y, SPLASH_GLOW, (uint8_t)(f * peak * 255.0f));
+        }
+}
+
+static void splash_start(void) {
+    splash_active = 1;
+    splash_reveal = 0;
+    splash_t0 = mono_ms();
+}
+
+/* Draws the splash for time t (ms) into backbuf; returns 0 once it has finished */
+static int splash_render(uint32_t t) {
+    memset(backbuf, 0, sizeof(backbuf));
+    if (t >= SPLASH_HOLD_MS + SPLASH_FADE_MS) return 0;
+    float tf = (float)t;
+    float out = t > SPLASH_HOLD_MS ? 1.0f - (tf - SPLASH_HOLD_MS) / SPLASH_FADE_MS : 1.0f;
+    out *= out;
+
+    /* final layout of the main line */
+    float pw = text_wf(FONT_SPLASH_PREFIX, SPLASH_TEXT_PREFIX);
+    float bw = text_wf_tracked(FONT_SPLASH_BRAND, SPLASH_TEXT_BRAND, SPLASH_BRAND_TRACK);
+    float total = pw + SPLASH_GAP * 2 + SPLASH_LOGO_D + bw;
+    float lx = (float)W * 0.5f - total * 0.5f;
+    float logo_cx = lx + pw + SPLASH_GAP + SPLASH_LOGO_D * 0.5f;
+    float cy = (float)SPLASH_LINE_CY;
+
+    /* roundel: spins in large at the centre, then glides into its slot */
+    float li = splash_ease(250.0f, 1250.0f, tf);
+    float glide = splash_ease(1000.0f, 1700.0f, tf);
+    float lcx = (float)W * 0.5f + (logo_cx - (float)W * 0.5f) * glide;
+    float lscale = (0.55f + 0.95f * li) + (1.0f - 1.5f) * glide; /* 0.55 -> 1.5 at the centre, settles to 1.0 */
+    float ang = -1.5708f * (1.0f - li);
+    float bloom = splash_ease(250.0f, 1100.0f, tf) * (1.0f - 0.65f * splash_ease(1100.0f, 2200.0f, tf));
+    splash_glow(lcx * SS, cy * SS, (90.0f - 30.0f * glide) * SS, 0.30f * bloom * out);
+    splash_logo(lcx * SS, cy * SS, lscale * (float)SPLASH_LOGO_D / (float)LOGO_BMW_32_PX, ang, (int)(255.0f * li * out));
+
+    /* words slide in from either side of the roundel */
+    float wp = splash_ease(1150.0f, 1900.0f, tf), wb = splash_ease(1250.0f, 2000.0f, tf);
+    float sweep = -1.0f;
+    if (tf > 2000.0f && tf < 2800.0f) {
+        float sp = (tf - 2000.0f) / 800.0f;
+        sweep = (lx - 40.0f + (total + 80.0f) * sp * sp * (3.0f - 2.0f * sp)) * SS;
+    }
+    splash_text(FONT_SPLASH_PREFIX, lx - 18.0f * (1.0f - wp), cy, SPLASH_TEXT_PREFIX, COL_TXT_SECONDARY, (int)(255.0f * wp * out), 0.0f, sweep);
+    splash_text(FONT_SPLASH_BRAND, logo_cx + SPLASH_LOGO_D * 0.5f + SPLASH_GAP + 18.0f * (1.0f - wb), cy, SPLASH_TEXT_BRAND,
+                COL_TXT_PRIMARY, (int)(242.0f * wb * out), SPLASH_BRAND_TRACK, sweep);
+
+    /* hairline draws out from the centre, brightest in the middle */
+    float rw = splash_ease(1900.0f, 2700.0f, tf) * SPLASH_RULE_W * 0.5f;
+    for (int x = (int)((W * 0.5f - rw) * SS); x < (int)((W * 0.5f + rw) * SS); x++) {
+        float d = fabsf((float)x / SS - W * 0.5f) / (SPLASH_RULE_W * 0.5f);
+        for (int k = 0; k < SS; k++) blend_px(x, SPLASH_RULE_Y * SS + k, 0xFF6A8FD0, (uint8_t)(150.0f * (1.0f - d * d) * out));
+    }
+
+    /* credit fades up, its tracking closing in */
+    float cp = splash_ease(2200.0f, 3100.0f, tf);
+    float ctr = 1.0f + 2.5f * (1.0f - cp);
+    float cw = text_wf_tracked(FONT_SPLASH_CREDIT, SPLASH_TEXT_CREDIT, ctr);
+    splash_text(FONT_SPLASH_CREDIT, (float)W * 0.5f - cw * 0.5f, (float)SPLASH_CREDIT_Y + 6.0f * (1.0f - cp) + style_cap[FONT_SPLASH_CREDIT] * 0.5f,
+                SPLASH_TEXT_CREDIT, COL_TXT_SECONDARY, (int)(230.0f * cp * out), ctr, -1.0f);
+    return 1;
+}
+
+/* Power key: blank the panel and stop drawing; the next press wakes into the splash */
+static void screen_sleep(void) {
+    screen_off = 1;
+    splash_active = 0;
+    memset(backbuf, 0, sizeof(backbuf));
+    present_fb();
+#ifndef __APPLE__
+    int fd = open("/sys/class/leds/lcd-backlight/brightness", O_WRONLY);
+    if (fd >= 0) { if (write(fd, "0", 1) < 0) {} close(fd); }
+#endif
+}
+
+static void screen_wake(void) {
+    screen_off = 0;
+    memset(backbuf, 0, sizeof(backbuf));
+    present_fb();
+    write_brightness(brightness_level);
+    splash_start();
+}
+
 int main(void) {
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
@@ -5017,6 +5218,10 @@ int main(void) {
     init_mirror_ipc();
     openauto_available = (access("/mnt/openauto/usr/local/bin/autoapp", X_OK) == 0);
     write_brightness(225);
+    splash_start();
+#ifdef __APPLE__
+    if (getenv("APACHEOS_DUMP") && !getenv("APACHEOS_SPLASH_T")) splash_active = 0; /* frame dumps skip the splash */
+#endif
 
     if (getenv("APACHEOS_VIEW")) current_view = atoi(getenv("APACHEOS_VIEW"));
 #ifdef __APPLE__
@@ -5032,6 +5237,45 @@ int main(void) {
         poll_inputs();
         update_gestures();
         frame_ms = mono_ms();
+        if (power_pressed) {
+            power_pressed = 0;
+            if (screen_off) screen_wake();
+            else screen_sleep();
+        }
+        if (screen_off) { usleep(50000); continue; }
+        if (splash_active) {
+            uint32_t st = (uint32_t)(frame_ms - splash_t0);
+#ifdef __APPLE__
+            if (getenv("APACHEOS_SPLASH_T")) st = (uint32_t)atoi(getenv("APACHEOS_SPLASH_T"));
+#endif
+            /* a tap jumps straight to the fade-out */
+            if (touch_just_pressed && st < SPLASH_HOLD_MS) { splash_t0 = frame_ms - SPLASH_HOLD_MS; st = SPLASH_HOLD_MS; }
+            touch_just_pressed = 0;
+            touch_released = 0;
+            if (splash_render(st)) {
+                present_fb();
+#ifdef __APPLE__
+                if (getenv("APACHEOS_SPLASH_T") && getenv("APACHEOS_DUMP")) {
+                    FILE *df = fopen(getenv("APACHEOS_DUMP"), "wb");
+                    if (df) {
+                        fprintf(df, "P6\n%d %d\n255\n", PW, PH);
+                        for (int i = 0; i < PW * PH; i++) {
+                            uint8_t px[3] = {(uint8_t)(backbuf[i] >> 16), (uint8_t)(backbuf[i] >> 8), (uint8_t)backbuf[i]};
+                            fwrite(px, 1, 3, df);
+                        }
+                        fclose(df);
+                    }
+                    running = 0;
+                }
+#endif
+                usleep(16000);
+                continue;
+            }
+            splash_active = 0;
+            splash_reveal = 1;
+            force_full = 1;
+            frame_ms = mono_ms();
+        }
         anim_phase += 0.016f;
         if (lap_running) lap_ms += 16;
 
@@ -5190,7 +5434,7 @@ int main(void) {
             int in_stage = touch_x >= CAR_SX && touch_x < CAR_SX + CAR_SW && touch_y >= CAR_SY && touch_y < CAR_SY + CAR_SH;
             int moving = car_dragging || car_vyaw != 0.0f || (touch_just_pressed && in_stage);
             int tap_elsewhere = (touch_just_pressed || touch_up_event) && !in_stage && !car_dragging;
-            if (on_car && !tap_elsewhere && (moving || frame_ms - car_full_ms < 1000)) {
+            if (on_car && !splash_reveal && !tap_elsewhere && (moving || frame_ms - car_full_ms < 1000)) {
                 car_fast_frame();
                 usleep(moving ? 2000 : 16000);
                 continue;
@@ -5220,6 +5464,7 @@ int main(void) {
         }
         int render_view = current_view, render_full = map_full;
         int view_change = drawn_view >= 0 && (render_view != drawn_view || render_full != drawn_full) && !ringing && !aa_live;
+        if (splash_reveal) view_change = !ringing; /* backbuf still holds the splash's last (black) frame */
         if (view_change) {
             memcpy(snap_old, backbuf, sizeof(backbuf));
             ov[0].on = ov[0].dirty = 0;
@@ -5284,6 +5529,7 @@ int main(void) {
             trans_ms = TRANS_MS;
             if ((render_full && !drawn_full) || render_view == VIEW_CHARGING) { trans_kind = 1; trans_ms = WARP_MS; trans_dir = 1; }
             else if (drawn_full && !render_full) { trans_kind = 1; trans_ms = 600; trans_dir = -1; }
+            if (splash_reveal) { trans_kind = 0; trans_ms = SPLASH_REVEAL_MS; trans_fade_only = 1; trans_dock_live = 0; }
             trans_active = 1;
             trans_t0 = mono_ms();
             trans_compose(0.0f);
@@ -5293,6 +5539,7 @@ int main(void) {
         }
         drawn_view = render_view;
         drawn_full = render_full;
+        splash_reveal = 0;
 #ifdef __APPLE__
         {
             static int frame_no = 0;
