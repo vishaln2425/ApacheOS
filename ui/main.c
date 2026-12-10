@@ -2800,11 +2800,13 @@ static uint32_t wg_sig(int i) {
     return h | 1u;
 }
 
-/* Card deck: the front card sits at the top of the column; the next two wait behind it, smaller and
- * darker, with only their bottom edges peeking out under it. Swiping up slides the front card up and
+/* Card deck, anchored to the bottom of the column (just above the dock): the front card's bottom sits
+ * at DECK_BOTTOM; the next two wait behind it, smaller and darker, with only their top edges peeking out
+ * above it. Swiping up slides the front card up and
  * away while the card behind grows forward into its place. The deck position p is continuous
  * (card index + fraction), derived from wg_scroll so dragging and the snap spring work unchanged. */
 #define DECK_PEEK 14.0f
+#define DECK_BOTTOM (WG_Y1 - 6)
 static float wg_deck_pos(void) {
     float top = 0.0f;
     for (int i = 0; i < WG_COUNT - 1; i++) {
@@ -2815,8 +2817,9 @@ static float wg_deck_pos(void) {
     return (float)(WG_COUNT - 1) + (wg_scroll - top) / (float)(wg_h[WG_COUNT - 1] + WG_GAP);
 }
 
-static void wg_blit_card(int i, float top, float sc, int dim, int fade) {
-    int cy0 = (WG_Y0 - 6) * SS, cy1 = WG_Y1 * SS, bw = WG_BW * SS;
+static void wg_blit_card(int i, float top, float sc, int dim, int fade, float clip_bot) {
+    int cy0 = (WG_Y0 - 6) * SS, cy1 = (int)(clip_bot * SS), bw = WG_BW * SS;
+    if (cy1 > WG_Y1 * SS) cy1 = WG_Y1 * SS;
     int bh = (wg_h[i] + WG_BAND_EXTRA) * SS;
     float bcy = ((float)WG_BAND_TOP + wg_h[i] * 0.5f) * SS, bcx = (WG_X + WG_W * 0.5f) * SS;
     float scy = (top + wg_h[i] * 0.5f * sc) * SS;
@@ -2880,17 +2883,17 @@ static void wg_compose(void) {
         if (rel <= -1.0f || rel > 2.6f) continue;
         if (rel <= 0.0f) {
             /* front / leaving: slides straight up, solid until it fades over the last 30% */
-            float top = (float)WG_Y0 + rel * (float)(wg_h[i] + 40);
+            float top = (float)(DECK_BOTTOM - wg_h[i]) + rel * (float)(wg_h[i] + 40);
             int fade = rel > -0.7f ? 256 : (int)((1.0f + rel) / 0.3f * 256.0f);
-            wg_blit_card(i, top, 1.0f, 256, fade < 0 ? 0 : fade);
+            wg_blit_card(i, top, 1.0f, 256, fade < 0 ? 0 : fade, (float)WG_Y1);
         } else {
             float d = rel;
             float sc = 1.0f - 0.06f * d;
-            float bottom = (float)WG_Y0 + hf + DECK_PEEK * d;
-            float top = bottom - (float)wg_h[i] * sc;
+            /* top edge peeks above the front card; anything that would hang below the front card is cut off */
+            float top = (float)DECK_BOTTOM - hf - DECK_PEEK * d;
             int dim = 256 - (int)(d * 72.0f);
             int fade = d > 2.0f ? (int)((2.6f - d) / 0.6f * 256.0f) : 256;
-            wg_blit_card(i, top, sc, dim, fade);
+            wg_blit_card(i, top, sc, dim, fade, (float)DECK_BOTTOM);
         }
     }
 }
@@ -2913,7 +2916,7 @@ static void render_widgets(void) {
         /* only the settled front card of the deck takes taps */
         float p = wg_deck_pos();
         int f = (int)lroundf(p);
-        if (fabsf(p - (float)f) < 0.02f && f >= 0 && f < WG_COUNT) wg_content(f, WG_Y0);
+        if (fabsf(p - (float)f) < 0.02f && f >= 0 && f < WG_COUNT) wg_content(f, DECK_BOTTOM - wg_h[f]);
         clip_y0 = c0; clip_y1 = c1;
     }
     wg_rail();
