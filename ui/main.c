@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2266,6 +2267,130 @@ static void map_recentre_button(int x, int y) {
     if (hit_box(x, y, 168, 40)) { map_ctl("recentre"); map_moved_ms = 0; }
 }
 
+/* ---- Map search: on-screen keyboard; the query goes to the phone as "search <text>" and the
+ * phone resolves it and flies its map there. Only offered on the phone's landscape map. ---- */
+#define MS_MAX 60
+#define MS_RECENT 4
+static int map_search_open = 0;
+static char ms_query[MS_MAX + 1];
+static int ms_len = 0;
+static char ms_recent[MS_RECENT][MS_MAX + 1];
+static int ms_recent_n = 0;
+
+static void ico_search(float cx, float cy, float s, uint32_t col, uint8_t a) {
+    draw_ring_arc(cx - s * 0.18f, cy - s * 0.18f, s * 0.52f, 2.2f, 0, 360, col, a);
+    draw_line_f(cx + s * 0.20f, cy + s * 0.20f, cx + s * 0.72f, cy + s * 0.72f, 2.6f, col, a);
+}
+
+static void map_search_open_ui(void) {
+    map_search_open = 1;
+    ms_len = 0;
+    ms_query[0] = '\0';
+}
+
+static void map_search_submit(const char *q) {
+    while (*q == ' ') q++;
+    if (!*q) return;
+    char t[MS_MAX + 1];
+    snprintf(t, sizeof(t), "%s", q);
+    for (int n = (int)strlen(t); n > 0 && t[n - 1] == ' '; n--) t[n - 1] = '\0';
+    map_ctl("search %s", t);
+    int dup = -1;
+    for (int i = 0; i < ms_recent_n; i++)
+        if (!strcasecmp(ms_recent[i], t)) dup = i;
+    int last = dup >= 0 ? dup : (ms_recent_n < MS_RECENT ? ms_recent_n++ : MS_RECENT - 1);
+    for (int i = last; i > 0; i--) memcpy(ms_recent[i], ms_recent[i - 1], sizeof(ms_recent[i]));
+    snprintf(ms_recent[0], sizeof(ms_recent[0]), "%s", t);
+    map_moved_ms = frame_ms; /* the phone holds the camera on the result; offer Recentre */
+    map_search_open = 0;
+}
+
+static void ms_type(char c) {
+    if (ms_len >= MS_MAX || (c == ' ' && (ms_len == 0 || ms_query[ms_len - 1] == ' '))) return;
+    ms_query[ms_len++] = c;
+    ms_query[ms_len] = '\0';
+}
+
+/* One key: lit while held, fires on press like the rest of the UI. Returns 1 on press. */
+static int ms_key(int x, int y, int w, int h, const char *label, int accent) {
+    int held = drag_box(x, y, w, h) && press_x0 >= x && press_x0 <= x + w && press_y0 >= y && press_y0 <= y + h;
+    uint32_t top = accent ? COL_BMW_GLOW : 0xFF2A3560, bot = accent ? COL_BMW_BLUE : 0xFF1A2244;
+    if (held) { top = accent ? 0xFF60A5FA : 0xFF3B4A80; bot = accent ? COL_BMW_GLOW : 0xFF2A3560; }
+    fill_rounded_grad(x, y, w, h, 10, top, bot, 240);
+    stroke_rounded(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, 9.5f, 1.0f, COL_WHITE, 26);
+    fill_rect_alpha(x + 10, y + 1, w - 20, 1, COL_WHITE, 40);
+    if (label) draw_text_b_centered(x + w / 2, text_top_for_cy(y + h / 2, 22.0f), label, COL_WHITE, 22.0f);
+    return hit_box(x, y, w, h);
+}
+
+static void render_map_search(void) {
+    if (!mirror_live()) { map_search_open = 0; force_full = 1; }
+    fill_rect_alpha(0, 0, W, H, 0xFF070B18, 214);
+
+    /* Field */
+    const int fx = 24, fy = 20, fw = 840, fh = 56;
+    fill_rounded_grad(fx, fy, fw, fh, 14, 0xFF1E2850, 0xFF141B38, 250);
+    stroke_rounded(fx + 0.5f, fy + 0.5f, fw - 1.0f, fh - 1.0f, 13.5f, 1.4f, COL_BMW_GLOW, 200);
+    ico_search(fx + 30, fy + fh / 2, 12.0f, COL_TEXT_2, 235);
+    const int tx = fx + 56, ty = text_top_for_cy(fy + fh / 2, 22.0f);
+    if (ms_len) {
+        /* Keep the caret end in view for long queries */
+        const char *shown = ms_query;
+        while (*shown && measure_text_w(shown, 22.0f) > fw - 120) shown++;
+        draw_text_sz(tx, ty, shown, COL_WHITE, 22.0f);
+        int cw = measure_text_w(shown, 22.0f);
+        fill_rect_alpha(tx + cw + 2, fy + 14, 2, fh - 28, COL_BMW_GLOW, 255);
+        if (ms_key(fx + fw - 52, fy + 8, 40, 40, "x", 0)) { ms_len = 0; ms_query[0] = '\0'; }
+    } else {
+        fill_rect_alpha(tx, fy + 14, 2, fh - 28, COL_BMW_GLOW, 255);
+        draw_text_sz(tx + 8, ty, "Search places", COL_TEXT_3, 22.0f);
+    }
+    if (ms_key(fx + fw + 12, fy, 1000 - fx - fw - 12, fh, NULL, 0)) map_search_open = 0;
+    draw_text_b_centered((fx + fw + 12 + 1000) / 2, text_top_for_cy(fy + fh / 2, 17.0f), "Cancel", COL_WHITE, 17.0f);
+
+    /* Recent searches */
+    if (ms_recent_n) {
+        draw_text_sz(fx + 4, 96, "RECENT", COL_TEXT_3, 13.0f);
+        int cx = fx;
+        for (int i = 0; i < ms_recent_n; i++) {
+            int w = measure_text_w(ms_recent[i], 16.0f) + 56;
+            if (w > 300) w = 300;
+            if (cx + w > 1000) break;
+            fill_rounded_grad(cx, 120, w, 44, 22, 0xFF243058, 0xFF1A2244, 235);
+            stroke_rounded(cx + 0.5f, 120.5f, w - 1.0f, 43.0f, 21.5f, 1.0f, COL_WHITE, 28);
+            ico_search(cx + 22, 142, 7.0f, COL_TEXT_3, 230);
+            text_clip_x1 = cx + w - 14; text_fade_w = 16;
+            draw_text_sz(cx + 38, text_top_for_cy(142, 16.0f), ms_recent[i], COL_TEXT_2, 16.0f);
+            text_clip_x1 = 1 << 30; text_fade_w = 0;
+            if (hit_box(cx, 120, w, 44)) { map_search_submit(ms_recent[i]); return; }
+            cx += w + 10;
+        }
+    }
+
+    /* Keyboard: 5 rows of 52 px keys on a 98 px pitch */
+    static const char *rows[4] = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm-"};
+    static const int row_x[4] = {24, 24, 73, 73};
+    const int kw = 90, kh = 52, pitch = 98, y0 = 292;
+    char lab[2] = {0, 0};
+    for (int r = 0; r < 4; r++) {
+        int y = y0 + r * (kh + 8);
+        for (int i = 0; rows[r][i]; i++) {
+            lab[0] = rows[r][i];
+            if (ms_key(row_x[r] + i * pitch, y, kw, kh, lab, 0)) ms_type(rows[r][i]);
+        }
+    }
+    int y3 = y0 + 3 * (kh + 8), y4 = y0 + 4 * (kh + 8);
+    int bx = 73 + 8 * pitch;
+    if (ms_key(bx, y3, 996 - bx, kh, "<-", 0) && ms_len) ms_query[--ms_len] = '\0';
+    if (ms_key(24, y4, kw, kh, ",", 0)) ms_type(',');
+    if (ms_key(24 + pitch, y4, kw, kh, ".", 0)) ms_type('.');
+    if (ms_key(24 + 2 * pitch, y4, 580, kh, "space", 0)) ms_type(' ');
+    int sx = 24 + 2 * pitch + 588;
+    if (ms_key(sx, y4, 996 - sx, kh, NULL, 1)) map_search_submit(ms_query);
+    ico_search(sx + 34, y4 + kh / 2, 9.0f, COL_WHITE, 245);
+    draw_text_ex(FACE_BOLD, sx + 52, text_top_for_cy(y4 + kh / 2, 18.0f), "Search", COL_WHITE, 18.0f, 255);
+}
+
 /* Glass keys floating over the map (also redrawn by the live-map fast path) */
 static void draw_map_buttons(int live_map) {
     int portrait = 0;
@@ -2276,6 +2401,9 @@ static void draw_map_buttons(int live_map) {
     if (live_map && !portrait) {
         map_zoom_controls(944, 300);
         map_recentre_button(616, 416);
+        glass_button(832, 416, 48, 40, 10);
+        ico_search(834 + 22, 434, 9.0f, COL_WHITE, 245);
+        if (hit_box(832, 416, 48, 40)) map_search_open_ui();
     } else {
         glass_button(616, 416, 168, 40, 10);
         ico_nav_arrow(640, 436, 7.0f, 0.785f, COL_WHITE, 245);
@@ -2423,7 +2551,7 @@ static void draw_nav_banner(void) { draw_nav_banner_at(520, 52); }
 /* Fullscreen map: the map fills the screen with floating controls only. */
 static void render_map_full(int live_map) {
     int landscape = live_map && mirror_landscape();
-    int on_ctl = (press_x0 >= 952 && press_y0 >= 8 && press_y0 <= 72) ||
+    int on_ctl = (press_x0 >= (landscape ? 896 : 952) && press_y0 >= 8 && press_y0 <= 72) ||
                  (press_x0 >= 952 && press_y0 >= 228 && press_y0 <= 332) ||
                  (map_recentre_shown() && press_y0 >= 528 && press_x0 >= 420 && press_x0 <= 604);
     if (landscape) {
@@ -2438,6 +2566,9 @@ static void render_map_full(int live_map) {
     ico_fullscreen(984, 40, 1, COL_WHITE);
     if (hit_box(952, 8, 64, 64)) { map_full = 0; map_last_layout = -1; }
     if (landscape) {
+        glass_button(904, 16, 48, 48, 12);
+        ico_search(906 + 22, 38, 10.0f, COL_WHITE, 245);
+        if (hit_box(900, 8, 52, 64)) map_search_open_ui();
         map_zoom_controls(960, 236);
         map_recentre_button(428, 536);
     }
@@ -2948,6 +3079,7 @@ static void render_home(int aa_live) {
     int live_map = mirror_live();
     if (live_map && mirror_landscape()) {
         int on_ctl = (press_x0 >= 880 && press_y0 >= 292 && press_y0 <= 462) ||
+                     (press_x0 >= 826 && press_y0 >= 410 && press_y0 <= 462) ||
                      (press_x0 >= 610 && press_x0 <= 790 && press_y0 >= 410 && press_y0 <= 462) ||
                      (nav_banner_live() && press_x0 >= 520 && press_y0 <= 148);
         map_gestures(press_x0 > 520 && press_y0 > 44 && press_y0 < 510 && !on_ctl);
@@ -4383,7 +4515,7 @@ int main(void) {
         {
             int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= 44 && press_y0 < 508;
             int col_active = (touch_down && in_col) || (!touch_down && wg_animating());
-            if (wg_fast_ok && !force_full && col_active && !touch_released && current_view == VIEW_HOME && !map_full &&
+            if (wg_fast_ok && !force_full && col_active && !touch_released && current_view == VIEW_HOME && !map_full && !map_search_open &&
                 !aa_live && !aa_fullscreen && !ringing
 #ifdef __APPLE__
                 && !getenv("APACHEOS_DUMP")
@@ -4399,7 +4531,7 @@ int main(void) {
             static uint64_t last_full_ms = 0;
             static int last_full_live_home = 0;
             static uint32_t drawn_seq = 0;
-            int live = !aa_live && !aa_fullscreen && mirror_live();
+            int live = !aa_live && !aa_fullscreen && mirror_live() && !map_search_open;
             int quiet = !touch_down && !touch_just_pressed && !touch_up_event && !ringing && !wg_animating() && !force_full;
             int mode = map_full ? 2 : (current_view == VIEW_HOME ? 1 : 0);
             if (live) {
@@ -4446,8 +4578,8 @@ int main(void) {
             static uint64_t last_full_ms = 0;
             static uint32_t last_lseq = 0;
             uint32_t lseq = link_shm ? link_shm->seq : 0;
-            int idle_view = !aa_live && !map_full &&
-                            (current_view == VIEW_MEDIA || current_view == VIEW_PHONE || current_view == VIEW_NOTIFS);
+            int idle_view = !aa_live && (map_search_open || (!map_full &&
+                            (current_view == VIEW_MEDIA || current_view == VIEW_PHONE || current_view == VIEW_NOTIFS)));
             int need = force_full || !idle_view || touch_down || touch_just_pressed || touch_up_event || ringing ||
                        lseq != last_lseq || frame_ms - last_full_ms >= (current_view == VIEW_MEDIA ? 500u : 1000u) ||
                        dock_indicator_moving();
@@ -4480,6 +4612,9 @@ int main(void) {
 
         if (chg_view) {
             /* drawn above */
+        } else if (map_search_open && !aa_live) {
+            if (!map_full) apply_vignette();
+            render_map_search();
         } else if (map_full && !aa_live) {
             render_map_full(mirror_live());
         } else if (aa_live && aa_fullscreen) {
