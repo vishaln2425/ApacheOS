@@ -2456,7 +2456,13 @@ static void ico_bell(float cx, float cy, uint32_t col, uint8_t a);
 #define WG_GAP 16
 enum { WG_MEDIA, WG_SHORTCUTS, WG_NAV, WG_NOTIFS, WG_CONTACTS, WG_SUGGEST, WG_COUNT };
 static const int wg_h[WG_COUNT] = {208, 176, 136, 176, 144, 176};
-static float wg_scroll = 0.0f, wg_target = 0.0f, wg_vel = 0.0f, wg_svel = 0.0f, wg_speed = 0.0f;
+static float wg_scroll = 0.0f, wg_target = 0.0f, wg_vel = 0.0f, wg_svel = 0.0f;
+/* Cascade: each card's own scroll value trails wg_scroll, more the further it is behind the motion */
+static float wg_card_s[6];
+static int wg_cascade_moving(void) {
+    for (int i = 0; i < 6; i++) if (fabsf(wg_card_s[i] - wg_scroll) > 0.4f) return 1;
+    return 0;
+}
 static int wg_dragging = 0;
 static float wg_drag_from = 0.0f;
 static uint64_t wg_last_ms = 0;
@@ -2470,11 +2476,30 @@ static float wg_max(void) {
     float m = (float)(wg_total() - (WG_Y1 - WG_Y0));
     return m > 0.0f ? m : 0.0f;
 }
-static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f || fabsf(wg_svel) > 4.0f || wg_speed > 20.0f; }
+static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f || fabsf(wg_svel) > 4.0f || wg_cascade_moving(); }
 
 /* A tap inside the visible part of the stack (never the end of a swipe). */
 static int wg_tap(int x, int y, int w, int h) {
     return !wg_baking && press_y0 >= WG_Y0 && press_y0 < WG_Y1 && tap_box(x, y, w, h);
+}
+
+/* The card at the top of the view leads; every card further behind the direction of travel trails it
+ * by another 45 ms, so the stack ripples like a chain and the gaps close again as it settles. */
+static void wg_cascade_step(float dt) {
+    static float last = 0.0f;
+    static int dir = 0;
+    float d = wg_scroll - last;
+    last = wg_scroll;
+    if (d > 0.05f) dir = 1; else if (d < -0.05f) dir = -1;
+    int lead = 0;
+    for (float top = 0.0f; lead < WG_COUNT - 1 && top + wg_h[lead] * 0.5f < wg_scroll; lead++) top += (float)(wg_h[lead] + WG_GAP);
+    for (int i = 0; i < WG_COUNT; i++) {
+        int behind = dir > 0 ? i - lead : (dir < 0 ? lead - i : 0);
+        if (behind <= 0) { wg_card_s[i] = wg_scroll; continue; }
+        float tau = 0.045f * (float)(behind > 3 ? 3 : behind);
+        wg_card_s[i] += (wg_scroll - wg_card_s[i]) * (1.0f - expf(-dt / tau));
+        if (fabsf(wg_card_s[i] - wg_scroll) < 0.4f) wg_card_s[i] = wg_scroll;
+    }
 }
 
 static void wg_scroll_update(void) {
@@ -2492,7 +2517,7 @@ static void wg_scroll_update(void) {
         wg_dragging = 1;
         wg_target = wg_scroll;
         wg_svel = 0.0f;
-        { float sp = fabsf(dy / dt); wg_speed += (sp - wg_speed) * 0.35f; }
+        wg_cascade_step(dt);
         return;
     }
     if (wg_dragging && !touch_down) {
@@ -2521,8 +2546,8 @@ static void wg_scroll_update(void) {
         wg_svel = wg_vel > 2400.0f ? 2400.0f : (wg_vel < -2400.0f ? -2400.0f : wg_vel);
         wg_vel = 0.0f;
     }
-    /* Under-damped spring (zeta ~0.72): a short, soft overshoot as the card settles */
-    const float ks = 190.0f, cs = 2.0f * 0.72f * sqrtf(190.0f);
+    /* Critically damped spring: carries the flick, settles without overshoot */
+    const float ks = 170.0f, cs = 2.0f * sqrtf(170.0f);
     for (int st = 0; st < 2; st++) {
         float h2 = dt * 0.5f;
         float acc = ks * (wg_target - wg_scroll) - cs * wg_svel;
@@ -2530,7 +2555,7 @@ static void wg_scroll_update(void) {
         wg_scroll += wg_svel * h2;
     }
     if (fabsf(wg_target - wg_scroll) < 0.4f && fabsf(wg_svel) < 4.0f) { wg_scroll = wg_target; wg_svel = 0.0f; }
-    { float sp = fabsf(wg_svel); wg_speed += (sp - wg_speed) * (1.0f - expf(-dt * 10.0f)); if (wg_speed < 1.0f) wg_speed = 0.0f; }
+    wg_cascade_step(dt);
 }
 
 static void wg_header(int y, const char *title) {
@@ -2800,94 +2825,23 @@ static uint32_t wg_sig(int i) {
     return h | 1u;
 }
 
-/* Effects while the stack moves:
- *  - a card sliding off the top recedes into the screen (scales down about its centre, dims and fades),
- *  - the card peeking in at the bottom is slightly dimmed until it arrives,
- *  - a soft diagonal glass sheen sweeps across the faces, its strength tied to the swipe speed. */
 static void wg_compose(void) {
-    float fy = (float)WG_Y0 - wg_scroll;
     int cy0 = (WG_Y0 - 6) * SS, cy1 = WG_Y1 * SS, bw = WG_BW * SS;
-#ifdef __APPLE__
-    if (getenv("APACHEOS_WG_SPEED")) wg_speed = (float)atof(getenv("APACHEOS_WG_SPEED"));
-#endif
-    float sheen = wg_speed / 1400.0f;
-    if (sheen > 1.0f) sheen = 1.0f;
-    int sheen_a = (int)(sheen * 56.0f);
-    /* the sheen's x at the top of the column cycles every 1000 px of travel (1.6 px per px scrolled) */
-    float sheen_c = (float)(((int)lroundf(wg_scroll * 1.6f * SS)) % (1000 * SS));
-    if (sheen_c < 0.0f) sheen_c += 1000.0f * SS;
-    sheen_c += 40.0f * SS;
+    float top = 0.0f;
     for (int i = 0; i < WG_COUNT; i++) {
-        int y = (int)lroundf(fy);
-        fy += (float)(wg_h[i] + WG_GAP);
-        int bh = (wg_h[i] + WG_BAND_EXTRA) * SS;
-        /* how far the card has slid above the top edge, 0..1 of its height */
-        float up = (float)(WG_Y0 - y) / (float)wg_h[i];
-        up = up < 0.0f ? 0.0f : (up > 1.0f ? 1.0f : up);
-        float dn = (float)(y + wg_h[i] - WG_Y1) / (float)wg_h[i];
-        dn = dn < 0.0f ? 0.0f : (dn > 1.0f ? 1.0f : dn);
-        float sc = 1.0f - 0.10f * up;
-        int fade = 256 - (int)(up * 150.0f) - (int)(dn * 70.0f);
-        int shade = 256 - (int)(up * 90.0f);
-        /* receding cards also drift down a little, so they tuck under the next card */
-        float sink = up * 0.18f * wg_h[i];
-        float band_top = (float)(y - WG_BAND_TOP) * SS;
-        float bcy = ((float)WG_BAND_TOP + wg_h[i] * 0.5f) * SS, bcx = (WG_X + WG_W * 0.5f) * SS;
-        float scy = band_top + bcy + sink * SS;
-        int r0 = (int)(scy - bcy * sc) - 1, r1 = (int)(scy + (bh - bcy) * sc) + 1;
-        if (r1 <= cy0 || r0 >= cy1) continue;
+        int y = WG_Y0 + (int)lroundf(top - wg_card_s[i]);
+        top += (float)(wg_h[i] + WG_GAP);
+        int bh = (wg_h[i] + WG_BAND_EXTRA) * SS, btop = (y - WG_BAND_TOP) * SS;
+        if (btop + bh <= cy0 || btop >= cy1) continue;
         if (wg_sig_done[i] != wg_sig(i)) { wg_bake(i); wg_sig_done[i] = wg_sig(i); }
-        int scaled = sc < 0.999f;
-        float inv = 1.0f / sc;
-        int xs0 = (WG_X - 12) * SS;
-        for (int sy = r0 < cy0 ? cy0 : r0; sy < (r1 > cy1 ? cy1 : r1); sy++) {
+        for (int r = 0; r < bh; r++) {
+            int sy = btop + r;
+            if (sy < cy0 || sy >= cy1) continue;
+            const uint32_t *src = &wg_band[i][r * bw];
             uint32_t *dst = &backbuf[sy * PW];
-            float rf = bcy + ((float)sy + 0.5f - scy) * inv - 0.5f;
-            int ri = (int)floorf(rf);
-            if (ri < 0 || ri >= bh) continue;
-            int wy = (int)((rf - ri) * 256.0f);
-            const uint32_t *s0 = &wg_band[i][ri * bw];
-            const uint32_t *s1 = &wg_band[i][(ri + 1 < bh ? ri + 1 : ri) * bw];
-            /* sheen: a soft band along x + 0.6*y = sheen_c, 90 px wide */
-            float sh_x = sheen_c - 0.6f * (float)(sy - cy0);
-            for (int x = xs0; x < bw; x++) {
-                uint32_t px;
-                if (!scaled) {
-                    px = s0[x];
-                } else {
-                    float xf = bcx + ((float)x + 0.5f - bcx) * inv - 0.5f;
-                    int xi = (int)floorf(xf);
-                    if (xi < 0 || xi + 1 >= bw) continue;
-                    int wx = (int)((xf - xi) * 256.0f);
-                    uint32_t a = s0[xi], b = s0[xi + 1], c = s1[xi], d = s1[xi + 1];
-                    uint32_t o = 0;
-                    for (int sh = 0; sh < 32; sh += 8) {
-                        int ca = (a >> sh) & 255, cb = (b >> sh) & 255, cc = (c >> sh) & 255, cd = (d >> sh) & 255;
-                        int top = ca * (256 - wx) + cb * wx, bot = cc * (256 - wx) + cd * wx;
-                        int v = (top * (256 - wy) + bot * wy) >> 16;
-                        o |= (uint32_t)(v > 255 ? 255 : v) << sh;
-                    }
-                    px = o;
-                }
-                uint32_t a = px >> 24;
+            for (int x = (WG_X - 12) * SS; x < bw; x++) {
+                uint32_t px = src[x], a = px >> 24;
                 if (!a) continue;
-                if (fade < 256 || shade < 256) {
-                    uint32_t rr = (px >> 16) & 255, gg = (px >> 8) & 255, bb = px & 255;
-                    int m = fade * shade >> 8;
-                    rr = rr * m >> 8; gg = gg * m >> 8; bb = bb * m >> 8;
-                    a = a * (uint32_t)fade >> 8;
-                    px = (a << 24) | (rr << 16) | (gg << 8) | bb;
-                    if (!a) continue;
-                }
-                if (sheen_a && a > 200) {
-                    float dx = fabsf((float)x - sh_x) / (90.0f * SS);
-                    if (dx < 1.0f) {
-                        int k = (int)((1.0f - dx * dx) * sheen_a) * (int)a >> 8;
-                        uint32_t rr = (px >> 16) & 255, gg = (px >> 8) & 255, bb = px & 255;
-                        rr += (255 - rr) * k >> 8; gg += (255 - gg) * k >> 8; bb += (255 - bb) * k >> 8;
-                        px = (a << 24) | (rr << 16) | (gg << 8) | bb;
-                    }
-                }
                 dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, dst[x]) | 0xFF000000u);
             }
         }
@@ -4266,6 +4220,7 @@ int main(void) {
     if (getenv("APACHEOS_VIEW")) current_view = atoi(getenv("APACHEOS_VIEW"));
 #ifdef __APPLE__
     if (getenv("APACHEOS_WG_SCROLL")) wg_scroll = wg_target = (float)atof(getenv("APACHEOS_WG_SCROLL"));
+    for (int i = 0; i < WG_COUNT; i++) wg_card_s[i] = getenv("APACHEOS_WG_FROM") ? (float)atof(getenv("APACHEOS_WG_FROM")) : wg_scroll;
 #endif
 
     int aa_poll_div = 0;
