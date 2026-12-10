@@ -103,6 +103,14 @@
 #define COL_CARD_BORDER  0xFF263244
 #define COL_SEL          0xFF6CB2FF /* selected menu text / icon (iDrive light blue) */
 #define COL_MISSED       0xFFF0525F
+/* BMW glass palette */
+#define COL_BMW_ICE      0xFF81C4FF /* M light blue */
+#define COL_BMW_DEEP     0xFF0653B6 /* BMW dark blue */
+#define COL_BMW_M_DARK   0xFF16588E
+#define COL_BMW_M_RED    0xFFE7222E
+#define COL_GLASS_ICE    0xFFBFD9FF
+#define COL_GLASS_TOP    0xFF123F8F /* slab glass tint, top-left */
+#define COL_GLASS_BOT    0xFF0A2A66 /* slab glass tint, bottom-right */
 
 static volatile int running = 1;
 static int launch_openauto = 0;
@@ -637,11 +645,11 @@ static void stroke_rounded(float x, float y, float w, float h, float r, float t,
 }
 
 /* 2-pass separable backdrop blur clipped strictly inside rounded-rect SDF */
-static void blur_pass(int x0, int y0, int x1, int y1, int rad) {
+static void blur_pass_buf(uint32_t *img, int x0, int y0, int x1, int y1, int rad) {
     /* Separable box blur with running sums and clamped edges: O(1) per pixel */
     int div = rad * 2 + 1;
     for (int yy = y0; yy < y1; yy++) {
-        uint32_t *src = &backbuf[yy * PW];
+        uint32_t *src = &img[yy * PW];
         uint32_t *dst = &blurtmp[yy * PW];
         uint32_t sr = 0, sg = 0, sb = 0;
         for (int k = -rad; k <= rad; k++) {
@@ -670,7 +678,7 @@ static void blur_pass(int x0, int y0, int x1, int y1, int rad) {
             sr += (p >> 16) & 0xFF; sg += (p >> 8) & 0xFF; sb += p & 0xFF;
         }
         for (int yy = y0; yy < y1; yy++) {
-            backbuf[yy * PW + xx] = 0xFF000000u | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+            img[yy * PW + xx] = 0xFF000000u | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
             int out = yy - rad, in = yy + rad + 1;
             if (out < y0) out = y0;
             if (in >= y1) in = y1 - 1;
@@ -680,6 +688,21 @@ static void blur_pass(int x0, int y0, int x1, int y1, int rad) {
             sb += (pi & 0xFF) - (po & 0xFF);
         }
     }
+}
+static void blur_pass(int x0, int y0, int x1, int y1, int rad) { blur_pass_buf(backbuf, x0, y0, x1, y1, rad); }
+
+/* Frozen-glass backdrop: copy a region of backbuf into dst, blur it heavily and lift it toward
+ * icy white so the glass reads as frosted, not just darkened. */
+static void frost_region(uint32_t *dst, int x0, int y0, int x1, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > PW) x1 = PW;
+    if (y1 > PH) y1 = PH;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int y = y0; y < y1; y++) memcpy(&dst[y * PW + x0], &backbuf[y * PW + x0], (size_t)(x1 - x0) * 4);
+    for (int k = 0; k < 3; k++) blur_pass_buf(dst, x0, y0, x1, y1, 9 * SS);
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) dst[y * PW + x] = mix_px(dst[y * PW + x], COL_GLASS_ICE, 28);
 }
 
 static void blur_backdrop_rounded_px(int x, int y, int w, int h, int r) {
@@ -1778,31 +1801,41 @@ static void apply_vignette(void) {
  * PANORAMIC iDRIVE X CHROME
  * ========================================================================= */
 
-/* iDrive X slab: parallelogram (rows lean right going down) seen as a thick glass slab: royal-blue face
- * darkening to the top, an L-shaped lit bevel down the left and along the bottom (the slab's side),
- * a dark seam where the bevel meets the face, a thin glass rim on top/right and a soft drop shadow.
+/* Coverage of the iDrive X parallelogram slab at canvas pixel (px, py); geometry in canvas px. */
+static inline float slab_cov(int px, int py, int x, int y, int w, int h, int r) {
+    const float s = CARD_SKEW;
+    float wb = w - s * h, hw = wb * 0.5f, hh = h * 0.5f;
+    float off = s * ((float)py + 0.5f - y);
+    float d = rrect_sdf((float)px + 0.5f - off, (float)py + 0.5f, x + hw, y + hh, hw, hh, (float)r);
+    float cov = 0.5f - d;
+    return cov <= 0.0f ? 0.0f : (cov > 1.0f ? 1.0f : cov);
+}
+
+/* iDrive X slab in frozen glass: parallelogram (rows lean right going down), a translucent BMW-blue
+ * body (the frosted map shows through it, see wg_blit_card), a liquid sheen across the upper left,
+ * a luminous L-shaped bevel down the left and along the bottom, a specular rim and a soft shadow.
  * x..x+w is the full column. */
 static void draw_slab_card(int x, int y, int w, int h, int r) {
     x *= SS; y *= SS; w *= SS; h *= SS; r *= SS;
     const float s = CARD_SKEW;
     float wb = w - s * h, hw = wb * 0.5f, hh = h * 0.5f, cx = x + hw, cy = y + hh;
-    const float sdy = 5.0f * SS, sr = 14.0f * SS;
-    for (int yy = y - 4 * SS; yy < y + h + 20 * SS; yy++) {
+    const float sdy = 6.0f * SS, sr = 16.0f * SS;
+    for (int yy = y - 4 * SS; yy < y + h + 22 * SS; yy++) {
         float off = s * ((float)yy + 0.5f - y);
         for (int xx = x - 10 * SS; xx < x + w + 10 * SS; xx++) {
             float xs = (float)xx + 0.5f - off;
             float d = rrect_sdf(xs + s * sdy, (float)yy + 0.5f, cx, cy + sdy, hw, hh, (float)r) + 4.0f * SS;
-            if (d >= sr) continue;
-            float k = d <= 0.0f ? 1.0f : 1.0f - d / sr;
-            blend_px(xx, yy, 0xFF03060E, (uint8_t)(k * k * k * 130.0f));
+            if (d >= sr || d <= 0.0f) continue;
+            float k = 1.0f - d / sr;
+            blend_px(xx, yy, 0xFF01040C, (uint8_t)(k * k * k * 120.0f));
         }
     }
-    const float gx = 0.72f * wb, gy = 0.62f * h, gr = 0.55f * wb;
+    const float gx = 0.78f * wb, gy = 0.80f * h, gr = 0.60f * wb;
     for (int yy = y; yy < y + h; yy++) {
         float off = s * ((float)yy + 0.5f - y);
         float ty = (float)(yy - y) / (float)(h - 1);
-        float by = (float)(y + h - 1 - yy);
-        float lw = (4.0f + 1.5f * ty) * SS, bw = 3.0f * SS;
+        float by = (float)(y + h - 1 - yy), fy = (float)(yy - y);
+        float lw = (3.0f + 1.0f * ty) * SS, bw = 2.5f * SS;
         int xa = (int)(x + off) - 1, xb = (int)(x + off + wb) + 2;
         for (int xx = xa; xx < xb; xx++) {
             float xs = (float)xx + 0.5f - off;
@@ -1811,34 +1844,45 @@ static void draw_slab_card(int x, int y, int w, int h, int r) {
             if (cov <= 0.0f) continue;
             if (cov > 1.0f) cov = 1.0f;
             float lx = xs - x, tx = lx / wb;
-            float t = 0.78f * ty + 0.22f * tx;
-            uint32_t fc = lerp_col(COL_CARD_TOP, COL_CARD_BOT, t > 1.0f ? 1.0f : t);
-            /* soft inner light toward the lower right, like light passing through the glass */
-            float ddx = lx - gx, ddy = (float)(yy - y) - gy, g = 1.0f - sqrtf(ddx * ddx + ddy * ddy) / gr;
-            if (g > 0.0f) fc = lerp_col(fc, 0xFF3C70C6, g * g * 0.35f);
-            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * 242.0f));
-            /* L-shaped bevel: distance into the slab from its left side and from its bottom */
+            float t = 0.55f * ty + 0.45f * tx;
+            uint32_t fc = lerp_col(COL_GLASS_TOP, COL_GLASS_BOT, t > 1.0f ? 1.0f : t);
+            /* BMW-blue light pooling in the lower right, like light passing through the glass */
+            float ddx = lx - gx, ddy = fy - gy, g = 1.0f - sqrtf(ddx * ddx + ddy * ddy) / gr;
+            if (g > 0.0f) fc = lerp_col(fc, COL_BMW_SKY, g * g * 0.55f);
+            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * 128.0f));
+            /* liquid sheen: a soft diagonal wash over the upper left and one thin streak */
+            float diag = ty + 0.55f * tx;
+            if (diag < 0.48f) {
+                float k = 1.0f - diag / 0.48f;
+                blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * k * k * 40.0f));
+            }
+            float st = fabsf(diag - 0.56f);
+            if (st < 0.012f) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (1.0f - st / 0.012f) * 16.0f));
+            /* L-shaped luminous bevel: distance into the slab from its left side and from its bottom */
             float in_l = lx, in_b = by;
             if (in_l < lw || in_b < bw) {
-                uint32_t ec = in_l < lw ? lerp_col(COL_CARD_EDGE, COL_CARD_EDGE_LO, ty * 0.6f)
-                                        : lerp_col(COL_CARD_EDGE_LO, 0xFF1C5CC8, tx);
-                float ea = in_l < lw ? (in_l < lw - SS ? 255.0f : 200.0f) : (1.0f - 0.35f * tx) * 235.0f;
+                uint32_t ec = in_l < lw ? lerp_col(COL_BMW_ICE, COL_BMW_SKY, ty * 0.8f)
+                                        : lerp_col(COL_BMW_SKY, COL_BMW_DEEP, tx);
+                float ea = in_l < lw ? 225.0f : (1.0f - 0.45f * tx) * 215.0f;
                 blend_px(xx, yy, ec, (uint8_t)(cov * ea));
-                if (in_l < 1.2f * SS) blend_px(xx, yy, 0xFF8CCBFF, (uint8_t)(cov * 120.0f * (1.0f - ty * 0.5f)));
-            } else if (in_l < lw + 1.2f * SS || in_b < bw + 1.0f * SS) {
-                blend_px(xx, yy, COL_CARD_SEAM, (uint8_t)(cov * 150.0f));
+                if (in_l < 1.2f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * 150.0f * (1.0f - ty * 0.6f)));
+            } else if (in_l < lw + 1.0f * SS || in_b < bw + 1.0f * SS) {
+                blend_px(xx, yy, 0xFF04122E, (uint8_t)(cov * 110.0f));
             } else {
-                if (in_l < lw + 9.0f * SS) {
-                    float k = 1.0f - (in_l - lw) / (9.0f * SS);
-                    blend_px(xx, yy, COL_CARD_EDGE, (uint8_t)(cov * k * k * 40.0f));
+                if (in_l < lw + 12.0f * SS) {
+                    float k = 1.0f - (in_l - lw) / (12.0f * SS);
+                    blend_px(xx, yy, COL_BMW_ICE, (uint8_t)(cov * k * k * 34.0f));
                 }
-                if (d > -1.1f * SS) blend_px(xx, yy, COL_CARD_RIM, (uint8_t)(cov * (ty < 0.5f ? 150.0f : 70.0f)));
+                /* specular rim: bright along the top, fading down the right */
+                if (fy < 1.4f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (215.0f - 140.0f * tx)));
+                else if (d > -1.1f * SS) blend_px(xx, yy, COL_GLASS_ICE, (uint8_t)(cov * (ty < 0.5f ? 130.0f - 120.0f * ty : 70.0f)));
             }
         }
     }
 }
 
-/* Parallelogram tile (same lean as the slab): w is the width of each row, the top row starts at x */
+/* Frosted-glass parallelogram key (same lean as the slab): w is the width of each row, the top row
+ * starts at x. Translucent icy fill, top specular line, ice-blue left edge and a hairline rim. */
 static void fill_skew_tile(int x, int y, int w, int h, int r, uint32_t c_top, uint32_t c_bot, uint8_t a) {
     const float s = CARD_SKEW;
     float fx = (float)(x * SS), fy = (float)(y * SS), fw = (float)(w * SS), fh = (float)(h * SS);
@@ -1847,23 +1891,56 @@ static void fill_skew_tile(int x, int y, int w, int h, int r, uint32_t c_top, ui
         float off = s * ((float)yy + 0.5f - fy);
         float ty = ((float)yy - fy) / (fh - 1.0f);
         uint32_t c = lerp_col(c_top, c_bot, ty);
+        uint8_t ba = (uint8_t)(a * (1.0f - 0.45f * ty));
         for (int xx = (int)(fx + off) - 1; xx < (int)(fx + off + fw) + 2; xx++) {
-            float d = rrect_sdf((float)xx + 0.5f - off, (float)yy + 0.5f, cx, cy, hw, hh, (float)(r * SS));
+            float lx = (float)xx + 0.5f - off;
+            float d = rrect_sdf(lx, (float)yy + 0.5f, cx, cy, hw, hh, (float)(r * SS));
             float cov = 0.5f - d;
             if (cov <= 0.0f) continue;
             if (cov > 1.0f) cov = 1.0f;
-            blend_px(xx, yy, dither_px(xx, yy, c), (uint8_t)(cov * a));
-            if ((float)yy - fy < (float)SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * 34.0f));
+            blend_px(xx, yy, dither_px(xx, yy, c), (uint8_t)(cov * ba));
+            if (ty < 0.5f) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (1.0f - ty * 2.0f) * (1.0f - ty * 2.0f) * 22.0f));
+            if ((float)yy - fy < 1.2f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * 170.0f));
+            else if (lx - fx < 2.0f * SS) blend_px(xx, yy, COL_BMW_ICE, (uint8_t)(cov * 190.0f));
+            else if (d > -1.1f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (60.0f - 40.0f * ty)));
         }
     }
 }
 
-/* Translucent glass key with lit top edge (map overlay buttons) */
+/* Liquid glass body: optional frosted backdrop, tinted translucent fill, curved sheen over the top
+ * half, a rim that is bright on top and fades down the sides, and a blue glow along the bottom. */
+static void glass_body(int x, int y, int w, int h, int r, uint32_t c_top, uint32_t c_bot, uint8_t a,
+                       uint32_t rim_col, int rim_top, int rim_bot, int frost) {
+    if (frost) blur_backdrop_rounded(x, y, w, h, r);
+    float X = (float)(x * SS), Y = (float)(y * SS), Wd = (float)(w * SS), Hd = (float)(h * SS), R = (float)(r * SS);
+    float cx = X + Wd * 0.5f, cy = Y + Hd * 0.5f;
+    if (R > Wd * 0.5f) R = Wd * 0.5f;
+    if (R > Hd * 0.5f) R = Hd * 0.5f;
+    int y0 = (int)Y - 1, y1 = (int)(Y + Hd) + 1, x0 = (int)X - 1, x1 = (int)(X + Wd) + 1;
+    for (int yy = y0; yy < y1; yy++) {
+        float ty = ((float)yy + 0.5f - Y) / Hd;
+        if (ty < 0.0f) ty = 0.0f; else if (ty > 1.0f) ty = 1.0f;
+        uint32_t tint = lerp_col(c_top, c_bot, ty);
+        float sheen = ty < 0.5f ? (1.0f - ty * 2.0f) * (1.0f - ty * 2.0f) * 34.0f : 0.0f;
+        float glow = ty > 0.72f ? (ty - 0.72f) / 0.28f * 46.0f : 0.0f;
+        uint8_t ra = (uint8_t)(rim_top + (rim_bot - rim_top) * ty);
+        uint32_t rc = lerp_col(COL_WHITE, rim_col, ty);
+        for (int xx = x0; xx < x1; xx++) {
+            float d = rrect_sdf((float)xx + 0.5f, (float)yy + 0.5f, cx, cy, Wd * 0.5f, Hd * 0.5f, R);
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            blend_px(xx, yy, dither_px(xx, yy, tint), (uint8_t)(cov * a));
+            if (sheen > 0.0f && d < -1.0f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * sheen));
+            if (glow > 0.0f) blend_px(xx, yy, COL_BMW_SKY, (uint8_t)(cov * glow));
+            if (d > -1.1f * SS) blend_px(xx, yy, rc, (uint8_t)(cov * ra));
+        }
+    }
+}
+
+/* Translucent liquid-glass key (map overlay buttons) */
 static void glass_button(int x, int y, int w, int h, int r) {
-    blur_backdrop_rounded(x, y, w, h, r);
-    fill_rounded_grad(x, y, w, h, r, 0xFF27325E, 0xFF19213F, 228);
-    stroke_rounded(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, r - 0.5f, 1.0f, COL_WHITE, 30);
-    fill_rect_alpha(x + r, y + 1, w - 2 * r, 1, COL_WHITE, 44);
+    glass_body(x, y, w, h, r, 0xFF1E4C9C, 0xFF0A1F4D, 128, COL_BMW_ICE, 190, 50, 1);
 }
 
 static void open_charging(void);
@@ -1911,17 +1988,10 @@ static void draw_icon(int id, float cx, float cy, uint32_t col, uint8_t alpha) {
     }
 }
 
-/* Liquid glass: frosted backdrop, smoked black-blue body, curved sheen, lit rim and top highlight. */
+/* Liquid glass: frosted backdrop, BMW-blue tinted body, curved sheen, lit rim (active = BMW blue). */
 static void liquid_glass(int x, int y, int w, int h, int r, int active) {
-    blur_backdrop_rounded(x, y, w, h, r);
-    fill_rounded_grad(x, y, w, h, r, active ? 0xFF1F4A9A : 0xFF18213A, active ? 0xFF0E2556 : 0xFF080C16, active ? 215 : 190);
-    for (int k = 0; k < 5; k++) {
-        int hh = h * 48 / 100 - k * 3;
-        if (hh <= 2) break;
-        fill_rounded_pill(x + 1, y + 1, w - 2, hh, r - 1 > 0 ? r - 1 : 0, COL_WHITE, 5);
-    }
-    stroke_rounded(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, r - 0.5f, 1.0f, active ? COL_SEL : COL_WHITE, active ? 170 : 34);
-    if (w - 2 * r > 0) fill_rect_alpha(x + r, y + 1, w - 2 * r, 1, COL_WHITE, active ? 90 : 64);
+    if (active) glass_body(x, y, w, h, r, COL_BMW_SKY, COL_BMW_DEEP, 205, COL_BMW_ICE, 235, 130, 1);
+    else glass_body(x, y, w, h, r, 0xFF1C3566, 0xFF081430, 160, COL_BMW_ICE, 150, 34, 1);
 }
 
 /* Full-screen backdrop for Media / Telephone: deep black-blue with a soft glow; on Media the glow
@@ -2044,18 +2114,18 @@ static int dock_target(int i) {
 static int dock_active(int i) { return current_view == dock_target(i) && i != 1 && i != 3; }
 #define DOCK_ICON_X(i) (316 + (i) * 66)
 
+/* Dock layer, drawn onto whatever canvas is current (see dock_bake): a smoked frozen-glass band
+ * over the blurred map, an ice-blue hairline on top, and a liquid-glass pill holding the controls. */
 static void dock_render(void) {
     for (int y = 512 * SS; y < PH; y++) {
-        uint32_t c = lerp_col(0xFF05070D, 0xFF02030A, (float)(y - 512 * SS) / (PH - 512 * SS));
-        uint32_t *row = &backbuf[y * PW];
-        for (int x = 0; x < PW; x++) row[x] = dither_px(x, y, c);
+        float t = (float)(y - 512 * SS) / (PH - 512 * SS);
+        uint32_t c = lerp_col(0xFF07142E, 0xFF02060F, t);
+        uint8_t a = (uint8_t)(150.0f + 70.0f * t);
+        for (int x = 0; x < PW; x++) blend_px(x, y, dither_px(x, y, c), a);
     }
-    fill_rect_alpha(0, 512, W, 1, COL_SEL, 46);
-    for (int k = 1; k < 10; k++) fill_rect_alpha(0, 512 + k, W, 1, COL_BMW_GLOW, (uint8_t)(18 - k * 2 > 0 ? 18 - k * 2 : 0));
-    fill_rounded_grad(56, 522, 912, 64, 22, 0xFF121A30, 0xFF070A14, 200);
-    for (int k = 0; k < 4; k++) fill_rounded_pill(57, 523, 910, 28 - k * 6, 21, COL_WHITE, 4);
-    stroke_rounded(56.5f, 522.5f, 911.0f, 63.0f, 21.5f, 1.0f, COL_WHITE, 26);
-    fill_rect_alpha(78, 523, 868, 1, COL_WHITE, 50);
+    fill_rect_alpha(0, 512, W, 1, COL_BMW_ICE, 90);
+    for (int k = 1; k < 12; k++) fill_rect_alpha(0, 512 + k, W, 1, COL_BMW_SKY, (uint8_t)(26 - k * 2 > 0 ? 26 - k * 2 : 0));
+    glass_body(56, 522, 912, 64, 22, 0xFF173A78, 0xFF07142E, 120, COL_BMW_ICE, 120, 40, 0);
     ico_seat((float)26, 552.0f, 0.9f, COL_WHITE, 225);
     draw_climate_group(70, climate_left, 0);
     for (int i = 0; i < 7; i++) {
@@ -2068,24 +2138,50 @@ static void dock_render(void) {
             case 4: icon = ICON_DOCK_FAN; break;
             case 5: icon = ICON_DOCK_CAR; break;
         }
-        uint32_t col = dock_active(i) ? COL_SEL : COL_WHITE;
+        uint32_t col = dock_active(i) ? COL_BMW_ICE : COL_WHITE;
+        if (dock_active(i)) for (int g = 0; g < 4; g++) draw_circle_f((float)cx, 552.0f, 22.0f - g * 4.0f, COL_BMW_SKY, 10);
         if (icon >= 0) draw_icon(icon, (float)cx, 552.0f, col, 240);
         else for (int b = 0; b < 3; b++) fill_rounded_pill(cx - 14 + b * 10, 549, 8, 7, 2, col, 235);
     }
     draw_climate_group(782, climate_right, 1);
 }
 
-/* Draws the dock (from cache when unchanged) and its sliding indicator. */
-static void dock_paint(void) {
+/* Bake the dock layer as premultiplied ARGB (drawn on black and on white; alpha from the difference). */
+static uint32_t dock_tb[PW * PH], dock_tw[PW * PH], dock_bd[PW * PH];
+static void dock_bake(void) {
+    uint32_t *save = cv;
+    int sw = cv_w, sh = cv_h, c0 = clip_y0, c1 = clip_y1;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t *buf = pass ? dock_tw : dock_tb, fill = pass ? 0xFFFFFFFFu : 0xFF000000u;
+        for (int k = 512 * SS * PW; k < PW * PH; k++) buf[k] = fill;
+        set_canvas(buf, PW, PH);
+        clip_y0 = 512 * SS; clip_y1 = PH;
+        dock_render();
+    }
+    set_canvas(save, sw, sh);
+    clip_y0 = c0; clip_y1 = c1;
+    for (int k = 0; k < PW * DOCK_H * SS; k++) {
+        uint32_t b = dock_tb[512 * SS * PW + k], w = dock_tw[512 * SS * PW + k];
+        int d = (int)(((w >> 16) & 255) - ((b >> 16) & 255)) + (int)(((w >> 8) & 255) - ((b >> 8) & 255)) + (int)((w & 255) - (b & 255));
+        int a = 255 - d / 3;
+        if (a < 0) a = 0; else if (a > 255) a = 255;
+        dock_cache[k] = ((uint32_t)a << 24) | (b & 0xFFFFFFu);
+    }
+}
+
+static inline uint32_t premul_over(uint32_t src, uint32_t dst);
+
+/* Draws the dock over the frosted backdrop and its sliding indicator. fresh: backbuf below the dock
+ * line holds this frame's background (re-frost it); otherwise reuse the last frost (transitions). */
+static void dock_paint_ex(int fresh) {
     uint32_t key = 2166136261u;
     int k[4] = {current_view, (int)(climate_left * 10.0f), (int)(climate_right * 10.0f), current_view == VIEW_HOME};
     for (int i = 0; i < 4; i++) key = (key ^ (uint32_t)k[i]) * 16777619u;
-    if (key != dock_key) {
-        dock_render();
-        memcpy(dock_cache, &backbuf[512 * SS * PW], sizeof(dock_cache));
-        dock_key = key;
-    } else {
-        memcpy(&backbuf[512 * SS * PW], dock_cache, sizeof(dock_cache));
+    if (key != dock_key) { dock_bake(); dock_key = key; }
+    if (fresh) frost_region(dock_bd, 0, 498 * SS, PW, PH);
+    for (int k2 = 0; k2 < PW * DOCK_H * SS; k2++) {
+        int o = 512 * SS * PW + k2;
+        backbuf[o] = premul_over(dock_cache[k2], dock_bd[o]) | 0xFF000000u;
     }
     float target = -1.0f;
     for (int i = 0; i < 7; i++) if (dock_active(i)) target = (float)DOCK_ICON_X(i);
@@ -2097,9 +2193,13 @@ static void dock_paint(void) {
     dock_ind_x += (target - dock_ind_x) * (1.0f - expf(-dt * 16.0f));
     if (fabsf(target - dock_ind_x) < 0.3f) dock_ind_x = target;
     int ix = (int)lroundf(dock_ind_x);
-    for (int g = 3; g >= 1; g--) fill_rounded_pill(ix - 12 - g * 3, 576 - g, 24 + g * 6, 3 + g * 2, 3 + g, COL_SEL, (uint8_t)(14 * (4 - g)));
-    fill_rounded_pill(ix - 12, 576, 24, 3, 1, COL_SEL, 255);
+    /* M tricolour indicator with a soft BMW-blue bloom */
+    for (int g = 3; g >= 1; g--) fill_rounded_pill(ix - 15 - g * 3, 576 - g, 30 + g * 6, 3 + g * 2, 3 + g, COL_BMW_SKY, (uint8_t)(16 * (4 - g)));
+    fill_rounded_pill(ix - 15, 576, 10, 3, 1, COL_BMW_ICE, 255);
+    fill_rounded_pill(ix - 5, 576, 10, 3, 1, COL_BMW_SKY, 255);
+    fill_rounded_pill(ix + 5, 576, 10, 3, 1, COL_BMW_M_RED, 255);
 }
+static void dock_paint(void) { dock_paint_ex(0); }
 static int dock_indicator_moving(void) {
     for (int i = 0; i < 7; i++) if (dock_active(i)) return fabsf((float)DOCK_ICON_X(i) - dock_ind_x) > 0.3f;
     return 0;
@@ -2117,7 +2217,7 @@ static void dock_hits(void) {
 }
 
 static void draw_dock(void) {
-    dock_paint();
+    dock_paint_ex(1);
     dock_hits();
 }
 
@@ -2716,7 +2816,7 @@ static void wg_header(int y, const char *title) {
 }
 
 static void wg_pill(int x, int y, int w, int h) {
-    fill_skew_tile(x, y, w, h, 4, COL_TILE_TOP, COL_TILE_BOT, 250);
+    fill_skew_tile(x, y, w, h, 6, 0xFFD6E8FF, 0xFF8DB8F0, 46);
 }
 
 static void wg_media(int y) {
@@ -2894,6 +2994,21 @@ static uint32_t wg_band[WG_COUNT][WG_BW * SS * WG_MAXBH * SS];
 static uint32_t wg_tmp_b[WG_BW * SS * WG_MAXBH * SS], wg_tmp_w[WG_BW * SS * WG_MAXBH * SS];
 static uint32_t wg_sig_done[WG_COUNT];
 static uint8_t wg_bg_done[WG_COUNT];
+static uint8_t wg_mask[WG_COUNT][WG_BW * SS * WG_MAXBH * SS]; /* slab body coverage: where the frost shows */
+static uint32_t wg_frost[PW * PH];
+static uint32_t wg_frost_key = 0;
+static uint64_t wg_frost_ms = 0;
+
+/* Blurred, icy copy of the map behind the card column; rebuilt only when the map under it moves
+ * (at most every 250 ms for the live phone map, whose blur hides the lag). */
+static void wg_frost_update(void) {
+    int live = mirror_live();
+    uint32_t key = live ? (0x80000000u | (mir_shm->seq * 2654435761u >> 1)) : (((uint32_t)map_cam_x << 16) ^ (uint32_t)map_cam_y) | 1u;
+    if (key == wg_frost_key || (live && wg_frost_key >> 31 && frame_ms - wg_frost_ms < 250)) return;
+    wg_frost_key = key;
+    wg_frost_ms = frame_ms;
+    frost_region(wg_frost, (WG_X - 16) * SS, (WG_Y0 - 14) * SS, WG_BW * SS, 512 * SS);
+}
 
 static void wg_two_pass(int i, int slab, uint32_t *out) {
     int bw = WG_BW * SS, bh = (wg_h[i] + WG_BAND_EXTRA) * SS, n = bw * bh;
@@ -2934,7 +3049,14 @@ static inline uint32_t premul_over(uint32_t src, uint32_t dst) {
 
 static void wg_bake(int i) {
     int n = WG_BW * SS * (wg_h[i] + WG_BAND_EXTRA) * SS;
-    if (!wg_bg_done[i]) { wg_two_pass(i, 1, wg_bg[i]); wg_bg_done[i] = 1; }
+    if (!wg_bg_done[i]) {
+        wg_two_pass(i, 1, wg_bg[i]);
+        int bw = WG_BW * SS, bh = (wg_h[i] + WG_BAND_EXTRA) * SS;
+        for (int y = 0; y < bh; y++)
+            for (int x = 0; x < bw; x++)
+                wg_mask[i][y * bw + x] = (uint8_t)(slab_cov(x, y, WG_X * SS, WG_BAND_TOP * SS, WG_W * SS, wg_h[i] * SS, 5 * SS) * 255.0f);
+        wg_bg_done[i] = 1;
+    }
     wg_two_pass(i, 0, wg_band[i]);
     for (int k = 0; k < n; k++) wg_band[i][k] = premul_over(wg_band[i][k], wg_bg[i][k]);
 }
@@ -3014,15 +3136,19 @@ static void wg_blit_card(int i, float top, float sc, int dim, int fade, float cl
         int wy = (int)((rf - ri) * 256.0f);
         const uint32_t *s0 = &wg_band[i][ri * bw];
         const uint32_t *s1 = &wg_band[i][(ri + 1 < bh ? ri + 1 : ri) * bw];
+        const uint8_t *mrow0 = &wg_mask[i][ri * bw], *mrow = &wg_mask[i][(wy >= 128 && ri + 1 < bh ? ri + 1 : ri) * bw];
+        const uint32_t *frow = &wg_frost[sy * PW];
         for (int x = (WG_X - 12) * SS; x < bw; x++) {
-            uint32_t px;
+            uint32_t px, m;
             if (!scaled) {
                 px = s0[x];
+                m = mrow0[x];
             } else {
                 float xf = bcx + ((float)x + 0.5f - bcx) * inv - 0.5f;
                 int xi = (int)floorf(xf);
                 if (xi < 0 || xi + 1 >= bw) continue;
                 int wx = (int)((xf - xi) * 256.0f);
+                m = mrow[wx >= 128 ? xi + 1 : xi];
                 uint32_t a = s0[xi], b = s0[xi + 1], c = s1[xi], d = s1[xi + 1], o = 0;
                 for (int sh = 0; sh < 32; sh += 8) {
                     int t = (int)((a >> sh) & 255) * (256 - wx) + (int)((b >> sh) & 255) * wx;
@@ -3041,12 +3167,15 @@ static void wg_blit_card(int i, float top, float sc, int dim, int fade, float cl
                 if (!a) continue;
                 px = (a << 24) | (rr << 16) | (gg << 8) | bb;
             }
-            dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, dst[x]) | 0xFF000000u);
+            uint32_t under = dst[x];
+            if (m) under = mix_px(under, frow[x], (m * (uint32_t)fade) >> 8);
+            dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, under) | 0xFF000000u);
         }
     }
 }
 
 static void wg_compose(void) {
+    wg_frost_update();
     float p = wg_deck_pos();
     int f0 = (int)floorf(p);
     if (f0 < 0) f0 = 0;
