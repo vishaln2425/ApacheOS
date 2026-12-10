@@ -42,9 +42,16 @@ fi
 for n in dri/card0 dri/renderD128 pvr_sync ion sw_sync; do
     [ -e "/dev/$n" ] && chmod 666 "/dev/$n"
 done
+UI_GPU=0
 if [ "$GPU_READY" -eq 1 ] && [ -e /dev/dri/renderD128 ] && [ -x /system/bin/linker ]; then
     echo "ApacheOS: PowerVR vendor driver mounted" > /dev/kmsg 2>/dev/null || true
-    gpu-env /usr/bin/gpu-probe --frames 120 >/var/log/gpu-probe.log 2>&1 &
+    # Probe synchronously: the UI must not race the probe for the first GPU open, and a
+    # passing probe is the gate for running the GPU (bionic) build of the UI.
+    if timeout 15 gpu-env /usr/bin/gpu-probe --frames 60 >/var/log/gpu-probe.log 2>&1; then
+        [ -x /usr/bin/apacheos-ui-bionic ] && UI_GPU=1
+    else
+        echo "ApacheOS: gpu-probe failed, using CPU UI" > /dev/kmsg 2>/dev/null || true
+    fi
 else
     echo "ApacheOS: GPU unavailable (vendor=$GPU_READY render=$([ -e /dev/dri/renderD128 ] && echo y || echo n))" > /var/log/gpu-probe.log
 fi
@@ -122,11 +129,29 @@ if [ "$OPENAUTO_READY" -eq 0 ] && [ -x /usr/bin/aa_receiver ]; then
     (while true; do /usr/bin/aa_receiver >/var/log/aa_receiver.log 2>&1; sleep 1; done) &
 fi
 
-# 8. Launch ApacheOS BMW iDrive X Infotainment UI (switches to OpenAuto on exit code 42)
+# 8. Launch ApacheOS BMW iDrive X Infotainment UI (switches to OpenAuto on exit code 42).
+#    GPU build (bionic, PowerVR) when the probe passed; after 3 quick crashes in a row it
+#    falls back to the static CPU build for the rest of this boot.
+UI_FAILS=0
 while true; do
     rm -f /tmp/launch_openauto
-    /usr/bin/apacheos-ui >/var/log/apacheos-ui.log 2>&1
+    UI_T0=$(date +%s)
+    if [ "$UI_GPU" -eq 1 ]; then
+        gpu-env /usr/bin/apacheos-ui-bionic >/var/log/apacheos-ui.log 2>&1
+    else
+        /usr/bin/apacheos-ui >/var/log/apacheos-ui.log 2>&1
+    fi
     UI_RC=$?
+    if [ "$UI_GPU" -eq 1 ] && [ "$UI_RC" -ne 0 ] && [ "$UI_RC" -ne 42 ] && [ $(( $(date +%s) - UI_T0 )) -lt 10 ]; then
+        UI_FAILS=$((UI_FAILS + 1))
+        cp /var/log/apacheos-ui.log "/var/log/apacheos-ui-gpu-fail$UI_FAILS.log" 2>/dev/null
+        if [ "$UI_FAILS" -ge 3 ]; then
+            UI_GPU=0
+            echo "ApacheOS: GPU UI crashed 3 times (rc=$UI_RC), using CPU UI" > /dev/kmsg 2>/dev/null || true
+        fi
+    else
+        UI_FAILS=0
+    fi
     if [ "$OPENAUTO_READY" -eq 1 ] && { [ "$UI_RC" -eq 42 ] || [ -f /tmp/launch_openauto ]; }; then
         rm -f /tmp/launch_openauto
         chroot /mnt/openauto /usr/local/bin/launch-openauto.sh >/var/log/openauto.log 2>&1 || true

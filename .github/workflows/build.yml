@@ -68,15 +68,18 @@ jobs:
           rm -f build/system.raw build/system.simg
           du -sh build/gpu
 
-      - name: Build gpu-probe (bionic, Android NDK API 28)
+      - name: Build gpu-probe and GPU UI (bionic, Android NDK API 28)
         run: |
           NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$NDK_BIN/armv7a-linux-androideabi28-clang" -O2 -Wall -Wextra -Wl,--pack-dyn-relocs=none \
               -o build/gpu-probe tools/gpu/gpu_probe.c -ldl -lm
           "$NDK_BIN/armv7a-linux-androideabi28-clang" -O2 -Wall -Wextra -shared -fPIC -Wl,--pack-dyn-relocs=none \
               -o build/libpropshim.so tools/gpu/propshim.c
-          "$NDK_BIN/llvm-strip" build/gpu-probe build/libpropshim.so
+          "$NDK_BIN/armv7a-linux-androideabi28-clang" -O2 -mcpu=cortex-a53 -mfpu=neon-vfpv4 -Wall -Wextra -Wl,--pack-dyn-relocs=none \
+              -o build/apacheos-ui-bionic ui/main.c ui/car3d.c -ldl -lm
+          "$NDK_BIN/llvm-strip" build/gpu-probe build/libpropshim.so build/apacheos-ui-bionic
           file build/gpu-probe | grep -E "ELF 32-bit.*ARM.*/system/bin/linker"
+          file build/apacheos-ui-bionic | grep -E "ELF 32-bit.*ARM.*/system/bin/linker"
 
       - name: Build static ApacheOS Infotainment UI
         run: |
@@ -148,8 +151,9 @@ jobs:
           cp build/gpu/lib/firmware/rgx.fw.signed build/rootfs/lib/firmware/
           mkdir -p build/rootfs/vendor/lib build/rootfs/vendor/etc build/rootfs/mnt/vendor
           cp build/gpu-probe build/rootfs/usr/bin/gpu-probe
+          cp build/apacheos-ui-bionic build/rootfs/usr/bin/apacheos-ui-bionic
           cp tools/gpu/gpu-env build/rootfs/usr/bin/gpu-env
-          chmod +x build/rootfs/usr/bin/gpu-probe build/rootfs/usr/bin/gpu-env
+          chmod +x build/rootfs/usr/bin/gpu-probe build/rootfs/usr/bin/gpu-env build/rootfs/usr/bin/apacheos-ui-bionic
           echo "apacheos-rtr" > build/rootfs/etc/hostname
           cd build/rootfs
           find . | cpio -H newc -o | xz --check=crc32 -9e > ../initramfs.cpio.xz
