@@ -55,13 +55,15 @@
 /* Panoramic iDrive X night palette */
 #define COL_BG_NAVY      0xFF161C36
 #define COL_BG_NAVY_BOT  0xFF11162B
-#define COL_CARD_TOP     0xFF163B80 /* slab face, top-left (iDrive X royal blue) */
-#define COL_CARD_BOT     0xFF2B5CB1 /* slab face, bottom-right */
-#define COL_CARD_EDGE    0xFF2A8EF5 /* lit left edge */
-#define COL_CARD_EDGE_LO 0xFF2F78E0 /* lit bottom edge */
-#define COL_TILE_TOP     0xFF4576C8 /* shortcut tile inside a slab */
-#define COL_TILE_BOT     0xFF3A6AC0
-#define CARD_SKEW        0.10f      /* iDrive X parallelogram lean: rows shift right going down */
+#define COL_CARD_TOP     0xFF113478 /* slab face, top (iDrive X royal blue) */
+#define COL_CARD_BOT     0xFF2F63BA /* slab face, bottom-right */
+#define COL_CARD_EDGE    0xFF1890F4 /* lit left bevel */
+#define COL_CARD_EDGE_LO 0xFF2479E6 /* lit bottom bevel */
+#define COL_CARD_RIM     0xFF6A93DC /* glass rim along top and right */
+#define COL_CARD_SEAM    0xFF0A2560 /* dark seam between bevel and face */
+#define COL_TILE_TOP     0xFF4B7CCC /* shortcut tile inside a slab */
+#define COL_TILE_BOT     0xFF3F70C6
+#define CARD_SKEW        0.12f      /* iDrive X parallelogram lean: rows shift right going down */
 #define COL_DOCK_TOP     0xFF161B33
 #define COL_DOCK_BOT     0xFF0F1326
 #define COL_MAP_WATER    0xFF3F6595
@@ -1728,8 +1730,10 @@ static void apply_vignette(void) {
  * PANORAMIC iDRIVE X CHROME
  * ========================================================================= */
 
-/* iDrive X slab: parallelogram (rows lean right going down) with a royal-blue diagonal-gradient face,
- * lit cyan-blue left edge, thin lit bottom edge and a dark drop shadow. x..x+w is the full column. */
+/* iDrive X slab: parallelogram (rows lean right going down) seen as a thick glass slab: royal-blue face
+ * darkening to the top, an L-shaped lit bevel down the left and along the bottom (the slab's side),
+ * a dark seam where the bevel meets the face, a thin glass rim on top/right and a soft drop shadow.
+ * x..x+w is the full column. */
 static void draw_slab_card(int x, int y, int w, int h, int r) {
     x *= SS; y *= SS; w *= SS; h *= SS; r *= SS;
     const float s = CARD_SKEW;
@@ -1742,13 +1746,15 @@ static void draw_slab_card(int x, int y, int w, int h, int r) {
             float d = rrect_sdf(xs + s * sdy, (float)yy + 0.5f, cx, cy + sdy, hw, hh, (float)r) + 4.0f * SS;
             if (d >= sr) continue;
             float k = d <= 0.0f ? 1.0f : 1.0f - d / sr;
-            blend_px(xx, yy, 0xFF03060E, (uint8_t)(k * k * k * 120.0f));
+            blend_px(xx, yy, 0xFF03060E, (uint8_t)(k * k * k * 130.0f));
         }
     }
+    const float gx = 0.72f * wb, gy = 0.62f * h, gr = 0.55f * wb;
     for (int yy = y; yy < y + h; yy++) {
         float off = s * ((float)yy + 0.5f - y);
         float ty = (float)(yy - y) / (float)(h - 1);
-        int by = y + h - 1 - yy;
+        float by = (float)(y + h - 1 - yy);
+        float lw = (4.0f + 1.5f * ty) * SS, bw = 3.0f * SS;
         int xa = (int)(x + off) - 1, xb = (int)(x + off + wb) + 2;
         for (int xx = xa; xx < xb; xx++) {
             float xs = (float)xx + 0.5f - off;
@@ -1757,19 +1763,28 @@ static void draw_slab_card(int x, int y, int w, int h, int r) {
             if (cov <= 0.0f) continue;
             if (cov > 1.0f) cov = 1.0f;
             float lx = xs - x, tx = lx / wb;
-            float t = 0.6f * ty + 0.4f * tx;
+            float t = 0.78f * ty + 0.22f * tx;
             uint32_t fc = lerp_col(COL_CARD_TOP, COL_CARD_BOT, t > 1.0f ? 1.0f : t);
-            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * 246.0f));
-            if (lx < 3.0f * SS) {
-                blend_px(xx, yy, COL_CARD_EDGE, (uint8_t)(cov * 255.0f));
-            } else if (lx < 9.0f * SS) {
-                float g = 1.0f - (lx - 3.0f * SS) / (6.0f * SS);
-                blend_px(xx, yy, COL_CARD_EDGE, (uint8_t)(cov * g * g * 70.0f));
-            }
-            if (by < 2 * SS && lx >= 3.0f * SS) {
-                blend_px(xx, yy, COL_CARD_EDGE_LO, (uint8_t)(cov * (by < SS ? 230.0f : 150.0f) * (1.0f - tx * 0.55f)));
-            } else if (d > -1.0f * SS && lx >= 3.0f * SS) {
-                blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (ty < 0.5f ? 34.0f : 12.0f)));
+            /* soft inner light toward the lower right, like light passing through the glass */
+            float ddx = lx - gx, ddy = (float)(yy - y) - gy, g = 1.0f - sqrtf(ddx * ddx + ddy * ddy) / gr;
+            if (g > 0.0f) fc = lerp_col(fc, 0xFF3C70C6, g * g * 0.35f);
+            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * 242.0f));
+            /* L-shaped bevel: distance into the slab from its left side and from its bottom */
+            float in_l = lx, in_b = by;
+            if (in_l < lw || in_b < bw) {
+                uint32_t ec = in_l < lw ? lerp_col(COL_CARD_EDGE, COL_CARD_EDGE_LO, ty * 0.6f)
+                                        : lerp_col(COL_CARD_EDGE_LO, 0xFF1C5CC8, tx);
+                float ea = in_l < lw ? (in_l < lw - SS ? 255.0f : 200.0f) : (1.0f - 0.35f * tx) * 235.0f;
+                blend_px(xx, yy, ec, (uint8_t)(cov * ea));
+                if (in_l < 1.2f * SS) blend_px(xx, yy, 0xFF8CCBFF, (uint8_t)(cov * 120.0f * (1.0f - ty * 0.5f)));
+            } else if (in_l < lw + 1.2f * SS || in_b < bw + 1.0f * SS) {
+                blend_px(xx, yy, COL_CARD_SEAM, (uint8_t)(cov * 150.0f));
+            } else {
+                if (in_l < lw + 9.0f * SS) {
+                    float k = 1.0f - (in_l - lw) / (9.0f * SS);
+                    blend_px(xx, yy, COL_CARD_EDGE, (uint8_t)(cov * k * k * 40.0f));
+                }
+                if (d > -1.1f * SS) blend_px(xx, yy, COL_CARD_RIM, (uint8_t)(cov * (ty < 0.5f ? 150.0f : 70.0f)));
             }
         }
     }
@@ -1790,7 +1805,7 @@ static void fill_skew_tile(int x, int y, int w, int h, int r, uint32_t c_top, ui
             if (cov <= 0.0f) continue;
             if (cov > 1.0f) cov = 1.0f;
             blend_px(xx, yy, dither_px(xx, yy, c), (uint8_t)(cov * a));
-            if ((float)yy - fy < (float)SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * 46.0f));
+            if ((float)yy - fy < (float)SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * 34.0f));
         }
     }
 }
@@ -2441,7 +2456,7 @@ static void ico_bell(float cx, float cy, uint32_t col, uint8_t a);
 #define WG_GAP 16
 enum { WG_MEDIA, WG_SHORTCUTS, WG_NAV, WG_NOTIFS, WG_CONTACTS, WG_SUGGEST, WG_COUNT };
 static const int wg_h[WG_COUNT] = {208, 176, 136, 176, 144, 176};
-static float wg_scroll = 0.0f, wg_target = 0.0f, wg_vel = 0.0f;
+static float wg_scroll = 0.0f, wg_target = 0.0f, wg_vel = 0.0f, wg_svel = 0.0f, wg_speed = 0.0f;
 static int wg_dragging = 0;
 static float wg_drag_from = 0.0f;
 static uint64_t wg_last_ms = 0;
@@ -2455,7 +2470,7 @@ static float wg_max(void) {
     float m = (float)(wg_total() - (WG_Y1 - WG_Y0));
     return m > 0.0f ? m : 0.0f;
 }
-static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f; }
+static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f || fabsf(wg_svel) > 4.0f || wg_speed > 20.0f; }
 
 /* A tap inside the visible part of the stack (never the end of a swipe). */
 static int wg_tap(int x, int y, int w, int h) {
@@ -2476,6 +2491,8 @@ static void wg_scroll_update(void) {
         if (!wg_dragging) wg_drag_from = wg_scroll;
         wg_dragging = 1;
         wg_target = wg_scroll;
+        wg_svel = 0.0f;
+        { float sp = fabsf(dy / dt); wg_speed += (sp - wg_speed) * 0.35f; }
         return;
     }
     if (wg_dragging && !touch_down) {
@@ -2500,15 +2517,24 @@ static void wg_scroll_update(void) {
         if (near < 0) near = 0;
         if (near >= ns) near = ns - 1;
         wg_target = snaps[near];
+        /* hand the finger's velocity to the spring, capped so a hard flick still lands softly */
+        wg_svel = wg_vel > 2400.0f ? 2400.0f : (wg_vel < -2400.0f ? -2400.0f : wg_vel);
         wg_vel = 0.0f;
     }
-    float k = 1.0f - expf(-dt * 14.0f);
-    wg_scroll += (wg_target - wg_scroll) * k;
-    if (fabsf(wg_target - wg_scroll) < 0.5f) wg_scroll = wg_target;
+    /* Under-damped spring (zeta ~0.72): a short, soft overshoot as the card settles */
+    const float ks = 190.0f, cs = 2.0f * 0.72f * sqrtf(190.0f);
+    for (int st = 0; st < 2; st++) {
+        float h2 = dt * 0.5f;
+        float acc = ks * (wg_target - wg_scroll) - cs * wg_svel;
+        wg_svel += acc * h2;
+        wg_scroll += wg_svel * h2;
+    }
+    if (fabsf(wg_target - wg_scroll) < 0.4f && fabsf(wg_svel) < 4.0f) { wg_scroll = wg_target; wg_svel = 0.0f; }
+    { float sp = fabsf(wg_svel); wg_speed += (sp - wg_speed) * (1.0f - expf(-dt * 10.0f)); if (wg_speed < 1.0f) wg_speed = 0.0f; }
 }
 
 static void wg_header(int y, const char *title) {
-    draw_text_sz(WG_X + 48, text_top_for_cy(y + 24, 16.0f), title, COL_TEXT_2, 16.0f);
+    draw_text_sz(WG_X + 48, text_top_for_cy(y + 24, 16.0f), title, COL_WHITE, 16.0f);
 }
 
 static void wg_pill(int x, int y, int w, int h) {
@@ -2518,15 +2544,15 @@ static void wg_pill(int x, int y, int w, int h) {
 static void wg_media(int y) {
     int has_media = link_up() && media_title[0];
     if (has_media && strstr(media_app, "Spotify")) ico_spotify(112, y + 24);
-    else ico_music(112, y + 24, COL_TEXT_2, 255);
-    draw_text_sz(128, text_top_for_cy(y + 24, 16.0f), has_media ? media_app : "Media", COL_TEXT_2, 16.0f);
+    else ico_music(112, y + 24, COL_WHITE, 255);
+    draw_text_sz(128, text_top_for_cy(y + 24, 16.0f), has_media ? media_app : "Media", COL_WHITE, 16.0f);
     text_clip_x1 = 376; text_fade_w = 32;
     draw_text_ex(FACE_MED, 104, y + 40, has_media ? media_title : "Nothing playing", COL_WHITE, 34.0f, 255);
     text_clip_x1 = 376; text_fade_w = 26;
     draw_text_b(104, y + 84, has_media ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"),
                 COL_TEXT_2, 16.0f);
     text_clip_x1 = 1 << 30; text_fade_w = 0;
-    draw_media_art(392, y + 16, 88);
+    draw_media_art(384, y + 16, 88);
     const int ccy = y + 160;
     const int ctl_x[4] = {128, 208, 288, 436};
     uint8_t ca = has_media ? 245 : 110;
@@ -2542,7 +2568,7 @@ static void wg_media(int y) {
 }
 
 static void wg_shortcuts(int y) {
-    ico_apps(108, y + 24, COL_TEXT_2, 255);
+    ico_apps(108, y + 24, COL_WHITE, 255);
     wg_header(y, "Shortcuts");
     static const char *lbl[4] = {"Phone", "Notifications", "Full map", "Vehicle"};
     for (int i = 0; i < 4; i++) {
@@ -2569,7 +2595,7 @@ static void wg_shortcuts(int y) {
 }
 
 static void wg_nav(int y) {
-    ico_nav_arrow(110, y + 24, 7.0f, 0.785f, COL_TEXT_2, 255);
+    ico_nav_arrow(110, y + 24, 7.0f, 0.785f, COL_WHITE, 255);
     wg_header(y, "Navigation");
     if (nav_banner_live()) {
         const link_shm_t *n = link_shm;
@@ -2598,7 +2624,7 @@ static void wg_nav(int y) {
 }
 
 static void wg_notifs(int y) {
-    ico_bell(110, y + 24, COL_TEXT_2, 255);
+    ico_bell(110, y + 24, COL_WHITE, 255);
     wg_header(y, "Notifications");
     if (!link_up()) {
         draw_text_sz(104, y + 64, "Connect phone: ApacheOS Link", COL_TEXT_3, 15.0f);
@@ -2631,7 +2657,7 @@ static void wg_notifs(int y) {
 }
 
 static void wg_contacts(int y) {
-    ico_phone(110, y + 24, COL_TEXT_2, 255);
+    ico_phone(110, y + 24, COL_WHITE, 255);
     wg_header(y, "Contacts");
     int n = link_up() ? (int)link_shm->contact_count : 0;
     if (n == 0) {
@@ -2656,8 +2682,8 @@ static void wg_contacts(int y) {
 }
 
 static void wg_suggest(int y) {
-    ico_suggest(110, y + 24, COL_TEXT_2, 255);
-    draw_text_sz(124, text_top_for_cy(y + 24, 16.0f), "Suggestions", COL_TEXT_2, 16.0f);
+    ico_suggest(110, y + 24, COL_WHITE, 255);
+    draw_text_sz(124, text_top_for_cy(y + 24, 16.0f), "Suggestions", COL_WHITE, 16.0f);
     const int tile_cx[3] = {167, 292, 417};
     for (int i = 0; i < 3; i++) draw_tile(tile_cx[i], y + 48, i);
     draw_tile_label(tile_cx[0], y + 104, "Weather", 0);
@@ -2774,22 +2800,94 @@ static uint32_t wg_sig(int i) {
     return h | 1u;
 }
 
+/* Effects while the stack moves:
+ *  - a card sliding off the top recedes into the screen (scales down about its centre, dims and fades),
+ *  - the card peeking in at the bottom is slightly dimmed until it arrives,
+ *  - a soft diagonal glass sheen sweeps across the faces, its strength tied to the swipe speed. */
 static void wg_compose(void) {
-    int y = WG_Y0 - (int)lroundf(wg_scroll);
+    float fy = (float)WG_Y0 - wg_scroll;
     int cy0 = (WG_Y0 - 6) * SS, cy1 = WG_Y1 * SS, bw = WG_BW * SS;
+#ifdef __APPLE__
+    if (getenv("APACHEOS_WG_SPEED")) wg_speed = (float)atof(getenv("APACHEOS_WG_SPEED"));
+#endif
+    float sheen = wg_speed / 1400.0f;
+    if (sheen > 1.0f) sheen = 1.0f;
+    int sheen_a = (int)(sheen * 56.0f);
+    /* the sheen's x at the top of the column cycles every 1000 px of travel (1.6 px per px scrolled) */
+    float sheen_c = (float)(((int)lroundf(wg_scroll * 1.6f * SS)) % (1000 * SS));
+    if (sheen_c < 0.0f) sheen_c += 1000.0f * SS;
+    sheen_c += 40.0f * SS;
     for (int i = 0; i < WG_COUNT; i++) {
-        int bh = (wg_h[i] + WG_BAND_EXTRA) * SS, top = (y - WG_BAND_TOP) * SS;
-        y += wg_h[i] + WG_GAP;
-        if (top + bh <= cy0 || top >= cy1) continue;
+        int y = (int)lroundf(fy);
+        fy += (float)(wg_h[i] + WG_GAP);
+        int bh = (wg_h[i] + WG_BAND_EXTRA) * SS;
+        /* how far the card has slid above the top edge, 0..1 of its height */
+        float up = (float)(WG_Y0 - y) / (float)wg_h[i];
+        up = up < 0.0f ? 0.0f : (up > 1.0f ? 1.0f : up);
+        float dn = (float)(y + wg_h[i] - WG_Y1) / (float)wg_h[i];
+        dn = dn < 0.0f ? 0.0f : (dn > 1.0f ? 1.0f : dn);
+        float sc = 1.0f - 0.10f * up;
+        int fade = 256 - (int)(up * 150.0f) - (int)(dn * 70.0f);
+        int shade = 256 - (int)(up * 90.0f);
+        /* receding cards also drift down a little, so they tuck under the next card */
+        float sink = up * 0.18f * wg_h[i];
+        float band_top = (float)(y - WG_BAND_TOP) * SS;
+        float bcy = ((float)WG_BAND_TOP + wg_h[i] * 0.5f) * SS, bcx = (WG_X + WG_W * 0.5f) * SS;
+        float scy = band_top + bcy + sink * SS;
+        int r0 = (int)(scy - bcy * sc) - 1, r1 = (int)(scy + (bh - bcy) * sc) + 1;
+        if (r1 <= cy0 || r0 >= cy1) continue;
         if (wg_sig_done[i] != wg_sig(i)) { wg_bake(i); wg_sig_done[i] = wg_sig(i); }
-        for (int r = 0; r < bh; r++) {
-            int sy = top + r;
-            if (sy < cy0 || sy >= cy1) continue;
-            const uint32_t *src = &wg_band[i][r * bw];
+        int scaled = sc < 0.999f;
+        float inv = 1.0f / sc;
+        int xs0 = (WG_X - 12) * SS;
+        for (int sy = r0 < cy0 ? cy0 : r0; sy < (r1 > cy1 ? cy1 : r1); sy++) {
             uint32_t *dst = &backbuf[sy * PW];
-            for (int x = (WG_X - 12) * SS; x < bw; x++) {
-                uint32_t px = src[x], a = px >> 24;
+            float rf = bcy + ((float)sy + 0.5f - scy) * inv - 0.5f;
+            int ri = (int)floorf(rf);
+            if (ri < 0 || ri >= bh) continue;
+            int wy = (int)((rf - ri) * 256.0f);
+            const uint32_t *s0 = &wg_band[i][ri * bw];
+            const uint32_t *s1 = &wg_band[i][(ri + 1 < bh ? ri + 1 : ri) * bw];
+            /* sheen: a soft band along x + 0.6*y = sheen_c, 90 px wide */
+            float sh_x = sheen_c - 0.6f * (float)(sy - cy0);
+            for (int x = xs0; x < bw; x++) {
+                uint32_t px;
+                if (!scaled) {
+                    px = s0[x];
+                } else {
+                    float xf = bcx + ((float)x + 0.5f - bcx) * inv - 0.5f;
+                    int xi = (int)floorf(xf);
+                    if (xi < 0 || xi + 1 >= bw) continue;
+                    int wx = (int)((xf - xi) * 256.0f);
+                    uint32_t a = s0[xi], b = s0[xi + 1], c = s1[xi], d = s1[xi + 1];
+                    uint32_t o = 0;
+                    for (int sh = 0; sh < 32; sh += 8) {
+                        int ca = (a >> sh) & 255, cb = (b >> sh) & 255, cc = (c >> sh) & 255, cd = (d >> sh) & 255;
+                        int top = ca * (256 - wx) + cb * wx, bot = cc * (256 - wx) + cd * wx;
+                        int v = (top * (256 - wy) + bot * wy) >> 16;
+                        o |= (uint32_t)(v > 255 ? 255 : v) << sh;
+                    }
+                    px = o;
+                }
+                uint32_t a = px >> 24;
                 if (!a) continue;
+                if (fade < 256 || shade < 256) {
+                    uint32_t rr = (px >> 16) & 255, gg = (px >> 8) & 255, bb = px & 255;
+                    int m = fade * shade >> 8;
+                    rr = rr * m >> 8; gg = gg * m >> 8; bb = bb * m >> 8;
+                    a = a * (uint32_t)fade >> 8;
+                    px = (a << 24) | (rr << 16) | (gg << 8) | bb;
+                    if (!a) continue;
+                }
+                if (sheen_a && a > 200) {
+                    float dx = fabsf((float)x - sh_x) / (90.0f * SS);
+                    if (dx < 1.0f) {
+                        int k = (int)((1.0f - dx * dx) * sheen_a) * (int)a >> 8;
+                        uint32_t rr = (px >> 16) & 255, gg = (px >> 8) & 255, bb = px & 255;
+                        rr += (255 - rr) * k >> 8; gg += (255 - gg) * k >> 8; bb += (255 - bb) * k >> 8;
+                        px = (a << 24) | (rr << 16) | (gg << 8) | bb;
+                    }
+                }
                 dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, dst[x]) | 0xFF000000u);
             }
         }
@@ -4166,6 +4264,9 @@ int main(void) {
     write_brightness(225);
 
     if (getenv("APACHEOS_VIEW")) current_view = atoi(getenv("APACHEOS_VIEW"));
+#ifdef __APPLE__
+    if (getenv("APACHEOS_WG_SCROLL")) wg_scroll = wg_target = (float)atof(getenv("APACHEOS_WG_SCROLL"));
+#endif
 
     int aa_poll_div = 0;
     while (running) {
@@ -4280,7 +4381,11 @@ int main(void) {
             int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= 44 && press_y0 < 508;
             int col_active = (touch_down && in_col) || (!touch_down && wg_animating());
             if (wg_fast_ok && !force_full && col_active && !touch_released && current_view == VIEW_HOME && !map_full &&
-                !aa_live && !aa_fullscreen && !ringing) {
+                !aa_live && !aa_fullscreen && !ringing
+#ifdef __APPLE__
+                && !getenv("APACHEOS_DUMP")
+#endif
+            ) {
                 wg_fast_frame();
                 continue;
             }
@@ -4427,7 +4532,7 @@ int main(void) {
         {
             static int frame_no = 0;
             const char *dump = getenv("APACHEOS_DUMP");
-            if (dump && ++frame_no == 3) {
+            if (dump && ++frame_no == (getenv("APACHEOS_DUMP_FRAME") ? atoi(getenv("APACHEOS_DUMP_FRAME")) : 3)) {
                 FILE *df = fopen(dump, "wb");
                 if (df) {
                     fprintf(df, "P6\n%d %d\n255\n", PW, PH);
