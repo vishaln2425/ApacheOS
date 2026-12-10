@@ -55,10 +55,13 @@
 /* Panoramic iDrive X night palette */
 #define COL_BG_NAVY      0xFF161C36
 #define COL_BG_NAVY_BOT  0xFF11162B
-#define COL_CARD_TOP     0xFF2B3A6A
-#define COL_CARD_BOT     0xFF1E2851
-#define COL_CARD_EDGE    0xFF3B6BE0
-#define COL_CARD_EDGE_LO 0xFF2A52BE
+#define COL_CARD_TOP     0xFF163B80 /* slab face, top-left (iDrive X royal blue) */
+#define COL_CARD_BOT     0xFF2B5CB1 /* slab face, bottom-right */
+#define COL_CARD_EDGE    0xFF2A8EF5 /* lit left edge */
+#define COL_CARD_EDGE_LO 0xFF2F78E0 /* lit bottom edge */
+#define COL_TILE_TOP     0xFF4576C8 /* shortcut tile inside a slab */
+#define COL_TILE_BOT     0xFF3A6AC0
+#define CARD_SKEW        0.10f      /* iDrive X parallelogram lean: rows shift right going down */
 #define COL_DOCK_TOP     0xFF161B33
 #define COL_DOCK_BOT     0xFF0F1326
 #define COL_MAP_WATER    0xFF3F6595
@@ -1725,43 +1728,69 @@ static void apply_vignette(void) {
  * PANORAMIC iDRIVE X CHROME
  * ========================================================================= */
 
-/* Glass slab card: frosted navy face, lit blue left + bottom bevel */
+/* iDrive X slab: parallelogram (rows lean right going down) with a royal-blue diagonal-gradient face,
+ * lit cyan-blue left edge, thin lit bottom edge and a dark drop shadow. x..x+w is the full column. */
 static void draw_slab_card(int x, int y, int w, int h, int r) {
     x *= SS; y *= SS; w *= SS; h *= SS; r *= SS;
-    float cx = x + w * 0.5f, cy = y + h * 0.5f, hw = w * 0.5f, hh = h * 0.5f;
-    for (int yy = y - 6 * SS; yy < y + h + 16 * SS; yy++) {
+    const float s = CARD_SKEW;
+    float wb = w - s * h, hw = wb * 0.5f, hh = h * 0.5f, cx = x + hw, cy = y + hh;
+    const float sdy = 5.0f * SS, sr = 14.0f * SS;
+    for (int yy = y - 4 * SS; yy < y + h + 20 * SS; yy++) {
+        float off = s * ((float)yy + 0.5f - y);
         for (int xx = x - 10 * SS; xx < x + w + 10 * SS; xx++) {
-            float d = rrect_sdf((float)xx + 0.5f, (float)yy + 0.5f, cx + 2.0f * SS, cy + 6.0f * SS, hw, hh, (float)r);
-            if (d <= 0.0f || d >= 12.0f * SS) continue;
-            float s = 1.0f - d / (12.0f * SS);
-            blend_px(xx, yy, 0xFF05070F, (uint8_t)(s * s * 130.0f));
+            float xs = (float)xx + 0.5f - off;
+            float d = rrect_sdf(xs + s * sdy, (float)yy + 0.5f, cx, cy + sdy, hw, hh, (float)r) + 4.0f * SS;
+            if (d >= sr) continue;
+            float k = d <= 0.0f ? 1.0f : 1.0f - d / sr;
+            blend_px(xx, yy, 0xFF03060E, (uint8_t)(k * k * k * 120.0f));
         }
     }
-    if (!wg_baking) blur_backdrop_rounded_px(x, y, w, h, r);
     for (int yy = y; yy < y + h; yy++) {
+        float off = s * ((float)yy + 0.5f - y);
         float ty = (float)(yy - y) / (float)(h - 1);
-        uint32_t face = lerp_col(COL_CARD_TOP, COL_CARD_BOT, ty);
-        uint32_t edge = lerp_col(COL_CARD_EDGE, COL_CARD_EDGE_LO, ty);
         int by = y + h - 1 - yy;
-        for (int xx = x; xx < x + w; xx++) {
-            float d = rrect_sdf((float)xx + 0.5f, (float)yy + 0.5f, cx, cy, hw, hh, (float)r);
+        int xa = (int)(x + off) - 1, xb = (int)(x + off + wb) + 2;
+        for (int xx = xa; xx < xb; xx++) {
+            float xs = (float)xx + 0.5f - off;
+            float d = rrect_sdf(xs, (float)yy + 0.5f, cx, cy, hw, hh, (float)r);
             float cov = 0.5f - d;
             if (cov <= 0.0f) continue;
             if (cov > 1.0f) cov = 1.0f;
-            int lx = xx - x;
-            uint32_t fc = lerp_col(face, COL_CARD_BOT, (float)lx / (float)w * 0.45f);
-            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * 200.0f));
-            if (lx < 6 * SS) {
-                blend_px(xx, yy, edge, (uint8_t)(cov * (lx < 5 * SS ? 245.0f : 120.0f)));
-            } else if (by < 4 * SS) {
-                blend_px(xx, yy, COL_CARD_EDGE_LO, (uint8_t)(cov * (by < 3 * SS ? 190.0f : 90.0f)));
-            } else if (d > -1.3f * SS) {
-                blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (ty < 0.5f ? 40.0f : 16.0f)));
-            } else if (d > -2.6f * SS && ty < 0.5f) {
-                blend_px(xx, yy, COL_WHITE, (uint8_t)(12.0f * (1.0f - ty * 2.0f)));
+            float lx = xs - x, tx = lx / wb;
+            float t = 0.6f * ty + 0.4f * tx;
+            uint32_t fc = lerp_col(COL_CARD_TOP, COL_CARD_BOT, t > 1.0f ? 1.0f : t);
+            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * 246.0f));
+            if (lx < 3.0f * SS) {
+                blend_px(xx, yy, COL_CARD_EDGE, (uint8_t)(cov * 255.0f));
+            } else if (lx < 9.0f * SS) {
+                float g = 1.0f - (lx - 3.0f * SS) / (6.0f * SS);
+                blend_px(xx, yy, COL_CARD_EDGE, (uint8_t)(cov * g * g * 70.0f));
             }
-            /* Soft inner light along the top edge */
-            if (yy - y < 28 * SS) blend_px(xx, yy, 0xFF8FA8E8, (uint8_t)(cov * 16.0f * (1.0f - (yy - y) / (28.0f * SS))));
+            if (by < 2 * SS && lx >= 3.0f * SS) {
+                blend_px(xx, yy, COL_CARD_EDGE_LO, (uint8_t)(cov * (by < SS ? 230.0f : 150.0f) * (1.0f - tx * 0.55f)));
+            } else if (d > -1.0f * SS && lx >= 3.0f * SS) {
+                blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (ty < 0.5f ? 34.0f : 12.0f)));
+            }
+        }
+    }
+}
+
+/* Parallelogram tile (same lean as the slab): w is the width of each row, the top row starts at x */
+static void fill_skew_tile(int x, int y, int w, int h, int r, uint32_t c_top, uint32_t c_bot, uint8_t a) {
+    const float s = CARD_SKEW;
+    float fx = (float)(x * SS), fy = (float)(y * SS), fw = (float)(w * SS), fh = (float)(h * SS);
+    float hw = fw * 0.5f, hh = fh * 0.5f, cx = fx + hw, cy = fy + hh;
+    for (int yy = (int)fy; yy < (int)(fy + fh); yy++) {
+        float off = s * ((float)yy + 0.5f - fy);
+        float ty = ((float)yy - fy) / (fh - 1.0f);
+        uint32_t c = lerp_col(c_top, c_bot, ty);
+        for (int xx = (int)(fx + off) - 1; xx < (int)(fx + off + fw) + 2; xx++) {
+            float d = rrect_sdf((float)xx + 0.5f - off, (float)yy + 0.5f, cx, cy, hw, hh, (float)(r * SS));
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            blend_px(xx, yy, dither_px(xx, yy, c), (uint8_t)(cov * a));
+            if ((float)yy - fy < (float)SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * 46.0f));
         }
     }
 }
@@ -2483,8 +2512,7 @@ static void wg_header(int y, const char *title) {
 }
 
 static void wg_pill(int x, int y, int w, int h) {
-    fill_rounded_pill(x, y, w, h, 12, COL_WHITE, 16);
-    stroke_rounded(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, 11.5f, 1.0f, COL_WHITE, 26);
+    fill_skew_tile(x, y, w, h, 4, COL_TILE_TOP, COL_TILE_BOT, 250);
 }
 
 static void wg_media(int y) {
@@ -2518,8 +2546,10 @@ static void wg_shortcuts(int y) {
     wg_header(y, "Shortcuts");
     static const char *lbl[4] = {"Phone", "Notifications", "Full map", "Vehicle"};
     for (int i = 0; i < 4; i++) {
-        int px = 100 + (i & 1) * 196, py = y + 52 + (i >> 1) * 60, pw = 184, ph = 50;
+        int py = y + 52 + (i >> 1) * 60, pw = 186, ph = 50;
+        int px = 96 + (i & 1) * 194 + (int)lroundf(CARD_SKEW * (float)(py - y));
         wg_pill(px, py, pw, ph);
+        px += (int)lroundf(CARD_SKEW * ph * 0.5f);
         float icx = px + 26.0f, icy = py + 25.0f;
         if (i == 0) ico_phone(icx, icy, COL_WHITE, 240);
         else if (i == 1) ico_bell(icx, icy, COL_WHITE, 240);
@@ -2528,7 +2558,7 @@ static void wg_shortcuts(int y) {
         draw_text_sz(px + 48, text_top_for_cy(py + 25, 15.0f), lbl[i], COL_WHITE, 15.0f);
         char num[4];
         snprintf(num, sizeof(num), "%d", i + 1);
-        draw_text_sz(px + pw - 16, py + ph - 18, num, COL_TEXT_3, 11.0f);
+        draw_text_sz(px + pw - 18, py + ph - 20, num, COL_WHITE, 13.0f);
         if (wg_tap(px, py, pw, ph)) {
             if (i == 0) current_view = VIEW_PHONE;
             else if (i == 1) current_view = VIEW_NOTIFS;
@@ -2671,7 +2701,7 @@ static void wg_two_pass(int i, int slab, uint32_t *out) {
         for (int k = 0; k < n; k++) buf[k] = fill;
         set_canvas(buf, bw, bh);
         clip_y0 = 0; clip_y1 = bh;
-        if (slab) draw_slab_card(WG_X, WG_BAND_TOP, WG_W, wg_h[i], 12);
+        if (slab) draw_slab_card(WG_X, WG_BAND_TOP, WG_W, wg_h[i], 5);
         else wg_content(i, WG_BAND_TOP);
     }
     wg_baking = 0;
