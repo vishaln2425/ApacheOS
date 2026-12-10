@@ -1,6 +1,6 @@
 // Rasterises the BMW roundel SVG into straight-alpha RGBA arrays for the left-rail signature.
 // Source: Wikimedia Commons "File:BMW logo (white).svg" (2020 flat roundel, white ring for dark backgrounds).
-// Usage: swift tools/logo/make_bmw_logo.swift tools/logo/bmw_roundel_white.svg ui/logo_bmw.h 20 32 40 64
+// Usage: swift tools/logo/make_bmw_logo.swift tools/logo/bmw_roundel_white.svg ui/logo_bmw.h 20 40 48 96
 import AppKit
 
 let args = CommandLine.arguments

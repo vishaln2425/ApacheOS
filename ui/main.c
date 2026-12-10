@@ -456,9 +456,9 @@ static const TextStyle text_styles[FONT_COUNT] = {
     [FONT_MAP_TOWN]    = {FACE_REGULAR, 0,  11.0f, 0xFFE2E6F0},        /* map: town name */
     [FONT_SIG_PREFIX]  = {FACE_LIGHT,   0, SIG_PREFIX_PX, SIG_COLOR_PREFIX}, /* left-rail "Inspired by" */
     [FONT_SIG_BRAND]   = {FACE_MEDIUM,  0, SIG_BRAND_PX,  SIG_COLOR_BRAND},  /* left-rail "BMW" wordmark */
-    [FONT_SPLASH_PREFIX] = {FACE_LIGHT,  0, 20.0f, COL_TXT_SECONDARY}, /* boot splash "Inspired by" */
-    [FONT_SPLASH_BRAND]  = {FACE_MEDIUM, 0, 24.0f, COL_TXT_PRIMARY},   /* boot splash "BMW" */
-    [FONT_SPLASH_CREDIT] = {FACE_LIGHT,  0, 12.5f, COL_TXT_SECONDARY}, /* boot splash credit line */
+    [FONT_SPLASH_PREFIX] = {FACE_LIGHT,  0, 32.0f, COL_TXT_SECONDARY}, /* boot splash "Inspired by" */
+    [FONT_SPLASH_BRAND]  = {FACE_MEDIUM, 0, 38.0f, COL_TXT_PRIMARY},   /* boot splash "BMW" */
+    [FONT_SPLASH_CREDIT] = {FACE_LIGHT,  0, 19.0f, COL_TXT_SECONDARY}, /* boot splash credit line */
 };
 /* Top of a line box to its baseline, in em (keeps the layouts that were set with Roboto in place) */
 #define TEXT_ASCENT_EM 0.9375f
@@ -5026,13 +5026,13 @@ static void ov_present(int rx0, int ry0, int rx1, int ry1) {
 #define SPLASH_TEXT_PREFIX "Inspired by"
 #define SPLASH_TEXT_BRAND  "BMW"
 #define SPLASH_TEXT_CREDIT "Reverse engineered and built by Vishal Nikam"
-#define SPLASH_LOGO_D      32      /* roundel diameter, logical px */
-#define SPLASH_GAP         14      /* roundel to each word */
-#define SPLASH_BRAND_TRACK 3.0f
-#define SPLASH_LINE_CY     282     /* centre of the main line */
-#define SPLASH_CREDIT_Y    330     /* top of the credit line */
-#define SPLASH_RULE_Y      318
-#define SPLASH_RULE_W      260
+#define SPLASH_LOGO_D      48      /* roundel diameter, logical px */
+#define SPLASH_GAP         20      /* roundel to each word */
+#define SPLASH_BRAND_TRACK 5.0f
+#define SPLASH_LINE_CY     272     /* centre of the main line */
+#define SPLASH_CREDIT_Y    336     /* top of the credit line */
+#define SPLASH_RULE_Y      316
+#define SPLASH_RULE_W      440
 #define SPLASH_GLOW        0xFF1C69D4
 #define SPLASH_HOLD_MS     3400    /* fade-out starts here */
 #define SPLASH_FADE_MS     500
@@ -5071,7 +5071,7 @@ static void splash_text(int st, float x, float cy, const char *s, uint32_t col, 
                 uint32_t pc = col;
                 uint32_t a = (ga * (uint32_t)alpha) >> 8;
                 if (sweep >= 0.0f) {
-                    float k = 1.0f - fabsf((float)px - sweep) / (36.0f * SS);
+                    float k = 1.0f - fabsf((float)px - sweep) / (54.0f * SS);
                     if (k > 0.0f) { pc = lerp_col(col, 0xFFFFFFFF, k * 0.85f); a += (uint32_t)((float)(255 - a) * k * 0.5f * (float)alpha / 255.0f); }
                 }
                 blend_px(px, baseline + g->yoff + r, pc, (uint8_t)(a > 255 ? 255 : a));
@@ -5085,9 +5085,9 @@ static void splash_text(int st, float x, float cy, const char *s, uint32_t col, 
 /* Roundel at canvas centre (cx, cy), scaled and rotated, premultiplied bilinear */
 static void splash_logo(float cx, float cy, float scale, float ang, int alpha) {
 #if SS == 2
-    const uint8_t *src = logo_bmw_64; const int n = LOGO_BMW_64_PX;
+    const uint8_t *src = logo_bmw_96; const int n = LOGO_BMW_96_PX;
 #else
-    const uint8_t *src = logo_bmw_32; const int n = LOGO_BMW_32_PX;
+    const uint8_t *src = logo_bmw_48; const int n = LOGO_BMW_48_PX;
 #endif
     if (alpha <= 0 || scale <= 0.01f) return;
     float ca = cosf(ang), sa = sinf(ang), half = (float)n * 0.5f, rad = half * scale * 1.42f + 2.0f;
@@ -5155,8 +5155,8 @@ static int splash_render(uint32_t t) {
     float lscale = (0.55f + 0.95f * li) + (1.0f - 1.5f) * glide; /* 0.55 -> 1.5 at the centre, settles to 1.0 */
     float ang = -1.5708f * (1.0f - li);
     float bloom = splash_ease(250.0f, 1100.0f, tf) * (1.0f - 0.65f * splash_ease(1100.0f, 2200.0f, tf));
-    splash_glow(lcx * SS, cy * SS, (90.0f - 30.0f * glide) * SS, 0.30f * bloom * out);
-    splash_logo(lcx * SS, cy * SS, lscale * (float)SPLASH_LOGO_D / (float)LOGO_BMW_32_PX, ang, (int)(255.0f * li * out));
+    splash_glow(lcx * SS, cy * SS, (130.0f - 40.0f * glide) * SS, 0.30f * bloom * out);
+    splash_logo(lcx * SS, cy * SS, lscale * (float)SPLASH_LOGO_D / (float)LOGO_BMW_48_PX, ang, (int)(255.0f * li * out));
 
     /* words slide in from either side of the roundel */
     float wp = splash_ease(1150.0f, 1900.0f, tf), wb = splash_ease(1250.0f, 2000.0f, tf);
@@ -5165,8 +5165,8 @@ static int splash_render(uint32_t t) {
         float sp = (tf - 2000.0f) / 800.0f;
         sweep = (lx - 40.0f + (total + 80.0f) * sp * sp * (3.0f - 2.0f * sp)) * SS;
     }
-    splash_text(FONT_SPLASH_PREFIX, lx - 18.0f * (1.0f - wp), cy, SPLASH_TEXT_PREFIX, COL_TXT_SECONDARY, (int)(255.0f * wp * out), 0.0f, sweep);
-    splash_text(FONT_SPLASH_BRAND, logo_cx + SPLASH_LOGO_D * 0.5f + SPLASH_GAP + 18.0f * (1.0f - wb), cy, SPLASH_TEXT_BRAND,
+    splash_text(FONT_SPLASH_PREFIX, lx - 28.0f * (1.0f - wp), cy, SPLASH_TEXT_PREFIX, COL_TXT_SECONDARY, (int)(255.0f * wp * out), 0.0f, sweep);
+    splash_text(FONT_SPLASH_BRAND, logo_cx + SPLASH_LOGO_D * 0.5f + SPLASH_GAP + 28.0f * (1.0f - wb), cy, SPLASH_TEXT_BRAND,
                 COL_TXT_PRIMARY, (int)(242.0f * wb * out), SPLASH_BRAND_TRACK, sweep);
 
     /* hairline draws out from the centre, brightest in the middle */
@@ -5178,9 +5178,9 @@ static int splash_render(uint32_t t) {
 
     /* credit fades up, its tracking closing in */
     float cp = splash_ease(2200.0f, 3100.0f, tf);
-    float ctr = 1.0f + 2.5f * (1.0f - cp);
+    float ctr = 1.5f + 3.5f * (1.0f - cp);
     float cw = text_wf_tracked(FONT_SPLASH_CREDIT, SPLASH_TEXT_CREDIT, ctr);
-    splash_text(FONT_SPLASH_CREDIT, (float)W * 0.5f - cw * 0.5f, (float)SPLASH_CREDIT_Y + 6.0f * (1.0f - cp) + style_cap[FONT_SPLASH_CREDIT] * 0.5f,
+    splash_text(FONT_SPLASH_CREDIT, (float)W * 0.5f - cw * 0.5f, (float)SPLASH_CREDIT_Y + 9.0f * (1.0f - cp) + style_cap[FONT_SPLASH_CREDIT] * 0.5f,
                 SPLASH_TEXT_CREDIT, COL_TXT_SECONDARY, (int)(230.0f * cp * out), ctr, -1.0f);
     return 1;
 }
