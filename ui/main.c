@@ -2732,15 +2732,8 @@ static void ico_bell(float cx, float cy, uint32_t col, uint8_t a);
 #define WG_Y0 48
 #define WG_Y1 504
 #define WG_GAP 16
-/* WG_SEARCH is baked like a card but pinned above the deck, not part of it */
-enum { WG_MEDIA, WG_SHORTCUTS, WG_NAV, WG_NOTIFS, WG_CONTACTS, WG_SUGGEST, WG_COUNT, WG_SEARCH = WG_COUNT, WG_NBAKE };
-#define SR_Y 52
-#define SR_H_OPEN 196
-#define SR_H_SHUT 48
-static int wg_h[WG_NBAKE] = {208, 176, 136, 176, 144, 176, SR_H_OPEN};
-static int sr_collapsed = 0, sr_page = 0;
-static int sr_bottom(void) { return SR_Y + wg_h[WG_SEARCH]; }
-static int deck_top(void) { return sr_bottom() + 4; }
+enum { WG_MEDIA, WG_SHORTCUTS, WG_NAV, WG_NOTIFS, WG_CONTACTS, WG_SUGGEST, WG_COUNT };
+static const int wg_h[WG_COUNT] = {208, 176, 136, 176, 144, 176};
 static float wg_scroll = 0.0f, wg_target = 0.0f, wg_vel = 0.0f, wg_svel = 0.0f;
 
 static int wg_dragging = 0;
@@ -2767,7 +2760,7 @@ static void wg_scroll_update(void) {
     float dt = wg_last_ms ? (float)(frame_ms - wg_last_ms) / 1000.0f : 0.016f;
     if (dt <= 0.0f || dt > 0.1f) dt = 0.016f;
     wg_last_ms = frame_ms;
-    int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= deck_top() && press_y0 < 508;
+    int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= 44 && press_y0 < 508;
     float mx = wg_max();
     if (touch_down && prev_touch_down && in_col && press_moved && abs(touch_y - press_y0) >= abs(touch_x - press_x0)) {
         float dy = (float)(touch_y - prev_touch_y);
@@ -2980,167 +2973,8 @@ static void wg_suggest(int y) {
     if (wg_tap(tile_cx[2] - 48, y + 40, 96, 104)) current_view = VIEW_VEHICLE;
 }
 
-/* ---- Search card: place categories pinned above the deck. Taps send "search <query>" to the
- * phone's live map like the on-screen keyboard does. ---- */
-#define SR_CATS 6
-static const char *sr_query[2][SR_CATS] = {
-    {"gas station", "parking", "rest area", "restaurants", "fast food", "coffee"},
-    {"EV charging station", "hospital", "ATM", "hotel", "pharmacy", "shopping mall"},
-};
-
-static void ico_poi_cat(int kind, float cx, float cy, uint32_t col, uint8_t a) {
-    const float t = ICO_STROKE;
-    switch (kind) {
-    case 0: { /* fuel pump */
-        static const float hose[][2] = {{3, -5}, {7, -2}, {7, 5}, {5, 7}};
-        stroke_rounded(cx - 9, cy - 9, 12, 18, 2.0f, t, col, a);
-        fill_rounded_pill((int)(cx - 6), (int)(cy - 6), 6, 5, 1, col, a);
-        ico_polyline(cx, cy, hose, 4, 1.8f, col, a);
-        break;
-    }
-    case 1: /* parking */
-        stroke_rounded(cx - 10, cy - 10, 20, 20, 5.0f, t, col, a);
-        draw_text_b_centered((int)cx, text_top_for_cy((int)cy, 15.0f), "P", col, 15.0f);
-        break;
-    case 2: /* picnic table */
-        draw_line_f(cx - 10, cy - 5, cx + 10, cy - 5, 2.6f, col, a);
-        draw_line_f(cx - 4, cy - 5, cx - 8, cy + 9, t, col, a);
-        draw_line_f(cx + 4, cy - 5, cx + 8, cy + 9, t, col, a);
-        draw_line_f(cx - 11, cy + 3, cx + 11, cy + 3, t, col, a);
-        break;
-    case 3: /* fork and knife */
-        for (int k = 0; k < 3; k++) draw_line_f(cx - 9 + k * 3.0f, cy - 10, cx - 9 + k * 3.0f, cy - 4, 1.6f, col, a);
-        draw_line_f(cx - 9, cy - 3.5f, cx - 3, cy - 3.5f, t, col, a);
-        draw_line_f(cx - 6, cy - 3.5f, cx - 6, cy + 10, t, col, a);
-        fill_tri_aa(cx + 4, cy - 10, cx + 9, cy - 3, cx + 4, cy + 1, col, a);
-        draw_line_f(cx + 5, cy - 10, cx + 5, cy + 10, t, col, a);
-        break;
-    case 4: /* burger */
-        fill_rounded_pill((int)(cx - 10), (int)(cy - 10), 20, 8, 4, col, a);
-        draw_line_f(cx - 10, cy + 1, cx + 10, cy + 1, 2.6f, col, a);
-        fill_rounded_pill((int)(cx - 10), (int)(cy + 5), 20, 5, 2, col, a);
-        break;
-    case 5: /* coffee cup */
-        stroke_rounded(cx - 9, cy - 3, 13, 11, 3.0f, t, col, a);
-        draw_ring_arc(cx + 5, cy + 2, 3.2f, 1.8f, -90, 180, col, a);
-        draw_line_f(cx - 5, cy - 10, cx - 5, cy - 6, 1.6f, col, a);
-        draw_line_f(cx - 1, cy - 10, cx - 1, cy - 6, 1.6f, col, a);
-        draw_line_f(cx - 11, cy + 11, cx + 8, cy + 11, t, col, a);
-        break;
-    case 6: /* EV charging bolt */
-        fill_tri_aa(cx + 3, cy - 11, cx - 7, cy + 2, cx + 1, cy + 2, col, a);
-        fill_tri_aa(cx - 3, cy + 11, cx + 7, cy - 2, cx - 1, cy - 2, col, a);
-        break;
-    case 7: /* hospital */
-        stroke_rounded(cx - 10, cy - 10, 20, 20, 5.0f, t, col, a);
-        draw_line_f(cx, cy - 5.5f, cx, cy + 5.5f, 3.0f, col, a);
-        draw_line_f(cx - 5.5f, cy, cx + 5.5f, cy, 3.0f, col, a);
-        break;
-    case 8: /* ATM: banknote */
-        stroke_rounded(cx - 11, cy - 7, 22, 14, 3.0f, t, col, a);
-        draw_ring_arc(cx, cy, 3.5f, 1.8f, 0, 360, col, a);
-        break;
-    case 9: /* hotel bed */
-        draw_line_f(cx - 10, cy - 8, cx - 10, cy + 9, t, col, a);
-        fill_rounded_pill((int)(cx - 10), (int)(cy + 1), 21, 4, 1, col, a);
-        fill_rounded_pill((int)(cx - 7), (int)(cy - 4), 6, 4, 2, col, a);
-        draw_line_f(cx + 10, cy + 1, cx + 10, cy + 9, t, col, a);
-        break;
-    case 10: /* pharmacy capsule */
-        draw_line_f(cx - 6, cy + 6, cx, cy, 8.0f, col, a);
-        draw_line_f(cx, cy, cx + 6, cy - 6, 8.0f, col, (uint8_t)(a * 2 / 5));
-        break;
-    default: /* shopping bag */
-        stroke_rounded(cx - 8, cy - 4, 16, 14, 2.5f, t, col, a);
-        draw_ring_arc(cx, cy - 4, 4.5f, 1.8f, 180, 180, col, a);
-        break;
-    }
-}
-
-static void ico_map_pin(float cx, float cy) {
-    draw_circle_f(cx, cy - 3, 7.0f, COL_BMW_ICE, 255);
-    fill_tri_aa(cx - 6.2f, cy - 0.5f, cx + 6.2f, cy - 0.5f, cx, cy + 10, COL_BMW_ICE, 255);
-    draw_circle_f(cx, cy - 3, 2.8f, COL_GLASS_BOT, 255);
-}
-
-static void ico_flag(float cx, float cy, uint32_t col, uint8_t a) {
-    draw_line_f(cx - 7, cy - 9, cx - 7, cy + 10, 2.0f, col, a);
-    for (int r = 0; r < 3; r++)
-        for (int c = 0; c < 3; c++)
-            fill_rect_alpha((int)(cx - 6) + c * 4, (int)(cy - 9) + r * 4, 4, 4, col, ((r + c) & 1) ? (uint8_t)(a / 4) : a);
-}
-
-static void ico_chevron(float cx, float cy, int up, uint32_t col, uint8_t a) {
-    float d = up ? -1.0f : 1.0f;
-    draw_line_f(cx - 7, cy - 3.5f * d, cx, cy + 3.5f * d, 2.2f, col, a);
-    draw_line_f(cx, cy + 3.5f * d, cx + 7, cy - 3.5f * d, 2.2f, col, a);
-    draw_circle_f(cx, cy + 3.5f * d, 1.1f, col, a);
-}
-
-static int sr_ready(void) { return mirror_live() && mirror_landscape(); }
-
-static void sr_not_ready(void) {
-    snprintf(toast_app, sizeof(toast_app), "Maps");
-    snprintf(toast_title, sizeof(toast_title), "Live map not connected");
-    snprintf(toast_text, sizeof(toast_text), "Start the ApacheOS map in RTR Dash to search places");
-    toast_start = frame_ms;
-    toast_until = frame_ms + 3500;
-}
-
-static void sr_set_collapsed(int c);
-
-static float sr_off(int dy) { return CARD_SKEW * (float)dy; }
-static float sr_col_x(int c, int dy) {
-    float wb = WG_W - CARD_SKEW * wg_h[WG_SEARCH], cw = (wb - 32.0f) / 3.0f;
-    return WG_X + 16.0f + cw * ((float)c + 0.5f) + sr_off(dy);
-}
-
-static void wg_search(int y) {
-    float wb = WG_W - CARD_SKEW * wg_h[WG_SEARCH];
-    ico_map_pin(110, y + 24);
-    wg_header(y, "Search");
-    float chx = WG_X + wb - 30.0f + sr_off(24);
-    ico_chevron(chx, y + 24, !sr_collapsed, COL_WHITE, 235);
-    if (wg_tap((int)chx - 28, y, 56, 48)) { sr_set_collapsed(!sr_collapsed); return; }
-    if (wg_tap(WG_X, y, (int)(chx - 28) - WG_X, 48)) {
-        if (sr_ready()) map_search_open_ui();
-        else sr_not_ready();
-    }
-    if (sr_collapsed) return;
-
-    /* 3 x 2 category grid, hairline dividers between columns, a faint underline below the top row */
-    float cw = (wb - 32.0f) / 3.0f;
-    for (int k = 0; k < SR_CATS; k++) {
-        int r = k / 3, c = k % 3, dy = 70 + r * 48;
-        float cx = sr_col_x(c, dy), cy = (float)(y + dy);
-        ico_poi_cat(sr_page * SR_CATS + k, cx, cy, COL_WHITE, 240);
-        if (c) draw_line_f(cx - cw * 0.5f + sr_off(-14), cy - 14, cx - cw * 0.5f + sr_off(14), cy + 14, 1.0f, COL_GLASS_ICE, 60);
-        if (r == 0) draw_line_f(cx - 18 + sr_off(24), cy + 24, cx + 18 + sr_off(24), cy + 24, 1.4f, COL_BMW_ICE, 90);
-        if (wg_tap((int)(cx - cw * 0.5f), (int)cy - 24, (int)cw, 48)) {
-            if (sr_ready()) map_search_submit(sr_query[sr_page][k]);
-            else sr_not_ready();
-        }
-    }
-    /* page dots */
-    float dx = WG_X + wb * 0.5f + sr_off(146);
-    for (int p = 0; p < 2; p++) draw_circle_f(dx - 6 + p * 12, y + 147, 2.6f, COL_WHITE, p == sr_page ? 240 : 80);
-    if (wg_tap((int)dx - 40, y + 132, 80, 28)) sr_page ^= 1;
-
-    /* My destinations: opens the search sheet, which lists recent places */
-    int fy = y + 158, fh = 32, fx = WG_X + 14 + (int)lroundf(sr_off(158));
-    wg_pill(fx, fy, (int)wb - 28, fh);
-    float mx = fx + sr_off(16);
-    ico_flag(mx + 26, fy + 16, COL_WHITE, 235);
-    draw_text_sz((int)(mx + 48), text_top_for_cy(fy + 16, 15.0f), "My destinations", COL_WHITE, 15.0f);
-    if (wg_tap(fx, fy, (int)wb - 28, fh)) {
-        if (sr_ready()) map_search_open_ui();
-        else sr_not_ready();
-    }
-}
-
 static void wg_content(int i, int y) {
-    if (i == WG_SEARCH) wg_search(y);
-    else if (i == WG_MEDIA) wg_media(y);
+    if (i == WG_MEDIA) wg_media(y);
     else if (i == WG_SHORTCUTS) wg_shortcuts(y);
     else if (i == WG_NAV) wg_nav(y);
     else if (i == WG_NOTIFS) wg_notifs(y);
@@ -3155,12 +2989,12 @@ static void wg_content(int i, int y) {
 #define WG_BAND_TOP 8
 #define WG_BAND_EXTRA 24
 #define WG_MAXBH (208 + WG_BAND_EXTRA)
-static uint32_t wg_bg[WG_NBAKE][WG_BW * SS * WG_MAXBH * SS];
-static uint32_t wg_band[WG_NBAKE][WG_BW * SS * WG_MAXBH * SS];
+static uint32_t wg_bg[WG_COUNT][WG_BW * SS * WG_MAXBH * SS];
+static uint32_t wg_band[WG_COUNT][WG_BW * SS * WG_MAXBH * SS];
 static uint32_t wg_tmp_b[WG_BW * SS * WG_MAXBH * SS], wg_tmp_w[WG_BW * SS * WG_MAXBH * SS];
-static uint32_t wg_sig_done[WG_NBAKE];
-static uint8_t wg_bg_done[WG_NBAKE];
-static uint8_t wg_mask[WG_NBAKE][WG_BW * SS * WG_MAXBH * SS]; /* slab body coverage: where the frost shows */
+static uint32_t wg_sig_done[WG_COUNT];
+static uint8_t wg_bg_done[WG_COUNT];
+static uint8_t wg_mask[WG_COUNT][WG_BW * SS * WG_MAXBH * SS]; /* slab body coverage: where the frost shows */
 static uint32_t wg_frost[PW * PH];
 static uint32_t wg_frost_key = 0;
 static uint64_t wg_frost_ms = 0;
@@ -3227,13 +3061,6 @@ static void wg_bake(int i) {
     for (int k = 0; k < n; k++) wg_band[i][k] = premul_over(wg_band[i][k], wg_bg[i][k]);
 }
 
-static void sr_set_collapsed(int c) {
-    sr_collapsed = c;
-    wg_h[WG_SEARCH] = c ? SR_H_SHUT : SR_H_OPEN;
-    wg_bg_done[WG_SEARCH] = 0;
-    wg_sig_done[WG_SEARCH] = 0;
-}
-
 static uint32_t fnv(uint32_t h, const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *)p;
     for (size_t k = 0; k < n; k++) h = (h ^ b[k]) * 16777619u;
@@ -3245,9 +3072,7 @@ static uint32_t wg_sig(int i) {
     uint32_t h = 2166136261u;
     int up = link_up();
     h = fnv(h, &up, sizeof(up));
-    if (i == WG_SEARCH) {
-        h = fnv(h, &sr_page, sizeof(sr_page)); h = fnv(h, &sr_collapsed, sizeof(sr_collapsed));
-    } else if (i == WG_MEDIA) {
+    if (i == WG_MEDIA) {
         h = fnv_s(h, media_title); h = fnv_s(h, media_artist); h = fnv_s(h, media_app);
         h = fnv(h, &media_playing, sizeof(media_playing));
     } else if (i == WG_NAV) {
@@ -3292,8 +3117,8 @@ static float wg_deck_pos(void) {
     return (float)(WG_COUNT - 1) + (wg_scroll - top) / (float)(wg_h[WG_COUNT - 1] + WG_GAP);
 }
 
-static void wg_blit_card(int i, float top, float sc, int dim, int fade, float clip_top, float clip_bot) {
-    int cy0 = (int)(clip_top * SS), cy1 = (int)(clip_bot * SS), bw = WG_BW * SS;
+static void wg_blit_card(int i, float top, float sc, int dim, int fade, float clip_bot) {
+    int cy0 = (WG_Y0 - 6) * SS, cy1 = (int)(clip_bot * SS), bw = WG_BW * SS;
     if (cy1 > WG_Y1 * SS) cy1 = WG_Y1 * SS;
     int bh = (wg_h[i] + WG_BAND_EXTRA) * SS;
     float bcy = ((float)WG_BAND_TOP + wg_h[i] * 0.5f) * SS, bcx = (WG_X + WG_W * 0.5f) * SS;
@@ -3351,7 +3176,6 @@ static void wg_blit_card(int i, float top, float sc, int dim, int fade, float cl
 
 static void wg_compose(void) {
     wg_frost_update();
-    wg_blit_card(WG_SEARCH, (float)SR_Y, 1.0f, 256, 256, (float)(WG_Y0 - 6), (float)WG_Y1);
     float p = wg_deck_pos();
     int f0 = (int)floorf(p);
     if (f0 < 0) f0 = 0;
@@ -3368,7 +3192,7 @@ static void wg_compose(void) {
             /* front / leaving: slides straight up, solid until it fades over the last 30% */
             float top = (float)(DECK_BOTTOM - wg_h[i]) + rel * (float)(wg_h[i] + 40);
             int fade = rel > -0.7f ? 256 : (int)((1.0f + rel) / 0.3f * 256.0f);
-            wg_blit_card(i, top, 1.0f, 256, fade < 0 ? 0 : fade, (float)deck_top(), (float)WG_Y1);
+            wg_blit_card(i, top, 1.0f, 256, fade < 0 ? 0 : fade, (float)WG_Y1);
         } else {
             float d = rel;
             float sc = 1.0f - 0.06f * d;
@@ -3376,18 +3200,17 @@ static void wg_compose(void) {
             float top = (float)DECK_BOTTOM - hf - DECK_PEEK * d;
             int dim = 256 - (int)(d * 72.0f);
             int fade = d > 2.0f ? (int)((2.6f - d) / 0.6f * 256.0f) : 256;
-            wg_blit_card(i, top, sc, dim, fade, (float)deck_top(), (float)DECK_BOTTOM);
+            wg_blit_card(i, top, sc, dim, fade, (float)DECK_BOTTOM);
         }
     }
 }
 
 static void wg_rail(void) {
     float view = (float)(WG_Y1 - WG_Y0), total = (float)wg_total();
-    int ry = deck_top() + 8, rh = 488 - ry;
-    float th = rh * view / total, f = wg_max() > 0.0f ? wg_scroll / wg_max() : 0.0f;
+    float th = 428.0f * view / total, f = wg_max() > 0.0f ? wg_scroll / wg_max() : 0.0f;
     if (f < 0.0f) f = 0.0f; else if (f > 1.0f) f = 1.0f;
-    fill_rounded_pill(68, ry, 3, rh, 1, COL_WHITE, 26);
-    fill_rounded_pill(67, ry + (int)((rh - th) * f), 5, (int)th, 2, COL_BMW_GLOW, 220);
+    fill_rounded_pill(68, 60, 3, 428, 1, COL_WHITE, 26);
+    fill_rounded_pill(67, 60 + (int)((428.0f - th) * f), 5, (int)th, 2, COL_BMW_GLOW, 220);
 }
 
 static void render_widgets(void) {
@@ -3401,14 +3224,8 @@ static void render_widgets(void) {
         float p = wg_deck_pos();
         int f = (int)lroundf(p);
         if (fabsf(p - (float)f) < 0.02f && f >= 0 && f < WG_COUNT) wg_content(f, DECK_BOTTOM - wg_h[f]);
-        wg_search(SR_Y);
         clip_y0 = c0; clip_y1 = c1;
     }
-    /* sideways swipe across the search grid flips its category page */
-    if (touch_up_event && !touch_down && press_moved && !sr_collapsed && press_x0 >= WG_X && press_x0 <= WG_X + WG_W &&
-        press_y0 >= SR_Y + 44 && press_y0 < SR_Y + 150 && abs(touch_x - press_x0) > 48 &&
-        abs(touch_x - press_x0) > abs(touch_y - press_y0))
-        sr_page = touch_x < press_x0 ? 1 : 0;
     wg_rail();
 }
 
@@ -4872,7 +4689,7 @@ int main(void) {
 
         /* Widget swipe fast path: a press in the stack (or its snap animation) redraws only the column */
         {
-            int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= deck_top() && press_y0 < 508;
+            int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= 44 && press_y0 < 508;
             int col_active = (touch_down && in_col) || (!touch_down && wg_animating());
             if (wg_fast_ok && !force_full && col_active && !touch_released && current_view == VIEW_HOME && !map_full && !map_search_open &&
                 !aa_live && !aa_fullscreen && !ringing
