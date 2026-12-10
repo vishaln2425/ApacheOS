@@ -621,7 +621,11 @@ static void mirror_publish(AVFrame *f, struct SwsContext **sws, int *sws_key) {
     __sync_fetch_and_add(&g_mir->seq, 1);
 }
 
-static void mirror_serve(int cfd) {
+/* The sender repeats the last frame every ~66 ms, so seconds of silence means the link is dead
+ * (Wi-Fi dropped mid-ride and no FIN/RST ever arrives). */
+#define MIRROR_IDLE_MS 4000
+
+static void mirror_serve(int cfd, int lfd) {
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     /* Two frame threads: one frame of decode latency instead of three */
@@ -640,8 +644,14 @@ static void mirror_serve(int cfd) {
     time_t t0 = time(NULL), tstart = t0;
 
     while (g_run) {
+        struct pollfd pf[2] = { { .fd = cfd, .events = POLLIN }, { .fd = lfd, .events = POLLIN } };
+        int pr = poll(pf, 2, MIRROR_IDLE_MS);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) { printf("mirror: no data for %d ms, dropping link\n", MIRROR_IDLE_MS); break; }
+        if (pf[1].revents & POLLIN) { printf("mirror: phone reconnected, dropping old link\n"); break; }
+        if (!(pf[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
         ssize_t n = read(cfd, in, 65536);
-        if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+        if (n <= 0) { if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue; break; }
         memset(in + n, 0, AV_INPUT_BUFFER_PADDING_SIZE);
         uint8_t *p = in;
         int rem = (int)n;
@@ -692,7 +702,7 @@ static int run_mirror(int port) {
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = INADDR_ANY };
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(lfd, 1) < 0) { perror("mirror listen"); return 1; }
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(lfd, 4) < 0) { perror("mirror listen"); return 1; }
     printf("mirror: listening on :%d (shm %s)\n", port, MIRROR_SHM_PATH);
     fflush(stdout);
     while (g_run) {
@@ -701,10 +711,15 @@ static int run_mirror(int port) {
         int cfd = accept(lfd, (struct sockaddr *)&peer, &pl);
         if (cfd < 0) { if (errno == EINTR) continue; break; }
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        int ka_idle = 3, ka_intvl = 1, ka_cnt = 3;
+        setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &ka_idle, sizeof(ka_idle));
+        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &ka_intvl, sizeof(ka_intvl));
+        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof(ka_cnt));
         g_mir->peer_ip = peer.sin_addr.s_addr;
         printf("mirror: phone connected from %s\n", inet_ntoa(peer.sin_addr));
         fflush(stdout);
-        mirror_serve(cfd);
+        mirror_serve(cfd, lfd);
         g_mir->peer_ip = 0;
         printf("mirror: phone disconnected\n");
         fflush(stdout);

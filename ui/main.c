@@ -1515,7 +1515,60 @@ static void draw_poi(float x, float y, int kind) {
     }
 }
 
+/* Optional picture map (tools/make_map_image.py): "AMAP", u32 w, u32 h, then w*h RGB bytes. It is
+ * cover-scaled (bilinear) into the world buffer and replaces the vector map when present. */
+static int load_map_image(void) {
+    const char *paths[] = { getenv("APACHEOS_MAP"), "/usr/share/apacheos/map.amap",
+                            "rootfs/usr/share/apacheos/map.amap", "../rootfs/usr/share/apacheos/map.amap" };
+    FILE *f = NULL;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !f; i++)
+        if (paths[i]) f = fopen(paths[i], "rb");
+    if (!f) return 0;
+    uint8_t hdr[12];
+    uint32_t iw = 0, ih = 0;
+    uint8_t *px = NULL;
+    int ok = 0;
+    if (fread(hdr, 1, 12, f) == 12 && memcmp(hdr, "AMAP", 4) == 0) {
+        iw = hdr[4] | hdr[5] << 8 | hdr[6] << 16 | (uint32_t)hdr[7] << 24;
+        ih = hdr[8] | hdr[9] << 8 | hdr[10] << 16 | (uint32_t)hdr[11] << 24;
+        if (iw >= 2 && ih >= 2 && iw <= 8192 && ih <= 8192) {
+            size_t n = (size_t)iw * ih * 3;
+            px = malloc(n);
+            ok = px && fread(px, 1, n, f) == n;
+        }
+    }
+    fclose(f);
+    if (!ok) { free(px); return 0; }
+    float sc = fmaxf((float)WMW / iw, (float)WMH / ih);
+    float ox = ((float)iw - WMW / sc) * 0.5f, oy = ((float)ih - WMH / sc) * 0.5f;
+    for (int y = 0; y < WMH; y++) {
+        float fy = oy + (y + 0.5f) / sc - 0.5f;
+        if (fy < 0.0f) fy = 0.0f;
+        if (fy > ih - 1.001f) fy = ih - 1.001f;
+        int y0 = (int)fy;
+        float ty = fy - y0;
+        const uint8_t *r0 = px + (size_t)y0 * iw * 3, *r1 = r0 + (size_t)iw * 3;
+        for (int x = 0; x < WMW; x++) {
+            float fx = ox + (x + 0.5f) / sc - 0.5f;
+            if (fx < 0.0f) fx = 0.0f;
+            if (fx > iw - 1.001f) fx = iw - 1.001f;
+            int x0 = (int)fx;
+            float tx = fx - x0;
+            const uint8_t *a = r0 + x0 * 3, *b = r1 + x0 * 3;
+            uint32_t c = 0xFF000000u;
+            for (int k = 0; k < 3; k++) {
+                float top = a[k] + (a[k + 3] - a[k]) * tx, bot = b[k] + (b[k + 3] - b[k]) * tx;
+                c |= (uint32_t)(top + (bot - top) * ty + 0.5f) << (16 - 8 * k);
+            }
+            world_map[y * WMW + x] = c;
+        }
+    }
+    free(px);
+    return 1;
+}
+
 static void bake_world_map(void) {
+    if (load_map_image()) return;
     init_coast_tables();
     const float inv = 1.0f / SS;
     for (int y = 0; y < WMH; y++) {
@@ -1622,10 +1675,11 @@ static void init_vignette(void) {
 
 static int mirror_live(void) {
     if (!mir_shm || mir_shm->magic != MIRROR_MAGIC || !mir_shm->active) return 0;
-    /* active is set on the first decoded frame and cleared on disconnect. A parked bike's map is
-     * static and the encoder emits frames only on change, so no recency timeout. */
+    /* active is set on the first decoded frame and cleared on disconnect. The sender repeats the
+     * last frame every ~66 ms even on a static map, so a frozen seq means a dead receiver: fall
+     * back to the "not connected" map rather than show a stale picture forever. */
     if (mir_shm->seq != mir_last_seq) { mir_last_seq = mir_shm->seq; mir_last_ms = frame_ms; }
-    return 1;
+    return frame_ms - mir_last_ms < 8000;
 }
 
 static inline uint32_t yuv_px(int y, int u, int v) {

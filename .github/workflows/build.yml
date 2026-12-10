@@ -105,7 +105,7 @@ jobs:
         run: |
           cp /etc/resolv.conf build/rootfs/etc/resolv.conf
           mkdir -p build/rootfs/src
-          cp tools/aa_receiver.c tools/aa_shm.h tools/aa_cert.h build/rootfs/src/
+          cp tools/aa_receiver.c tools/aa_shm.h tools/aa_cert.h tools/mirror_shm.h build/rootfs/src/
           sudo chroot build/rootfs /bin/sh -c "
             apk update &&
             apk add --no-cache hostapd iw busybox-extras &&
@@ -154,6 +154,10 @@ jobs:
           cp build/apacheos-ui-bionic build/rootfs/usr/bin/apacheos-ui-bionic
           cp tools/gpu/gpu-env build/rootfs/usr/bin/gpu-env
           chmod +x build/rootfs/usr/bin/gpu-probe build/rootfs/usr/bin/gpu-env build/rootfs/usr/bin/apacheos-ui-bionic
+          if [ -f rootfs/usr/share/apacheos/map.amap ]; then
+            mkdir -p build/rootfs/usr/share/apacheos
+            cp rootfs/usr/share/apacheos/map.amap build/rootfs/usr/share/apacheos/map.amap
+          fi
           echo "apacheos-rtr" > build/rootfs/etc/hostname
           cd build/rootfs
           find . | cpio -H newc -o | xz --check=crc32 -9e > ../initramfs.cpio.xz
