@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert a picture into the Home map background (map.jpg) read by apacheos-ui.
 
-Usage: tools/make_map_image.py <image> [out.jpg] [--size=WxH] [--quality=N]
+Usage: tools/make_map_image.py <image> [out.jpg] [--size=WxH] [--quality=N] [--align=left|center|right]
 
 macOS only (uses `sips`). The image is cover-cropped to the size (default 1600x1100, the
 map world at 1x; pass --size=3200x2200 for a sharp Mac preview, the device downsamples it)
@@ -41,7 +41,12 @@ def main():
         work = os.path.join(tmp, "map.png")
         subprocess.check_call(["sips", "-s", "format", "png", "-z", str(rh), str(rw), src, "--out", work],
                               stdout=subprocess.DEVNULL)
-        subprocess.check_call(["sips", "-c", str(th), str(tw), work], stdout=subprocess.DEVNULL)
+        crop = ["sips", "-c", str(th), str(tw)]
+        align = opt("align", "center")
+        if align != "center":
+            ox = 0 if align == "left" else rw - tw
+            crop += ["--cropOffset", str((rh - th) // 2), str(ox)]
+        subprocess.check_call(crop + [work], stdout=subprocess.DEVNULL)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         subprocess.check_call(["sips", "-s", "format", "jpeg", "-s", "formatOptions", quality, work, "--out", out],
                               stdout=subprocess.DEVNULL)

@@ -1,7 +1,10 @@
 /*
- * Procedural studio car rendered on the GPU (PowerVR GE8100 on the tablet via the stock
- * vendor EGL/GLES driver; OpenGL through CGL in the macOS preview). The image is rendered
- * offscreen with 4x MSAA, resolved, and read back so the software UI can composite it.
+ * The Home vehicle stage. By default it shows the Apache as a pre-rendered turntable
+ * (rootfs/usr/share/apacheos/bike.frames, see the sprite section at the end), which needs no GPU.
+ * APACHEOS_VEHICLE=car or =procbike selects the procedural car or bike instead, rendered on the GPU
+ * (PowerVR GE8100 on the tablet via the stock vendor EGL/GLES driver; OpenGL through CGL in the
+ * macOS preview): offscreen with 4x MSAA, resolved, and read back so the software UI can
+ * composite it. The procedural bike is also the fallback when the frames file is missing.
  */
 #include "car3d.h"
 
@@ -143,7 +146,7 @@ static void push_index(int i)
     indices[nindices++] = (unsigned short)i;
 }
 
-static int fb_w, fb_h, ready, failed;
+static int fb_w, fb_h, ready, failed, is_bike;
 static GLuint prog, vbo, fbo_ms, fbo_res, rb_col_ms, rb_dep_ms, rb_col_res;
 static GLint u_mvp, u_model, u_eye, u_paint;
 static unsigned char *readback;
@@ -451,6 +454,8 @@ static void build_floor(void)
     quad(c[0], c[1], c[2], c[3], M_FLOOR);
 }
 
+#include "bike3d_geom.h"
+
 /* ---------------------------------------------------------------- shaders */
 
 static const char *vs_src =
@@ -494,6 +499,18 @@ static const char *fs_src =
     "    w = max(w, 1.0 - smoothstep(0.02, 0.42, length((q - vec2(-1.45, -0.78)) * s)));\n"
     "    a = max(a, 0.92 * w);\n"
     "    a *= 1.0 - smoothstep(3.0, 4.6, length(q));\n"
+    "    gl_FragColor = vec4(0.0, 0.0, 0.0, a);\n"
+    "    return;\n"
+    "  }\n"
+    "  if (m == 15) {\n"
+    "    vec2 q = p.xz;\n"
+    "    float d = length(vec2(max(abs(q.x) - 0.78, 0.0), q.y)) - 0.07;\n"
+    "    float a = 0.78 * (1.0 - smoothstep(-0.06, 0.42, d));\n"
+    "    float w = 1.0 - smoothstep(0.0, 0.11, length((q - vec2(0.6785, 0.0)) * vec2(0.9, 1.6)));\n"
+    "    w = max(w, 1.0 - smoothstep(0.0, 0.13, length((q - vec2(-0.6785, 0.0)) * vec2(0.9, 1.4))));\n"
+    "    w = max(w, 0.7 * (1.0 - smoothstep(0.0, 0.16, length((q - vec2(0.02, 0.0)) * vec2(0.8, 1.2)))));\n"
+    "    a = max(a, 0.95 * w);\n"
+    "    a *= 1.0 - smoothstep(1.4, 2.4, length(q));\n"
     "    gl_FragColor = vec4(0.0, 0.0, 0.0, a);\n"
     "    return;\n"
     "  }\n"
@@ -544,6 +561,36 @@ static const char *fs_src =
     "    col = vec3(0.012) * (amb + dif) + (0.04 + 0.96 * fr) * er * 0.65;\n"
     "  } else if (m == 2) {\n"
     "    col = vec3(0.028) * (amb * 2.0 + dif) + 0.025 * er;\n"
+    "  } else if (m == 7) {\n"
+    "    col = vec3(0.020, 0.020, 0.022) * (amb + 0.8 * dif) + (0.03 + 0.30 * fr) * er * 0.30\n"
+    "        + vec3(0.06) * pow(max(dot(r, L), 0.0), 24.0);\n"
+    "  } else if (m == 8) {\n"
+    "    vec3 b = vec3(0.56, 0.57, 0.59);\n"
+    "    col = b * 0.22 * (amb + dif) + er * b * 0.62 + vec3(0.5) * pow(max(dot(r, L), 0.0), 60.0);\n"
+    "  } else if (m == 9) {\n"
+    "    col = er * vec3(0.86, 0.88, 0.92) + 0.015 * dif;\n"
+    "  } else if (m == 10) {\n"
+    "    float rr = length(vUV);\n"
+    "    float ang = atan(vUV.y, vUV.x);\n"
+    "    float cell = (fract(ang * 3.8197 + 0.5 * step(0.74, rr)) - 0.5) * 6.2832 * rr / 24.0;\n"
+    "    float ring = min(abs(rr - 0.66), abs(rr - 0.82));\n"
+    "    float hole = 1.0 - smoothstep(0.028, 0.036, length(vec2(cell, ring)));\n"
+    "    vec3 st = vec3(0.34, 0.34, 0.35) * (amb + 0.6 * dif) + er * 0.42;\n"
+    "    if (rr < 0.58) st = vec3(0.03) * (amb + dif) + er * 0.12;\n"
+    "    col = mix(st, vec3(0.004), hole);\n"
+    "  } else if (m == 11) {\n"
+    "    col = vec3(0.02) + er * 0.3; emis = vec3(3.0, 3.15, 3.4);\n"
+    "  } else if (m == 12) {\n"
+    "    col = vec3(0.02) + er * 0.2; emis = vec3(4.0, 0.12, 0.07);\n"
+    "  } else if (m == 13) {\n"
+    "    col = vec3(0.40, 0.17, 0.015) * (amb + dif) + (0.04 + 0.9 * fr) * er * 0.7;\n"
+    "  } else if (m == 14) {\n"
+    "    col = vec3(0.028, 0.028, 0.030) * (amb + 0.8 * dif) + (0.02 + 0.2 * fr) * er * 0.4\n"
+    "        + vec3(0.05) * pow(max(dot(r, L), 0.0), 12.0);\n"
+    "  } else if (m == 17) {\n"
+    "    col = vec3(0.004) + (0.04 + 0.9 * fr) * er * 0.6; emis = vec3(0.02, 0.06, 0.11);\n"
+    "  } else if (m == 18) {\n"
+    "    col = vec3(0.09, 0.085, 0.08) * (amb + dif) + er * vec3(0.30, 0.28, 0.26);\n"
     "  } else {\n"
     "    float rr = length(vUV);\n"
     "    float ang = atan(vUV.y, vUV.x);\n"
@@ -656,7 +703,7 @@ static GLuint compile(GLenum type, const char *src)
     return s;
 }
 
-int car3d_init(int w, int h)
+static int gpu3d_init(int w, int h)
 {
     if (ready) return 0;
     if (failed) return -1;
@@ -686,21 +733,31 @@ int car3d_init(int w, int h)
     u_eye = gl.GetUniformLocation(prog, "uEye");
     u_paint = gl.GetUniformLocation(prog, "uPaint");
 
+    const char *veh = getenv("APACHEOS_VEHICLE");
+    is_bike = !(veh && strcmp(veh, "car") == 0);
     nverts = 0;
-    build_floor();
-    floor_verts = nverts;
-    build_body();
-    body_end = nverts;
-    build_wheel(WHEEL_X_F, 1.0f);
-    build_wheel(WHEEL_X_F, -1.0f);
-    build_wheel(WHEEL_X_R, 1.0f);
-    build_wheel(WHEEL_X_R, -1.0f);
+    nindices = 0;
+    if (is_bike) {
+        build_bike_floor();
+        floor_verts = nverts;
+        body_end = nverts;
+        build_bike();
+    } else {
+        build_floor();
+        floor_verts = nverts;
+        build_body();
+        body_end = nverts;
+        build_wheel(WHEEL_X_F, 1.0f);
+        build_wheel(WHEEL_X_F, -1.0f);
+        build_wheel(WHEEL_X_R, 1.0f);
+        build_wheel(WHEEL_X_R, -1.0f);
+    }
     gl.GenBuffers(1, &vbo);
     gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
     gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)nverts * (GLsizeiptr)sizeof(Vtx), verts, GL_STATIC_DRAW);
     gl.GenBuffers(1, &ibo);
     gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-    gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)nindices * (GLsizeiptr)sizeof *indices, indices, GL_STATIC_DRAW);
+    if (nindices) gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)nindices * (GLsizeiptr)sizeof *indices, indices, GL_STATIC_DRAW);
     free(verts);
     free(indices);
     verts = NULL;
@@ -802,7 +859,7 @@ static int read_async(void)
     return mapped != NULL;
 }
 
-const uint32_t *car3d_render(float yaw_deg, float pitch_deg, int async)
+static const uint32_t *gpu3d_render(float yaw_deg, float pitch_deg, int async)
 {
     if (!ready) return NULL;
     make_current();
@@ -811,7 +868,7 @@ const uint32_t *car3d_render(float yaw_deg, float pitch_deg, int async)
     float cy = cosf(yaw), sy = sinf(yaw);
     float model[16] = {cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1};
 
-    const float dist = 8.3f, tgt_y = 0.60f;
+    const float dist = is_bike ? 4.1f : 8.3f, tgt_y = is_bike ? 0.56f : 0.60f;
     float eye[3] = {0, tgt_y + dist * sinf(pitch), dist * cosf(pitch)};
     float f[3] = {0 - eye[0], tgt_y - eye[1], 0 - eye[2]};
     norm3(f);
@@ -824,7 +881,7 @@ const uint32_t *car3d_render(float yaw_deg, float pitch_deg, int async)
                       -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]),
                       (f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2]), 1};
     float aspect = (float)fb_w / fb_h, fov = 26.0f * 3.14159265f / 180.0f;
-    float ft = 1.0f / tanf(fov * 0.5f), zn = 2.0f, zf = 30.0f;
+    float ft = 1.0f / tanf(fov * 0.5f), zn = is_bike ? 1.0f : 2.0f, zf = is_bike ? 15.0f : 30.0f;
     float proj[16] = {ft / aspect, 0, 0, 0, 0, ft, 0, 0, 0, 0, (zf + zn) / (zn - zf), -1, 0, 0, 2 * zf * zn / (zn - zf), 0};
     float vm[16], mvp[16];
     mat_mul(vm, view, model);
@@ -841,7 +898,8 @@ const uint32_t *car3d_render(float yaw_deg, float pitch_deg, int async)
     gl.UniformMatrix4fv(u_mvp, 1, 0, mvp);
     gl.UniformMatrix4fv(u_model, 1, 0, model);
     gl.Uniform3f(u_eye, eye[0], eye[1], eye[2]);
-    gl.Uniform3f(u_paint, 0.016f, 0.050f, 0.165f);
+    if (is_bike) gl.Uniform3f(u_paint, 0.30f, 0.006f, 0.008f);
+    else gl.Uniform3f(u_paint, 0.016f, 0.050f, 0.165f);
     gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
     gl.VertexAttribPointer(0, 3, GL_FLOAT, 0, sizeof(Vtx), (const void *)offsetof(Vtx, p));
     gl.VertexAttribPointer(1, 3, GL_FLOAT, 0, sizeof(Vtx), (const void *)offsetof(Vtx, n));
@@ -859,7 +917,7 @@ const uint32_t *car3d_render(float yaw_deg, float pitch_deg, int async)
     gl.DepthMask(1);
     gl.Disable(GL_BLEND);
     gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-    gl.DrawElements(GL_TRIANGLES, nindices, GL_UNSIGNED_SHORT, (const void *)0);
+    if (nindices) gl.DrawElements(GL_TRIANGLES, nindices, GL_UNSIGNED_SHORT, (const void *)0);
     gl.DrawArrays(GL_TRIANGLES, body_end, nverts - body_end);
 
     double t1 = 0, t2 = 0;
@@ -889,22 +947,361 @@ const uint32_t *car3d_render(float yaw_deg, float pitch_deg, int async)
     return image;
 }
 
-const char *car3d_renderer(void) { return renderer_name; }
+static const char *gpu3d_renderer(void) { return renderer_name; }
 
 #else
 
-int car3d_init(int w, int h)
+static int gpu3d_init(int w, int h)
 {
     (void)w; (void)h;
     return -1;
 }
 
-const uint32_t *car3d_render(float yaw_deg, float pitch_deg, int async)
+static const uint32_t *gpu3d_render(float yaw_deg, float pitch_deg, int async)
 {
     (void)yaw_deg; (void)pitch_deg; (void)async;
     return NULL;
 }
 
-const char *car3d_renderer(void) { return "none"; }
+static const char *gpu3d_renderer(void) { return "none"; }
 
 #endif
+
+/* ------------------------------------------------------------ turntable sprite */
+
+/*
+ * The Apache as a pre-rendered turntable (tools/make_bike_frames.py, captured from the Tripo
+ * viewer). Each frame is a premultiplied colour JPEG plus a 1-bit mask; the mask edge is softened
+ * and the ground shadow drawn here. Needs no GPU, so both UI builds use it. Frames are decoded once
+ * and cached; a background thread warms the cache.
+ */
+#include <pthread.h>
+
+unsigned char *stbi_load_from_memory(const unsigned char *buffer, int len, int *x, int *y, int *comp, int req_comp);
+void stbi_image_free(void *retval_from_stbi_load);
+
+typedef struct {
+    uint32_t jpeg_off, jpeg_len, mask_off;
+    uint16_t mx, my, mw, mh;
+    int16_t scx, scy, srx, sry;
+    uint32_t patch_off;
+} SpriteRec;
+
+static unsigned char *spr_file;
+static long spr_size;
+static SpriteRec *spr_rec;
+static int spr_n, spr_fw, spr_fh, spr_w, spr_h, spr_last = -1;
+static float spr_step;
+static uint32_t **spr_img;
+static int *spr_state;
+
+static uint16_t rd16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+static int mask_bit(const SpriteRec *r, const unsigned char *bits, int x, int y)
+{
+    x -= r->mx;
+    y -= r->my;
+    if ((unsigned)x >= r->mw || (unsigned)y >= r->mh) return 0;
+    return bits[y * ((r->mw + 7) / 8) + x / 8] >> (7 - x % 8) & 1;
+}
+
+/* Number-plate patches (premultiplied RGBA, drawn sharp by the packer) go over the frame, each on
+ * a soft cool-white glow spread from its own outline so the plate reads as backlit. A patch with
+ * bit 15 of x set is self-lit (the tail lamp): its bloom is baked in as colour without alpha, which
+ * adds light over the frame, so it gets no plate glow. */
+#define GLOW_PAD 9
+#define GLOW_R 3
+
+static void box_blur(float *a, float *tmp, int w, int h)
+{
+    for (int pass = 0; pass < 3; pass++) {
+        for (int y = 0; y < h; y++) {
+            float s = 0;
+            for (int x = -GLOW_R; x <= GLOW_R; x++) s += x >= 0 && x < w ? a[y * w + x] : 0;
+            for (int x = 0; x < w; x++) {
+                tmp[y * w + x] = s / (2 * GLOW_R + 1);
+                int xo = x - GLOW_R, xi = x + GLOW_R + 1;
+                if (xo >= 0) s -= a[y * w + xo];
+                if (xi < w) s += a[y * w + xi];
+            }
+        }
+        for (int x = 0; x < w; x++) {
+            float s = 0;
+            for (int y = -GLOW_R; y <= GLOW_R; y++) s += y >= 0 && y < h ? tmp[y * w + x] : 0;
+            for (int y = 0; y < h; y++) {
+                a[y * w + x] = s / (2 * GLOW_R + 1);
+                int yo = y - GLOW_R, yi = y + GLOW_R + 1;
+                if (yo >= 0) s -= tmp[yo * w + x];
+                if (yi < h) s += tmp[yi * w + x];
+            }
+        }
+    }
+}
+
+static uint32_t over(uint32_t d, float r, float g, float b, float a)
+{
+    float ia = 1.0f - a;
+    float dr = fminf((d >> 16 & 255) * ia + r, 255.0f), dg = fminf((d >> 8 & 255) * ia + g, 255.0f);
+    float db = fminf((d & 255) * ia + b, 255.0f), da = fminf((d >> 24) * ia + a * 255.0f, 255.0f);
+    return (uint32_t)(da + 0.5f) << 24 | (uint32_t)(dr + 0.5f) << 16 | (uint32_t)(dg + 0.5f) << 8 | (uint32_t)(db + 0.5f);
+}
+
+static void sprite_patches(uint32_t *fr, const SpriteRec *r)
+{
+    if (!r->patch_off) return;
+    const unsigned char *p = spr_file + r->patch_off;
+    int count = *p++;
+    for (int k = 0; k < count; k++) {
+        int px = rd16(p) & 0x7fff, lit = rd16(p) >> 15, py = rd16(p + 2), pw = rd16(p + 4), ph = rd16(p + 6);
+        const unsigned char *px_data = p + 8;
+        p += 8 + (size_t)pw * ph * 4;
+        if (lit) {
+            for (int y = 0; y < ph; y++) {
+                int fy = py + y;
+                if ((unsigned)fy >= (unsigned)spr_fh) continue;
+                for (int x = 0; x < pw; x++) {
+                    int fx = px + x;
+                    const unsigned char *s = px_data + (y * pw + x) * 4;
+                    if ((unsigned)fx < (unsigned)spr_fw && (s[0] | s[1] | s[2] | s[3]))
+                        fr[fy * spr_fw + fx] = over(fr[fy * spr_fw + fx], s[0], s[1], s[2], s[3] / 255.0f);
+                }
+            }
+            continue;
+        }
+        int gw = pw + 2 * GLOW_PAD, gh = ph + 2 * GLOW_PAD;
+        float *ga = calloc((size_t)gw * gh * 2, sizeof(float));
+        if (!ga) continue;
+        float *tmp = ga + gw * gh;
+        for (int y = 0; y < ph; y++)
+            for (int x = 0; x < pw; x++) {
+                float a = px_data[(y * pw + x) * 4 + 3] / 255.0f;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++) {
+                        float *g = &ga[(y + GLOW_PAD + dy) * gw + x + GLOW_PAD + dx];
+                        if (a > *g) *g = a;
+                    }
+            }
+        box_blur(ga, tmp, gw, gh);
+        for (int y = 0; y < gh; y++) {
+            int fy = py - GLOW_PAD + y;
+            if ((unsigned)fy >= (unsigned)spr_fh) continue;
+            for (int x = 0; x < gw; x++) {
+                int fx = px - GLOW_PAD + x;
+                if ((unsigned)fx >= (unsigned)spr_fw) continue;
+                uint32_t *d = &fr[fy * spr_fw + fx];
+                float g = ga[y * gw + x] * 0.75f;
+                if (g > 0.004f) *d = over(*d, 200.0f * g, 228.0f * g, 255.0f * g, g);
+                int ix = x - GLOW_PAD, iy = y - GLOW_PAD;
+                if ((unsigned)ix < (unsigned)pw && (unsigned)iy < (unsigned)ph) {
+                    const unsigned char *s = px_data + (iy * pw + ix) * 4;
+                    if (s[3]) *d = over(*d, s[0], s[1], s[2], s[3] / 255.0f);
+                }
+            }
+        }
+        free(ga);
+    }
+}
+
+static uint32_t *sprite_decode(int i)
+{
+    const SpriteRec *r = &spr_rec[i];
+    const unsigned char *bits = spr_file + r->mask_off;
+    int jw, jh, jn;
+    unsigned char *rgb = stbi_load_from_memory(spr_file + r->jpeg_off, (int)r->jpeg_len, &jw, &jh, &jn, 3);
+    if (!rgb) return NULL;
+    uint32_t *fr = calloc((size_t)spr_fw * spr_fh, 4);
+    if (!fr) { stbi_image_free(rgb); return NULL; }
+
+    int y0 = r->scy - 3 * r->sry, y1 = r->scy + 3 * r->sry, x0 = r->scx - 2 * r->srx, x1 = r->scx + 2 * r->srx;
+    for (int y = y0 < 0 ? 0 : y0; y <= y1 && y < spr_fh; y++)
+        for (int x = x0 < 0 ? 0 : x0; x <= x1 && x < spr_fw; x++) {
+            float u = (x - r->scx) / (float)r->srx, v = (y - r->scy) / (float)r->sry;
+            float s = 0.55f * expf(-2.6f * (u * u + v * v));
+            if (s > 0.004f) fr[y * spr_fw + x] = (uint32_t)(s * 255.0f + 0.5f) << 24;
+        }
+
+    for (int y = r->my - 1; y <= r->my + r->mh && y < spr_fh; y++) {
+        if (y < 0) continue;
+        for (int x = r->mx - 1; x <= r->mx + r->mw && x < spr_fw; x++) {
+            if (x < 0) continue;
+            int t = 0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                    if (mask_bit(r, bits, x + dx, y + dy)) t += (2 - (dx != 0 ? 1 : 0)) * (2 - (dy != 0 ? 1 : 0));
+            if (!t) continue;
+            uint32_t a = (uint32_t)(t * 255 + 8) / 16, cr = 0, cg = 0, cb = 0;
+            int jx = x - r->mx, jy = y - r->my;
+            if ((unsigned)jx < (unsigned)jw && (unsigned)jy < (unsigned)jh) {
+                const unsigned char *p = rgb + (jy * jw + jx) * 3;
+                cr = p[0] < a ? p[0] : a;
+                cg = p[1] < a ? p[1] : a;
+                cb = p[2] < a ? p[2] : a;
+            }
+            uint32_t sa = fr[y * spr_fw + x] >> 24;
+            uint32_t oa = a + (sa * (255 - a) + 127) / 255;
+            fr[y * spr_fw + x] = oa << 24 | cr << 16 | cg << 8 | cb;
+        }
+    }
+    stbi_image_free(rgb);
+    sprite_patches(fr, r);
+    if (spr_w == spr_fw && spr_h == spr_fh) return fr;
+
+    uint32_t *out = malloc((size_t)spr_w * spr_h * 4);
+    if (out) {
+        float sx = (float)spr_fw / spr_w, sy = (float)spr_fh / spr_h;
+        for (int y = 0; y < spr_h; y++) {
+            float fy = (y + 0.5f) * sy - 0.5f;
+            int iy = fy < 0 ? 0 : (int)fy;
+            float wy = fy - iy;
+            if (wy < 0) wy = 0;
+            int iy1 = iy + 1 < spr_fh ? iy + 1 : iy;
+            for (int x = 0; x < spr_w; x++) {
+                float fx = (x + 0.5f) * sx - 0.5f;
+                int ix = fx < 0 ? 0 : (int)fx;
+                float wx = fx - ix;
+                if (wx < 0) wx = 0;
+                int ix1 = ix + 1 < spr_fw ? ix + 1 : ix;
+                uint32_t p00 = fr[iy * spr_fw + ix], p01 = fr[iy * spr_fw + ix1];
+                uint32_t p10 = fr[iy1 * spr_fw + ix], p11 = fr[iy1 * spr_fw + ix1];
+                uint32_t o = 0;
+                for (int sh = 0; sh < 32; sh += 8) {
+                    float c = ((p00 >> sh & 255) * (1 - wx) + (p01 >> sh & 255) * wx) * (1 - wy)
+                            + ((p10 >> sh & 255) * (1 - wx) + (p11 >> sh & 255) * wx) * wy;
+                    o |= (uint32_t)(c + 0.5f) << sh;
+                }
+                out[y * spr_w + x] = o;
+            }
+        }
+    }
+    free(fr);
+    return out;
+}
+
+static uint32_t *sprite_get(int i)
+{
+    if (__atomic_load_n(&spr_state[i], __ATOMIC_ACQUIRE) == 2) return spr_img[i];
+    int expect = 0;
+    if (!__atomic_compare_exchange_n(&spr_state[i], &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return NULL;
+    spr_img[i] = sprite_decode(i);
+    __atomic_store_n(&spr_state[i], spr_img[i] ? 2 : 3, __ATOMIC_RELEASE);
+    return spr_img[i];
+}
+
+static void *sprite_warm(void *arg)
+{
+    int start = *(int *)arg;
+    for (int k = 0; k < spr_n; k++) {
+        int i = (start + (k % 2 ? (k + 1) / 2 : spr_n - k / 2)) % spr_n;
+        sprite_get(i);
+    }
+    return NULL;
+}
+
+/* Tripo azimuth 0 is the front view and 90 the left side; the stage's default yaw (-38) lands on a
+ * front three-quarter view, and dragging right turns the bike the way the finger moves. */
+static int sprite_index(float yaw_deg)
+{
+    float az = 7.0f - yaw_deg;
+    int i = (int)floorf(az / spr_step + 0.5f) % spr_n;
+    return i < 0 ? i + spr_n : i;
+}
+
+static int sprite_init(int w, int h)
+{
+    const char *paths[] = {getenv("APACHEOS_BIKE_FRAMES"), "/usr/share/apacheos/bike.frames",
+                           "rootfs/usr/share/apacheos/bike.frames", "../rootfs/usr/share/apacheos/bike.frames"};
+    FILE *f = NULL;
+    for (size_t k = 0; k < sizeof paths / sizeof *paths && !f; k++)
+        if (paths[k]) f = fopen(paths[k], "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    spr_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    spr_file = spr_size > 12 ? malloc((size_t)spr_size) : NULL;
+    if (!spr_file || fread(spr_file, 1, (size_t)spr_size, f) != (size_t)spr_size || memcmp(spr_file, "BKF2", 4) != 0) {
+        fclose(f);
+        free(spr_file);
+        spr_file = NULL;
+        return -1;
+    }
+    fclose(f);
+    spr_fw = rd16(spr_file + 4);
+    spr_fh = rd16(spr_file + 6);
+    spr_n = rd16(spr_file + 8);
+    spr_step = rd16(spr_file + 10) / 100.0f;
+    if (!spr_n || spr_step <= 0 || 12 + 32L * spr_n > spr_size) return -1;
+    spr_rec = calloc((size_t)spr_n, sizeof *spr_rec);
+    spr_img = calloc((size_t)spr_n, sizeof *spr_img);
+    spr_state = calloc((size_t)spr_n, sizeof *spr_state);
+    if (!spr_rec || !spr_img || !spr_state) return -1;
+    for (int i = 0; i < spr_n; i++) {
+        const unsigned char *p = spr_file + 12 + 32 * i;
+        SpriteRec *r = &spr_rec[i];
+        r->jpeg_off = rd32(p);
+        r->jpeg_len = rd32(p + 4);
+        r->mask_off = rd32(p + 8);
+        r->mx = rd16(p + 12); r->my = rd16(p + 14); r->mw = rd16(p + 16); r->mh = rd16(p + 18);
+        r->scx = (int16_t)rd16(p + 20); r->scy = (int16_t)rd16(p + 22);
+        r->srx = (int16_t)rd16(p + 24); r->sry = (int16_t)rd16(p + 26);
+        r->patch_off = rd32(p + 28);
+        if ((long long)r->jpeg_off + r->jpeg_len > spr_size || (long long)r->mask_off + (long long)r->mh * ((r->mw + 7) / 8) > spr_size || !r->srx || !r->sry)
+            return -1;
+        if (r->patch_off) {
+            long long q = r->patch_off;
+            if (q + 1 > spr_size) return -1;
+            int count = spr_file[q++];
+            for (int k = 0; k < count; k++) {
+                if (q + 8 > spr_size) return -1;
+                q += 8 + 4LL * rd16(spr_file + q + 4) * rd16(spr_file + q + 6);
+                if (q > spr_size) return -1;
+            }
+        }
+    }
+    spr_w = w;
+    spr_h = h;
+    return 0;
+}
+
+static const uint32_t *sprite_render(float yaw_deg)
+{
+    static int warm_started, warm_from;
+    int i = sprite_index(yaw_deg);
+    const uint32_t *img = sprite_get(i);
+    if (!warm_started) {
+        warm_started = 1;
+        warm_from = i;
+        pthread_t t;
+        if (pthread_create(&t, NULL, sprite_warm, &warm_from) == 0) pthread_detach(t);
+    }
+    if (img) {
+        spr_last = i;
+        return img;
+    }
+    return spr_last >= 0 ? spr_img[spr_last] : NULL;
+}
+
+/* ------------------------------------------------------------ public API */
+
+static int use_sprite;
+
+int car3d_init(int w, int h)
+{
+    static int done, result;
+    if (done) return result;
+    done = 1;
+    const char *veh = getenv("APACHEOS_VEHICLE");
+    if ((!veh || strcmp(veh, "bike") == 0) && sprite_init(w, h) == 0) {
+        use_sprite = 1;
+        return result = 0;
+    }
+    return result = gpu3d_init(w, h);
+}
+
+const uint32_t *car3d_render(float yaw_deg, float pitch_deg, int async)
+{
+    if (use_sprite) return sprite_render(yaw_deg);
+    return gpu3d_render(yaw_deg, pitch_deg, async);
+}
+
+const char *car3d_renderer(void) { return use_sprite ? "bike turntable (sprite)" : gpu3d_renderer(); }

@@ -158,6 +158,10 @@ jobs:
             mkdir -p build/rootfs/usr/share/apacheos
             cp rootfs/usr/share/apacheos/map.jpg build/rootfs/usr/share/apacheos/map.jpg
           fi
+          if [ -f rootfs/usr/share/apacheos/bike.frames ]; then
+            mkdir -p build/rootfs/usr/share/apacheos
+            cp rootfs/usr/share/apacheos/bike.frames build/rootfs/usr/share/apacheos/bike.frames
+          fi
           echo "apacheos-rtr" > build/rootfs/etc/hostname
           cd build/rootfs
           find . | cpio -H newc -o | xz --check=crc32 -9e > ../initramfs.cpio.xz

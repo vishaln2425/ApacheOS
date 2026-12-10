@@ -42,10 +42,11 @@
 #define STBI_NO_LINEAR
 #define STBI_NO_HDR
 #include "stb_image.h"
-#include "font_roboto.h"
+#include "font_ui.h"
 #include "assets.h"
 #include "car3d.h"
 #include "icons_svg.h"
+#include "logo_bmw.h"
 
 #define W 1024
 #define H 600
@@ -101,7 +102,7 @@
 #define COL_AMBER        0xFFF59E0B
 #define COL_CYAN         0xFF0EA5E9
 #define COL_CARD_BORDER  0xFF263244
-#define COL_SEL          0xFF6CB2FF /* selected menu text / icon (iDrive light blue) */
+#define COL_SEL          COL_TXT_ACTIVE /* selected menu text / icon (BMW blue) */
 #define COL_MISSED       0xFFF0525F
 /* BMW glass palette */
 #define COL_BMW_ICE      0xFF81C4FF /* M light blue */
@@ -111,6 +112,38 @@
 #define COL_GLASS_ICE    0xFFBFD9FF
 #define COL_GLASS_TOP    0xFF123F8F /* slab glass tint, top-left */
 #define COL_GLASS_BOT    0xFF0A2A66 /* slab glass tint, bottom-right */
+
+/* Home card theme: BMW iDrive X matte graphite slab, shared by every Home deck card.
+ * Sampled from the BMW press photo, then lifted ~1.45x for its dark, blue-cast exposure. */
+#define CARD_FILL_TOP        0xFF252E3B /* top-left of the diagonal fill */
+#define CARD_FILL_BOTTOM     0xFF141A24 /* bottom-right */
+#define CARD_ALPHA           236        /* ~92% opaque */
+#define CARD_PRESS_LIFT      18         /* pressed: mix toward white, /256 (~7%) */
+#define CARD_LIQUID_ALPHA    150        /* charging-screen liquid flowing inside the slab, /255; 0 turns it off */
+#define CARD_LIQUID_SCALE    0.6f       /* liquid pattern size relative to the charging screen */
+#define CARD_EDGE_HIGHLIGHT  0xFFFFFFFF /* 1px bevel catch-light, top and slanted left edges only */
+#define CARD_EDGE_HL_ALPHA   32         /* ~12.5% */
+#define CARD_ACCENT          0xFF1B5F9C /* matte BMW-blue bevel down the left edge (in the photo); 0 width disables */
+#define CARD_ACCENT_W        5.0f
+#define CARD_ACCENT_ALPHA    235
+#define CARD_RADIUS          3
+#define CARD_SHADOW_ALPHA    130        /* black ~51% */
+#define CARD_SHADOW_DX       4.0f
+#define CARD_SHADOW_DY       8.0f
+#define CARD_SHADOW_BLUR     24.0f
+#define CARD_THICK_COL       0xFF0B0D11 /* slab thickness strip along the bottom */
+#define CARD_THICK_H         2.0f
+#define CARD_LABEL_COLOR     0xFF8A919C
+#define CARD_LABEL_PX        14.0f
+#define CARD_TITLE_COLOR     0xFFF2F4F7
+#define CARD_TITLE_PX        24.0f
+#define CARD_SUBTITLE_COLOR  0xFF9AA1AC
+#define CARD_SUBTITLE_PX     15.0f
+#define CARD_ICON_COLOR      0xFFC9CED6
+#define CARD_ICON_STROKE     1.5f
+#define CARD_ART_COLOR       0xFF181B21
+#define CARD_TILE_TOP        0xFF323945 /* key / pill inside a card */
+#define CARD_TILE_BOTTOM     0xFF262B34
 
 static volatile int running = 1;
 static int launch_openauto = 0;
@@ -361,20 +394,84 @@ static int frame_aa_live = 0;
 static int lap_running = 0;
 static int lap_ms = 0;
 
-/* Font cache: Roboto Medium + Bold, 2x oversampled, gamma-corrected, kerned */
-enum { FACE_MED = 0, FACE_BOLD = 1, FACE_LIGHT = 2 };
-static stbtt_fontinfo font_face[3];
+/* ---- Typography ----
+ * One table drives every text draw call. Sizes are em px in the 1024x600 logical space (the Mac
+ * preview rasterises at SS=2), tuned against the iDrive X reference: Light / Regular everywhere,
+ * Medium only for rare emphasis, never bold. Colours are the defaults; text_draw_c() overrides. */
+enum { FACE_LIGHT, FACE_REGULAR, FACE_MEDIUM, FACE_COUNT };
+#define COL_TXT_PRIMARY   0xFFF2F4F7
+#define COL_TXT_SECONDARY 0xFF8E95A0
+#define COL_TXT_ACTIVE    0xFF4FA3FF /* selected item text + icon (BMW blue) */
+/* Left-rail signature, drawn rotated 90 deg CCW (reads bottom to top) */
+#define SIG_TEXT_PREFIX   "Inspired by"
+#define SIG_TEXT_BRAND    "BMW"
+#define SIG_PREFIX_PX     11.5f
+#define SIG_BRAND_PX      13.0f
+#define SIG_BRAND_TRACK   1.0f   /* extra letter spacing in the wordmark, logical px */
+#define SIG_GAP           6      /* either side of the roundel, logical px */
+#define SIG_COLOR_PREFIX  COL_TXT_SECONDARY /* #8E95A0 */
+#define SIG_COLOR_BRAND   COL_TXT_PRIMARY   /* #F2F4F7 */
+#define SIG_ALPHA_PREFIX  255
+#define SIG_ALPHA_BRAND   217    /* ~85% */
+#define SIG_LOGO_D        15     /* roundel diameter, logical px; sits between "Inspired by" and "BMW" */
+#define SIG_LOGO_ALPHA    230
+#define SIG_X             40     /* centre of the rail column */
+#define SIG_CENTER_Y      278    /* midway between the status bar (44) and the bottom bar (512) */
+typedef struct {
+    uint8_t face;
+    uint8_t tabular; /* digits from the font's tnum set, unkerned, so clocks and set-points don't jitter */
+    float px;
+    uint32_t col;
+} TextStyle;
+enum {
+    FONT_STATUS, FONT_STATUS_UNIT, FONT_BODY, FONT_SECONDARY, FONT_LABEL, FONT_TEMP, FONT_TEMP_UNIT,
+    FONT_TINY, FONT_CAPTION, FONT_BUTTON, FONT_TITLE, FONT_TITLE_L, FONT_HEADLINE, FONT_HEADLINE_L,
+    FONT_DISPLAY, FONT_DISPLAY_L, FONT_GAUGE, FONT_HERO, FONT_MAP_CITY, FONT_MAP_TOWN,
+    FONT_SIG_PREFIX, FONT_SIG_BRAND,
+    FONT_COUNT
+};
+static const TextStyle text_styles[FONT_COUNT] = {
+    [FONT_STATUS]      = {FACE_REGULAR, 1,  14.5f, COL_TXT_PRIMARY},   /* status bar: app title, outside temp, clock */
+    [FONT_STATUS_UNIT] = {FACE_REGULAR, 0,   9.0f, COL_TXT_PRIMARY},   /* raised "°c" after the outside temp */
+    [FONT_BODY]        = {FACE_REGULAR, 0,  18.0f, COL_TXT_PRIMARY},   /* list / menu items: "Calls", "Smith John" */
+    [FONT_SECONDARY]   = {FACE_REGULAR, 0,  14.0f, COL_TXT_SECONDARY}, /* second lines: "Private", hints */
+    [FONT_LABEL]       = {FACE_REGULAR, 0,  12.0f, COL_TXT_PRIMARY},   /* small labels, tabs "All / Missed" */
+    [FONT_TEMP]        = {FACE_REGULAR, 1,  16.0f, COL_TXT_PRIMARY},   /* bottom-bar set-points "21.0" */
+    [FONT_TEMP_UNIT]   = {FACE_REGULAR, 0,   9.0f, COL_TXT_PRIMARY},   /* raised "°" after a set-point */
+    [FONT_TINY]        = {FACE_REGULAR, 0,   9.5f, COL_TXT_SECONDARY}, /* gauge ticks, map streets */
+    [FONT_CAPTION]     = {FACE_REGULAR, 0,  10.5f, COL_TXT_SECONDARY}, /* badges, notification meta */
+    [FONT_BUTTON]      = {FACE_REGULAR, 0,  13.0f, COL_TXT_PRIMARY},   /* buttons, tiles, section heads */
+    [FONT_TITLE]       = {FACE_REGULAR, 0,  14.0f, COL_TXT_PRIMARY},   /* card / row titles, "My Phone" */
+    [FONT_TITLE_L]     = {FACE_REGULAR, 0,  15.5f, COL_TXT_PRIMARY},   /* settings rows, app names */
+    [FONT_HEADLINE]    = {FACE_LIGHT,   0,  20.0f, COL_TXT_PRIMARY},   /* card titles, search field, empty states */
+    [FONT_HEADLINE_L]  = {FACE_LIGHT,   0,  22.0f, COL_TXT_PRIMARY},   /* caller name, keypad, next-turn distance */
+    [FONT_DISPLAY]     = {FACE_LIGHT,   1,  29.0f, COL_TXT_PRIMARY},   /* dialled number, gear, nav distance */
+    [FONT_DISPLAY_L]   = {FACE_LIGHT,   0,  34.0f, COL_TXT_PRIMARY},   /* now-playing title */
+    [FONT_GAUGE]       = {FACE_LIGHT,   1,  51.0f, COL_TXT_PRIMARY},   /* speed / rpm readouts */
+    [FONT_HERO]        = {FACE_LIGHT,   1, 113.0f, COL_TXT_PRIMARY},   /* charging percentage */
+    [FONT_MAP_CITY]    = {FACE_MEDIUM,  0,  13.0f, COL_TXT_PRIMARY},   /* map: city name (the one Medium) */
+    [FONT_MAP_TOWN]    = {FACE_REGULAR, 0,  11.0f, 0xFFE2E6F0},        /* map: town name */
+    [FONT_SIG_PREFIX]  = {FACE_LIGHT,   0, SIG_PREFIX_PX, SIG_COLOR_PREFIX}, /* left-rail "Inspired by" */
+    [FONT_SIG_BRAND]   = {FACE_MEDIUM,  0, SIG_BRAND_PX,  SIG_COLOR_BRAND},  /* left-rail "BMW" wordmark */
+};
+/* Top of a line box to its baseline, in em (keeps the layouts that were set with Roboto in place) */
+#define TEXT_ASCENT_EM 0.9375f
+
+static stbtt_fontinfo font_face[FACE_COUNT];
 static int font_ready = 0;
 static uint8_t gamma_lut[256];
-#define NUM_FONT_SIZES 13
-static const float font_sizes[NUM_FONT_SIZES] = {11.0f, 12.0f, 13.0f, 15.0f, 16.0f, 18.0f, 20.0f, 22.0f, 26.0f, 34.0f, 40.0f, 60.0f, 132.0f};
+static float style_scale[FONT_COUNT], style_cap[FONT_COUNT];
 typedef struct {
     uint8_t *bmp;
     int w, h, xoff, yoff;
     float advance;
 } CachedGlyph;
 #define GLYPH_PHASES 4
-static CachedGlyph glyph_cache[3][NUM_FONT_SIZES][96][GLYPH_PHASES];
+/* Glyph slots: printable ASCII, Latin-1, a few punctuation marks, and the ten tabular digits */
+static const uint16_t glyph_extra[] = {0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x2212};
+#define GLYPH_EXTRA ((int)(sizeof(glyph_extra) / sizeof(glyph_extra[0])))
+#define GLYPH_SLOTS (95 + 96 + GLYPH_EXTRA + 10)
+static CachedGlyph glyph_cache[FONT_COUNT][GLYPH_SLOTS][GLYPH_PHASES];
 
 /* Horizontal text clip with soft fade-out (used for truncated media titles) */
 static int text_clip_x1 = 1 << 30;
@@ -847,36 +944,70 @@ static void draw_aa_arc(int cx, int cy, int r_outer, int thickness,
     }
 }
 
-/* Font (Roboto Light/Medium/Bold, 2x oversampled + gamma-corrected + kerning) */
+/* Font: FONT_UI_FAMILY Light / Regular / Medium, 2x oversampled, gamma-corrected, kerned, sub-pixel positioned */
 static void init_font(void) {
-    int ok_m = stbtt_InitFont(&font_face[FACE_MED], font_roboto_medium, stbtt_GetFontOffsetForIndex(font_roboto_medium, 0));
-    int ok_b = stbtt_InitFont(&font_face[FACE_BOLD], font_roboto_bold, stbtt_GetFontOffsetForIndex(font_roboto_bold, 0));
-    int ok_l = stbtt_InitFont(&font_face[FACE_LIGHT], font_roboto_light, stbtt_GetFontOffsetForIndex(font_roboto_light, 0));
-    font_ready = ok_m && ok_b && ok_l;
+    static const unsigned char *const blobs[FACE_COUNT] = {font_ui_light, font_ui_regular, font_ui_medium};
+    font_ready = 1;
+    for (int f = 0; f < FACE_COUNT; f++)
+        font_ready &= stbtt_InitFont(&font_face[f], blobs[f], stbtt_GetFontOffsetForIndex(blobs[f], 0));
     memset(glyph_cache, 0, sizeof(glyph_cache));
     for (int i = 0; i < 256; i++) {
         float t = (float)i / 255.0f;
         gamma_lut[i] = (uint8_t)(powf(t, 1.0f / 1.35f) * 255.0f + 0.5f);
     }
-}
-
-static int size_idx_for_px(float px) {
-    int best = 0; float best_d = 9999.0f;
-    for (int i = 0; i < NUM_FONT_SIZES; i++) {
-        float d = fabsf(font_sizes[i] - px);
-        if (d < best_d) { best_d = d; best = i; }
+    if (!font_ready) return;
+    for (int s = 0; s < FONT_COUNT; s++) {
+        stbtt_fontinfo *fi = &font_face[text_styles[s].face];
+        int x0, y0, x1, y1;
+        style_scale[s] = stbtt_ScaleForMappingEmToPixels(fi, text_styles[s].px * SS);
+        stbtt_GetCodepointBox(fi, 'H', &x0, &y0, &x1, &y1);
+        style_cap[s] = (float)y1 * style_scale[s] / SS;
     }
-    return best;
 }
 
-static CachedGlyph *get_glyph(int face, int sidx, char c, int phase) {
-    if (c < 32 || c > 126) c = '?';
-    int ci = (int)c - 32;
-    CachedGlyph *g = &glyph_cache[face][sidx][ci][phase];
+static int utf8_next(const char **ps) {
+    const unsigned char *s = (const unsigned char *)*ps;
+    int c = s[0], n;
+    if (c < 0x80) n = 0;
+    else if ((c & 0xE0) == 0xC0) { c &= 0x1F; n = 1; }
+    else if ((c & 0xF0) == 0xE0) { c &= 0x0F; n = 2; }
+    else if ((c & 0xF8) == 0xF0) { c &= 0x07; n = 3; }
+    else { *ps += 1; return '?'; }
+    for (int i = 1; i <= n; i++) {
+        if ((s[i] & 0xC0) != 0x80) { *ps += i; return '?'; }
+        c = (c << 6) | (s[i] & 0x3F);
+    }
+    *ps += n + 1;
+    return c;
+}
+
+static int glyph_slot(int cp) {
+    if (cp >= 32 && cp <= 126) return cp - 32;
+    if (cp >= 0xA0 && cp <= 0xFF) return 95 + cp - 0xA0;
+    for (int i = 0; i < GLYPH_EXTRA; i++) if (glyph_extra[i] == cp) return 191 + i;
+    if (cp >= FONT_UI_TNUM_BASE && cp < FONT_UI_TNUM_BASE + 10) return 191 + GLYPH_EXTRA + cp - FONT_UI_TNUM_BASE;
+    return '?' - 32;
+}
+
+static int slot_cp(int slot) {
+    if (slot < 95) return slot + 32;
+    if (slot < 191) return 0xA0 + slot - 95;
+    if (slot < 191 + GLYPH_EXTRA) return glyph_extra[slot - 191];
+    return FONT_UI_TNUM_BASE + slot - 191 - GLYPH_EXTRA;
+}
+
+/* Code point as the style renders it: tabular styles swap 0-9 for the font's tnum glyphs */
+static int style_cp(int st, int cp) {
+    return (text_styles[st].tabular && cp >= '0' && cp <= '9') ? FONT_UI_TNUM_BASE + cp - '0' : cp;
+}
+
+static CachedGlyph *get_glyph(int st, int cp, int phase) {
+    int slot = glyph_slot(cp);
+    CachedGlyph *g = &glyph_cache[st][slot][phase];
     if (!g->bmp && font_ready) {
-        stbtt_fontinfo *fi = &font_face[face];
-        float scale = stbtt_ScaleForPixelHeight(fi, font_sizes[sidx] * SS);
-        int adv = 0, lsb = 0;
+        stbtt_fontinfo *fi = &font_face[text_styles[st].face];
+        float scale = style_scale[st];
+        int c = slot_cp(slot), adv = 0, lsb = 0;
         stbtt_GetCodepointHMetrics(fi, c, &adv, &lsb);
         g->advance = (float)adv * scale;
 
@@ -913,23 +1044,27 @@ static CachedGlyph *get_glyph(int face, int sidx, char c, int phase) {
     return g;
 }
 
-static void draw_text_ex(int face, int x, int y, const char *s, uint32_t col, float px_size, uint8_t alpha) {
+static float text_kern(int st, int prev, int cp) {
+    if (!prev) return 0.0f;
+    if (text_styles[st].tabular && ((prev >= '0' && prev <= '9') || (cp >= '0' && cp <= '9'))) return 0.0f;
+    return (float)stbtt_GetCodepointKernAdvance(&font_face[text_styles[st].face], prev, cp) * style_scale[st];
+}
+
+static void text_draw_ca(int st, int x, int y, const char *s, uint32_t col, uint8_t alpha) {
     if (!font_ready || !s) return;
-    int sidx = size_idx_for_px(px_size);
-    stbtt_fontinfo *fi = &font_face[face];
-    float scale = stbtt_ScaleForPixelHeight(fi, font_sizes[sidx] * SS);
-    int baseline = y * SS + (int)(font_sizes[sidx] * SS * 0.80f);
+    int baseline = (int)lroundf(((float)y + text_styles[st].px * TEXT_ASCENT_EM) * SS);
     float cx = (float)(x * SS);
     int clip_x1 = text_clip_x1 >= (1 << 29) ? (1 << 30) : text_clip_x1 * SS;
     int fade_w = text_fade_w * SS;
-    char prev = 0;
+    int prev = 0;
     int fade_x0 = clip_x1 - fade_w;
     while (*s) {
-        if (prev) cx += (float)stbtt_GetCodepointKernAdvance(fi, prev, *s) * scale;
+        int cp = utf8_next(&s);
+        cx += text_kern(st, prev, cp);
         int ix = (int)floorf(cx);
         int phase = (int)((cx - (float)ix) * GLYPH_PHASES);
         if (phase >= GLYPH_PHASES) phase = GLYPH_PHASES - 1;
-        CachedGlyph *g = get_glyph(face, sidx, *s, phase);
+        CachedGlyph *g = get_glyph(st, style_cp(st, cp), phase);
         if (ix + g->xoff >= clip_x1) break;
         if (g->w > 0 && g->h > 0) {
             for (int row = 0; row < g->h; row++) {
@@ -947,56 +1082,149 @@ static void draw_text_ex(int face, int x, int y, const char *s, uint32_t col, fl
             }
         }
         cx += g->advance;
-        prev = *s;
-        s++;
+        prev = cp;
     }
 }
 
-static int measure_text_ex(int face, const char *s, float px_size) {
-    if (!font_ready || !s) return 0;
-    int sidx = size_idx_for_px(px_size);
-    float scale = stbtt_ScaleForPixelHeight(&font_face[face], font_sizes[sidx] * SS);
+static void text_draw_c(int st, int x, int y, const char *s, uint32_t col) { text_draw_ca(st, x, y, s, col, 255); }
+static void text_draw(int st, int x, int y, const char *s) { text_draw_ca(st, x, y, s, text_styles[st].col, 255); }
+
+static float text_wf(int st, const char *s) {
+    if (!font_ready || !s) return 0.0f;
     float w = 0.0f;
-    char prev = 0;
+    int prev = 0;
     while (*s) {
-        if (prev) w += (float)stbtt_GetCodepointKernAdvance(&font_face[face], prev, *s) * scale;
-        w += get_glyph(face, sidx, *s, 0)->advance;
-        prev = *s;
-        s++;
+        int cp = utf8_next(&s);
+        w += text_kern(st, prev, cp) + get_glyph(st, style_cp(st, cp), 0)->advance;
+        prev = cp;
     }
-    return (int)(w / SS + 0.5f);
+    return w / SS;
 }
 
-static void draw_text_sz_alpha(int x, int y, const char *s, uint32_t col, float px_size, uint8_t alpha) {
-    draw_text_ex(FACE_MED, x, y, s, col, px_size, alpha);
+static int text_w(int st, const char *s) { return (int)(text_wf(st, s) + 0.5f); }
+
+static void text_center_c(int st, int cx, int y, const char *s, uint32_t col) { text_draw_c(st, cx - text_w(st, s) / 2, y, s, col); }
+static void text_center(int st, int cx, int y, const char *s) { text_center_c(st, cx, y, s, text_styles[st].col); }
+
+/* Rasterise a horizontal run into an 8-bit coverage buffer (canvas px), max-combining glyphs */
+static float sig_run(uint8_t *buf, int bw, int bh, int st, float x, int baseline, const char *s, float track) {
+    int prev = 0;
+    while (*s) {
+        int cp = utf8_next(&s);
+        x += text_kern(st, prev, cp);
+        int ix = (int)floorf(x);
+        int phase = (int)((x - (float)ix) * GLYPH_PHASES);
+        if (phase >= GLYPH_PHASES) phase = GLYPH_PHASES - 1;
+        CachedGlyph *g = get_glyph(st, style_cp(st, cp), phase);
+        for (int r = 0; r < g->h; r++) {
+            int py = baseline + g->yoff + r;
+            if ((unsigned)py >= (unsigned)bh) continue;
+            for (int c = 0; c < g->w; c++) {
+                int px = ix + g->xoff + c;
+                if ((unsigned)px >= (unsigned)bw) continue;
+                uint8_t a = gamma_lut[g->bmp[r * g->w + c]];
+                if (a > buf[py * bw + px]) buf[py * bw + px] = a;
+            }
+        }
+        x += g->advance + (*s ? track : 0.0f);
+        prev = cp;
+    }
+    return x;
 }
 
-static void draw_text_sz(int x, int y, const char *s, uint32_t col, float px_size) {
-    draw_text_ex(FACE_MED, x, y, s, col, px_size, 255);
+static uint8_t *sig_rot;          /* rotated coverage, sig_w x sig_h canvas px */
+static int sig_w, sig_h, sig_split, sig_ox, sig_oy, sig_scale, sig_logo_cy;
+
+static void sig_build(void) {
+    free(sig_rot); sig_rot = NULL;
+    const int pad = 2 * SS;
+    float pw = text_wf(FONT_SIG_PREFIX, SIG_TEXT_PREFIX) * SS;
+    float gap = (float)(SIG_LOGO_D + 2 * SIG_GAP) * SS, track = SIG_BRAND_TRACK * SS;
+    float bwid = text_wf(FONT_SIG_BRAND, SIG_TEXT_BRAND) * SS + track * (float)(strlen(SIG_TEXT_BRAND) - 1);
+    int hw = (int)ceilf(pw + gap + bwid) + 2 * pad;
+    int asc = (int)ceilf(SIG_BRAND_PX * TEXT_ASCENT_EM * SS), desc = (int)ceilf(SIG_PREFIX_PX * 0.35f * SS);
+    int hh = asc + desc + 2 * pad, baseline = pad + asc;
+    uint8_t *hb = calloc((size_t)hw * hh, 1);
+    if (!hb) return;
+    float x = sig_run(hb, hw, hh, FONT_SIG_PREFIX, (float)pad, baseline, SIG_TEXT_PREFIX, 0.0f);
+    int split = (int)(x + gap * 0.5f);
+    float logo_mid = x + gap * 0.5f;
+    sig_run(hb, hw, hh, FONT_SIG_BRAND, x + gap, baseline, SIG_TEXT_BRAND, track);
+    /* 90 deg CCW: dst(x, y) = src(w-1-y, x); start of the string ends up at the bottom, baseline on the right */
+    sig_w = hh; sig_h = hw;
+    sig_rot = malloc((size_t)sig_w * sig_h);
+    if (!sig_rot) { free(hb); return; }
+    for (int y = 0; y < sig_h; y++)
+        for (int xx = 0; xx < sig_w; xx++) sig_rot[y * sig_w + xx] = hb[xx * hw + (hw - 1 - y)];
+    free(hb);
+    sig_split = hw - 1 - split; /* rotated rows above this are the wordmark */
+    /* Centre the cap band (baseline..cap height) on SIG_X, the advance length on SIG_CENTER_Y */
+    float cap_mid = (float)baseline - style_cap[FONT_SIG_BRAND] * SS * 0.5f;
+    sig_ox = (int)lroundf((float)(SIG_X * SS) - cap_mid);
+    float run_mid = (float)pad + (pw + gap + bwid) * 0.5f;
+    sig_oy = (int)lroundf((float)(SIG_CENTER_Y * SS) - ((float)(hw - 1) - run_mid));
+    sig_logo_cy = sig_oy + (int)lroundf((float)(hw - 1) - logo_mid);
+    sig_scale = SS;
 }
 
-static void draw_text_b(int x, int y, const char *s, uint32_t col, float px_size) {
-    draw_text_ex(FACE_BOLD, x, y, s, col, px_size, 255);
+/* BMW roundel from tools/logo (Wikimedia SVG), rotated 90 deg CCW with the text: dst(x, y) = src(n-1-y, x) */
+static void draw_sig_logo(int cx, int cy) {
+#if SS == 2
+    const uint8_t *src = logo_bmw_30; const int n = LOGO_BMW_30_PX;
+#else
+    const uint8_t *src = logo_bmw_15; const int n = LOGO_BMW_15_PX;
+#endif
+    int x0 = cx - n / 2, y0 = cy - n / 2;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            const uint8_t *p = &src[(x * n + (n - 1 - y)) * 4];
+            if (p[3] <= 2) continue;
+            uint32_t col = 0xFF000000u | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+            blend_px(x0 + x, y0 + y, col, (uint8_t)((p[3] * SIG_LOGO_ALPHA) >> 8));
+        }
+    }
 }
 
-static int measure_text_w(const char *s, float px_size) { return measure_text_ex(FACE_MED, s, px_size); }
-
-static void draw_text_centered(int cx, int y, const char *s, uint32_t col, float px_size) {
-    draw_text_sz(cx - measure_text_w(s, px_size) / 2, y, s, col, px_size);
+static void draw_signature(void) {
+    if (!font_ready) return;
+    if (!sig_rot || sig_scale != SS) sig_build();
+    if (!sig_rot) return;
+    for (int y = 0; y < sig_h; y++) {
+        int brand = y < sig_split;
+        uint32_t col = brand ? SIG_COLOR_BRAND : SIG_COLOR_PREFIX;
+        uint32_t ga = brand ? SIG_ALPHA_BRAND : SIG_ALPHA_PREFIX;
+        for (int x = 0; x < sig_w; x++) {
+            uint32_t a = sig_rot[y * sig_w + x];
+            if (a > 2) blend_px(sig_ox + x, sig_oy + y, col, (uint8_t)((a * ga) >> 8));
+        }
+    }
+    draw_sig_logo(SIG_X * SS, sig_logo_cy);
 }
 
-static void draw_text_b_centered(int cx, int y, const char *s, uint32_t col, float px_size) {
-    draw_text_b(cx - measure_text_ex(FACE_BOLD, s, px_size) / 2, y, s, col, px_size);
+/* Top-y that vertically centres the style's cap height on cy */
+static int text_top(int st, int cy) {
+    return cy - (int)lroundf(text_styles[st].px * TEXT_ASCENT_EM - style_cap[st] * 0.5f);
 }
 
-/* Top-y that vertically centres cap-height text of the given size on cy */
-static int text_top_for_cy(int cy, float px_size) { return cy - (int)(px_size * 0.52f + 0.5f); }
+/* Value + small raised unit ("21.0" + "°", "31" + "°c"): the unit's cap top meets the value's cap top.
+ * Returns the total width. */
+static int text_value_unit(int st, int ust, int x, int cy, const char *v, const char *u, uint32_t col, uint8_t a, int draw) {
+    float vw = text_wf(st, v), gap = text_styles[st].px * 0.06f;
+    if (draw) {
+        int vy = text_top(st, cy);
+        float cap_top = (float)vy + text_styles[st].px * TEXT_ASCENT_EM - style_cap[st];
+        int uy = (int)lroundf(cap_top - (text_styles[ust].px * TEXT_ASCENT_EM - style_cap[ust]));
+        text_draw_ca(st, x, vy, v, col, a);
+        text_draw_ca(ust, (int)lroundf((float)x + vw + gap), uy, u, col, a);
+    }
+    return (int)lroundf(vw + gap + text_wf(ust, u));
+}
 
 /* Map label: text with a soft dark halo */
-static void draw_text_halo(int x, int y, const char *s, uint32_t col, float px_size, int face) {
+static void text_halo(int st, int x, int y, const char *s, uint32_t col) {
     static const int8_t off[8][2] = {{-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,1},{-1,1},{1,-1}};
-    for (int i = 0; i < 8; i++) draw_text_ex(face, x + off[i][0], y + off[i][1], s, 0xFF0E1220, px_size, i < 4 ? 150 : 90);
-    draw_text_ex(face, x, y, s, col, px_size, 255);
+    for (int i = 0; i < 8; i++) text_draw_ca(st, x + off[i][0], y + off[i][1], s, 0xFF0E1220, i < 4 ? 150 : 90);
+    text_draw_ca(st, x, y, s, col, 255);
 }
 
 /* Pre-baked ARGB sprite blitter */
@@ -1303,38 +1531,6 @@ static void ico_car_top(float cx, float cy, uint32_t col, uint8_t a) {
     draw_line_f(cx - 4, cy + 6, cx + 4, cy + 6, ICO_STROKE, col, a);
 }
 
-/* Car seat in side profile, facing right */
-static void ico_seat(float cx, float cy, float s, uint32_t col, uint8_t a) {
-    fill_rounded_grad((int)(cx - 6.5f * s), (int)(cy - 11.0f * s), (int)(5 * s + 0.5f), (int)(4 * s + 0.5f), 2, col, col, a);
-    draw_line_f(cx - 3.5f * s, cy - 5.0f * s, cx - 5.5f * s, cy + 3.5f * s, 3.2f * s, col, a);
-    draw_line_f(cx - 5.0f * s, cy + 4.5f * s, cx + 5.0f * s, cy + 4.5f * s, 3.2f * s, col, a);
-}
-
-static void ico_wave(float x, float y0, float h, uint32_t col, uint8_t a) {
-    float px = x, py = y0;
-    for (int i = 1; i <= 8; i++) {
-        float t = (float)i / 8.0f;
-        float nx = x + 1.6f * sinf(t * 6.2832f), ny = y0 + h * t;
-        draw_line_f(px, py, nx, ny, 1.6f, col, a);
-        px = nx; py = ny;
-    }
-}
-
-static void ico_seat_heat(float cx, float cy, uint32_t col, uint8_t a) {
-    ico_seat(cx - 3, cy, 1.0f, col, a);
-    ico_wave(cx + 5, cy - 9, 9, col, a);
-    ico_wave(cx + 9.5f, cy - 9, 9, col, a);
-}
-
-static void ico_music(float cx, float cy, uint32_t col, uint8_t a) {
-    cx -= 1.5f;
-    draw_circle_f(cx - 5, cy + 6, 3.4f, col, a);
-    draw_circle_f(cx + 6, cy + 4, 3.4f, col, a);
-    draw_line_f(cx - 1.9f, cy + 6, cx - 1.9f, cy - 5.5f, ICO_STROKE, col, a);
-    draw_line_f(cx + 9.1f, cy + 4, cx + 9.1f, cy - 8, ICO_STROKE, col, a);
-    draw_line_f(cx - 1.9f, cy - 5.5f, cx + 9.1f, cy - 8, 3.4f, col, a);
-}
-
 static void ico_phone(float cx, float cy, uint32_t col, uint8_t a) {
     /* Classic handset, earpiece top-left, mouthpiece bottom-right */
     const float c = 0.7071f;
@@ -1355,28 +1551,13 @@ static void ico_apps(float cx, float cy, uint32_t col, uint8_t a) {
             fill_rounded_pill((int)(cx - 9 + gx * 10.5f), (int)(cy - 9 + gy * 10.5f), 8, 8, 2, col, a);
 }
 
-static void ico_wifi(float cx, float cy, uint32_t col, uint8_t a) {
-    draw_circle_f(cx, cy + 5, 1.6f, col, a);
-    draw_ring_arc(cx, cy + 5, 4.6f, 1.7f, 225, 90, col, a);
-    draw_ring_arc(cx, cy + 5, 8.2f, 1.7f, 225, 90, col, a);
-}
 
 static void ico_bt(float cx, float cy, uint32_t col, uint8_t a) {
     static const float p1[][2] = {{-3.5f, -3.5f}, {3.5f, 3.5f}, {0, 7}, {0, -7}, {3.5f, -3.5f}, {-3.5f, 3.5f}};
     ico_polyline(cx, cy, p1, 6, 1.5f, col, a);
 }
 
-static void ico_speaker(float cx, float cy, uint32_t col, uint8_t a) {
-    fill_rounded_pill((int)(cx - 6), (int)(cy - 2.5f), 3, 5, 1, col, a);
-    fill_tri_aa(cx - 4, cy - 2.5f, cx + 1, cy - 6.5f, cx + 1, cy + 6.5f, col, a);
-    fill_tri_aa(cx - 4, cy - 2.5f, cx + 1, cy + 6.5f, cx - 4, cy + 2.5f, col, a);
-    draw_ring_arc(cx + 1, cy, 5.0f, 1.4f, -50, 100, col, a);
-}
 
-static void ico_phone_small(float cx, float cy, uint32_t col, uint8_t a) {
-    stroke_rounded(cx - 4.5f, cy - 7.5f, 9, 15, 2.2f, 1.4f, col, a);
-    draw_line_f(cx - 1.5f, cy + 5, cx + 1.5f, cy + 5, 1.2f, col, a);
-}
 
 static void ico_battery_h(int x, int y, int pct, uint32_t col, uint8_t a) {
     stroke_rounded((float)x, (float)y, 21, 11, 3.0f, 1.3f, col, a);
@@ -1385,11 +1566,6 @@ static void ico_battery_h(int x, int y, int pct, uint32_t col, uint8_t a) {
     if (fw > 0) fill_rounded_pill(x + 3, y + 3, fw, 5, 1, col, a);
 }
 
-static void ico_avatar(float cx, float cy) {
-    fill_rounded_grad((int)cx - 11, (int)cy - 11, 22, 22, 11, 0xFFF5A35A, 0xFFDC6A28, 255);
-    draw_ring_arc(cx, cy, 6.5f, 1.6f, 0, 360, 0xFFFFF3E6, 230);
-    draw_circle_f(cx, cy, 2.6f, 0xFFFFF3E6, 240);
-}
 
 static void ico_spotify(float cx, float cy) {
     draw_circle_f(cx, cy, 8.0f, COL_GREEN, 255);
@@ -1398,29 +1574,11 @@ static void ico_spotify(float cx, float cy) {
     draw_ring_arc(cx, cy + 7.5f, 4.3f, 1.5f, 235, 70, 0xFF141A2E, 255);
 }
 
-/* Skip-15 glyph: dir -1 = back, +1 = forward */
-static void ico_play_outline(float cx, float cy, uint32_t col, uint8_t a) {
-    draw_line_f(cx - 5, cy - 8, cx + 8, cy, 2.0f, col, a);
-    draw_line_f(cx + 8, cy, cx - 5, cy + 8, 2.0f, col, a);
-    draw_line_f(cx - 5, cy + 8, cx - 5, cy - 8, 2.0f, col, a);
-}
-
-static void ico_pause(float cx, float cy, uint32_t col, uint8_t a) {
-    draw_line_f(cx - 4, cy - 7, cx - 4, cy + 7, 2.6f, col, a);
-    draw_line_f(cx + 4, cy - 7, cx + 4, cy + 7, 2.6f, col, a);
-}
-
-static void ico_target(float cx, float cy, uint32_t col, uint8_t a) {
-    draw_ring_arc(cx, cy, 9.5f, 1.6f, 0, 360, col, a);
-    draw_circle_f(cx, cy, 3.6f, col, a);
-}
-
 static void ico_suggest(float cx, float cy, uint32_t col, uint8_t a) {
     fill_tri_aa(cx - 7, cy, cx - 1, cy - 5.5f, cx - 1, cy + 5.5f, col, a);
     fill_rounded_pill((int)(cx - 2), (int)(cy - 2.5f), 9, 5, 1, col, a);
 }
 
-static void draw_degree(float x, float y, float r, uint32_t col) { draw_ring_arc(x, y, r, 1.6f, 0, 360, col, 255); }
 
 /* =========================================================================
  * FLAT NIGHT-MODE CITY MAP (baked once into an offscreen world buffer)
@@ -1653,8 +1811,8 @@ static void bake_world_map(void) {
     for (int i = 0; i < 4; i++) draw_poi(pink[i][0], pink[i][1], 1);
     for (int i = 0; i < 2; i++) draw_poi(orange[i][0], orange[i][1], 2);
 
-    draw_text_halo(1032, 392, "San Francisco", COL_WHITE, 15.0f, FACE_BOLD);
-    draw_text_halo(874, 612, "Daly City", 0xFFE2E6F0, 13.0f, FACE_MED);
+    text_halo(FONT_MAP_CITY, 1032, 392, "San Francisco", COL_WHITE);
+    text_halo(FONT_MAP_TOWN, 874, 612, "Daly City", 0xFFE2E6F0);
 
     /* Neighbourhoods (letter-spaced caps) and street names */
     static const struct { int x, y; const char *t; } hoods[] = {
@@ -1663,13 +1821,13 @@ static void bake_world_map(void) {
         int hx = hoods[i].x;
         for (const char *p = hoods[i].t; *p; p++) {
             char ch[2] = {*p, 0};
-            draw_text_halo(hx, hoods[i].y, ch, 0xFF98A1B8, 11.0f, FACE_MED);
-            hx += measure_text_ex(FACE_MED, ch, 11.0f) + 2;
+            text_halo(FONT_TINY, hx, hoods[i].y, ch, 0xFF98A1B8);
+            hx += text_w(FONT_TINY, ch) + 2;
         }
     }
-    draw_text_halo(1004, 486, "Geary Blvd", 0xFFB4BBCD, 11.0f, FACE_MED);
-    draw_text_halo(936, 610, "Lincoln Way", 0xFFB4BBCD, 11.0f, FACE_MED);
-    draw_text_halo(1205, 372, "Bay Bridge", 0xFFB4BBCD, 11.0f, FACE_MED);
+    text_halo(FONT_TINY, 1004, 486, "Geary Blvd", 0xFFB4BBCD);
+    text_halo(FONT_TINY, 936, 610, "Lincoln Way", 0xFFB4BBCD);
+    text_halo(FONT_TINY, 1205, 372, "Bay Bridge", 0xFFB4BBCD);
 
     set_canvas(backbuf, PW, PH);
 }
@@ -1679,7 +1837,104 @@ static uint8_t vig_a[PW];
 static uint32_t vig_col[PH];
 #define VIG_X1 620
 
+/* Screen-edge vignette (BMW iDrive X bezel falloff). Darkens the background only: it runs after the
+ * map / wallpaper and before any overlay. Sizes are fractions of the screen, strengths 0..1 of the
+ * vignette colour at the very edge. Set VIGNETTE_ENABLE 0 (or APACHEOS_VIGNETTE=0) to compare. */
+#ifndef VIGNETTE_ENABLE
+#define VIGNETTE_ENABLE          1
+#endif
+#define VIGNETTE_BOTTOM_SIZE     0.18f
+#define VIGNETTE_BOTTOM_STRENGTH 0.95f
+#define VIGNETTE_LEFT_SIZE       0.10f
+#define VIGNETTE_LEFT_STRENGTH   0.85f
+#define VIGNETTE_TOP_SIZE        0.12f
+#define VIGNETTE_TOP_STRENGTH    0.75f
+#define VIGNETTE_RIGHT_SIZE      0.06f
+#define VIGNETTE_RIGHT_STRENGTH  0.55f
+#ifndef VIGNETTE_COLOR
+#define VIGNETTE_COLOR           0xFF000000u
+#endif
+
+/* The edge combine 1 - (1-aL)(1-aR)(1-aT)(1-aB) is a product of a column term and a row term, so the
+ * keep-factor is separable: m(x, y) = col[x] * row[y], each in 0..256. */
+static uint16_t evig_col[PW], evig_row[PH];
+static int evig_on = VIGNETTE_ENABLE;
+static int evig_x0, evig_x1, evig_y0, evig_y1; /* untouched centre: [x0, x1) x [y0, y1) */
+
+static float evig_ramp(float d, float size, float strength) {
+    if (d >= size) return 0.0f;
+    float t = 1.0f - d / size;
+    return strength * t * t * (3.0f - 2.0f * t);
+}
+
+static void init_edge_vignette(void) {
+    const char *env = getenv("APACHEOS_VIGNETTE");
+    if (env) evig_on = atoi(env) != 0;
+    float ls = VIGNETTE_LEFT_SIZE * PW, rs = VIGNETTE_RIGHT_SIZE * PW;
+    float ts = VIGNETTE_TOP_SIZE * PH, bs = VIGNETTE_BOTTOM_SIZE * PH;
+    evig_x0 = 0; evig_x1 = PW; evig_y0 = 0; evig_y1 = PH;
+    for (int x = 0; x < PW; x++) {
+        float c = (float)x + 0.5f;
+        float k = (1.0f - evig_ramp(c, ls, VIGNETTE_LEFT_STRENGTH)) * (1.0f - evig_ramp(PW - c, rs, VIGNETTE_RIGHT_STRENGTH));
+        evig_col[x] = (uint16_t)lroundf(k * 256.0f);
+    }
+    for (int y = 0; y < PH; y++) {
+        float c = (float)y + 0.5f;
+        float k = (1.0f - evig_ramp(c, ts, VIGNETTE_TOP_STRENGTH)) * (1.0f - evig_ramp(PH - c, bs, VIGNETTE_BOTTOM_STRENGTH));
+        evig_row[y] = (uint16_t)lroundf(k * 256.0f);
+    }
+    while (evig_x0 < PW && evig_col[evig_x0] < 256) evig_x0++;
+    while (evig_x1 > evig_x0 && evig_col[evig_x1 - 1] < 256) evig_x1--;
+    while (evig_y0 < PH && evig_row[evig_y0] < 256) evig_y0++;
+    while (evig_y1 > evig_y0 && evig_row[evig_y1 - 1] < 256) evig_y1--;
+}
+
+/* 4x4 ordered-dither rounding bias (0..255) so the dark ramp shows no 8-bit steps. */
+static const uint8_t evig_dither[4][4] = {
+    {  8, 136,  40, 168 }, { 200,  72, 232, 104 },
+    { 56, 184,  24, 152 }, { 248, 120, 216,  88 }};
+
+/* out = (c*m + COLOR*(256-m) + bias) >> 8 per channel, R and B in one multiply. m is 0..256. */
+static void evig_span(uint32_t *row, int y, int x0, int x1) {
+    const uint32_t vrb = VIGNETTE_COLOR & 0xFF00FFu, vg = VIGNETTE_COLOR & 0x00FF00u;
+    uint32_t rm = evig_row[y];
+    const uint8_t *dr = evig_dither[y & 3];
+    for (int x = x0; x < x1; x++) {
+        uint32_t m = (evig_col[x] * rm + 128) >> 8; /* m == 256 reproduces c exactly: no branch */
+        uint32_t c = row[x], im = 256 - m, d = dr[x & 3];
+        uint32_t rb = (((c & 0xFF00FFu) * m + vrb * im + d * 0x010001u) >> 8) & 0xFF00FFu;
+        uint32_t g = (((c & 0x00FF00u) * m + vg * im + (d << 8)) >> 8) & 0x00FF00u;
+        row[x] = 0xFF000000u | rb | g;
+    }
+}
+
+typedef struct { int x0, x1, y0, y1; } evig_job;
+
+/* Rows are dealt round-robin to the cores (slice k takes y0+k, y0+k+4, ...) so the full-width
+ * top/bottom band rows are shared evenly. Only the edge bands are visited; the centre is skipped. */
+static void evig_rows(int k0, int k1, void *ctx) {
+    const evig_job *j = (const evig_job *)ctx;
+    for (int k = k0; k < k1; k++) {
+        for (int y = j->y0 + k; y < j->y1; y += 4) {
+            uint32_t *row = &backbuf[y * PW];
+            if (y < evig_y0 || y >= evig_y1) { evig_span(row, y, j->x0, j->x1); continue; }
+            int a1 = j->x1 < evig_x0 ? j->x1 : evig_x0, b0 = j->x0 > evig_x1 ? j->x0 : evig_x1;
+            if (j->x0 < a1) evig_span(row, y, j->x0, a1);
+            if (b0 < j->x1) evig_span(row, y, b0, j->x1);
+        }
+    }
+}
+
+/* Pixel-space clip [x0, x1) x [y0, y1). */
+static void apply_edge_vignette_px(int x0, int x1, int y0, int y1) {
+    if (!evig_on || x1 <= x0 || y1 <= y0) return;
+    evig_job j = {x0, x1, y0, y1};
+    if ((x1 - x0) * (y1 - y0) >= 65536) par_for(4, evig_rows, &j);
+    else evig_rows(0, 4, &j);
+}
+
 static void init_vignette(void) {
+    init_edge_vignette();
     for (int x = 0; x < PW; x++) {
         float t = (((float)x + 0.5f) / SS - 440.0f) / 180.0f;
         if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
@@ -1776,25 +2031,22 @@ static void render_map(int aa_live) {
 }
 
 static void apply_vignette_clip(int x0, int x1, int y0, int y1) {
-    if (x1 > VIG_X1) x1 = VIG_X1;
+    int px1 = x1 > VIG_X1 ? VIG_X1 : x1;
     for (int y = y0 * SS; y < y1 * SS; y++) {
         uint32_t *row = &backbuf[y * PW];
         uint32_t c = vig_col[y];
-        for (int x = x0 * SS; x < x1 * SS; x++) row[x] = mix_px(row[x], c, vig_a[x]);
+        for (int x = x0 * SS; x < px1 * SS; x++) row[x] = mix_px(row[x], c, vig_a[x]);
     }
+    apply_edge_vignette_px(x0 * SS, x1 * SS, y0 * SS, y1 * SS);
 }
 
 static void apply_vignette(void) {
-    for (int y = 0; y < 512 * SS; y++) {
+    for (int y = 0; y < PH; y++) {
         uint32_t *row = &backbuf[y * PW];
         uint32_t c = vig_col[y];
         for (int x = 0; x < VIG_X1 * SS; x++) row[x] = mix_px(row[x], c, vig_a[x]);
     }
-    for (int y = 0; y < 44 * SS; y++) {
-        uint32_t a = (uint32_t)(110 * (44 * SS - y) / (44 * SS));
-        uint32_t *row = &backbuf[y * PW];
-        for (int x = 0; x < PW; x++) row[x] = mix_px(row[x], 0xFF0E1222, a);
-    }
+    apply_edge_vignette_px(0, PW, 0, PH);
 }
 
 /* =========================================================================
@@ -1811,98 +2063,44 @@ static inline float slab_cov(int px, int py, int x, int y, int w, int h, int r) 
     return cov <= 0.0f ? 0.0f : (cov > 1.0f ? 1.0f : cov);
 }
 
-/* iDrive X slab in frozen glass: parallelogram (rows lean right going down), a translucent BMW-blue
- * body (the frosted map shows through it, see wg_blit_card), a liquid sheen across the upper left,
- * a luminous L-shaped bevel down the left and along the bottom, a specular rim and a soft shadow.
+/* iDrive X slab in matte graphite: parallelogram (rows lean right going down), a near-opaque dark
+ * diagonal fill, a matte BMW-blue bevel down the left, a 1px catch-light along the top and left
+ * edges, a thin thickness strip along the bottom and a soft offset drop shadow (CARD_* theme).
  * x..x+w is the full column. */
 static void draw_slab_card(int x, int y, int w, int h, int r) {
-    x *= SS; y *= SS; w *= SS; h *= SS; r *= SS;
-    const float s = CARD_SKEW;
+    x *= SS; y *= SS; w *= SS; h *= SS;
+    const float s = CARD_SKEW, R = (float)(r * SS);
     float wb = w - s * h, hw = wb * 0.5f, hh = h * 0.5f, cx = x + hw, cy = y + hh;
-    const float sdy = 6.0f * SS, sr = 16.0f * SS;
-    for (int yy = y - 4 * SS; yy < y + h + 22 * SS; yy++) {
-        float off = s * ((float)yy + 0.5f - y);
-        for (int xx = x - 10 * SS; xx < x + w + 10 * SS; xx++) {
-            float xs = (float)xx + 0.5f - off;
-            float d = rrect_sdf(xs + s * sdy, (float)yy + 0.5f, cx, cy + sdy, hw, hh, (float)r) + 4.0f * SS;
-            if (d >= sr || d <= 0.0f) continue;
-            float k = 1.0f - d / sr;
-            blend_px(xx, yy, 0xFF01040C, (uint8_t)(k * k * k * 120.0f));
+    const float sdx = CARD_SHADOW_DX * SS, sdy = CARD_SHADOW_DY * SS, sb = CARD_SHADOW_BLUR * SS * 0.5f;
+    for (int yy = (int)(y + sdy - sb) - 1; yy < (int)(y + h + sdy + sb) + 1; yy++) {
+        float py = (float)yy + 0.5f, off = s * (py - y), soff = s * (py - y - sdy);
+        for (int xx = (int)(x + off - sb) - 2; xx < (int)(x + off + wb + sdx + sb) + 2; xx++) {
+            float ds = rrect_sdf((float)xx + 0.5f - soff - sdx, py, cx, cy + sdy, hw, hh, R);
+            if (ds >= sb) continue;
+            float k = 0.5f - ds / (2.0f * sb);
+            if (k > 1.0f) k = 1.0f;
+            k = k * k * (3.0f - 2.0f * k);
+            float c = 0.5f - rrect_sdf((float)xx + 0.5f - off, py, cx, cy, hw, hh, R);
+            c = c <= 0.0f ? 0.0f : (c > 1.0f ? 1.0f : c);
+            blend_px(xx, yy, 0xFF000000, (uint8_t)(k * (1.0f - c) * CARD_SHADOW_ALPHA));
         }
     }
-    const float gx = 0.78f * wb, gy = 0.80f * h, gr = 0.60f * wb;
     for (int yy = y; yy < y + h; yy++) {
         float off = s * ((float)yy + 0.5f - y);
-        float ty = (float)(yy - y) / (float)(h - 1);
-        float by = (float)(y + h - 1 - yy), fy = (float)(yy - y);
-        float lw = (3.0f + 1.0f * ty) * SS, bw = 2.5f * SS;
+        float ty = (float)(yy - y) / (float)(h - 1), fy = (float)(yy - y), by = (float)(y + h - 1 - yy);
         int xa = (int)(x + off) - 1, xb = (int)(x + off + wb) + 2;
         for (int xx = xa; xx < xb; xx++) {
             float xs = (float)xx + 0.5f - off;
-            float d = rrect_sdf(xs, (float)yy + 0.5f, cx, cy, hw, hh, (float)r);
-            float cov = 0.5f - d;
+            float cov = 0.5f - rrect_sdf(xs, (float)yy + 0.5f, cx, cy, hw, hh, R);
             if (cov <= 0.0f) continue;
             if (cov > 1.0f) cov = 1.0f;
-            float lx = xs - x, tx = lx / wb;
-            float t = 0.55f * ty + 0.45f * tx;
-            uint32_t fc = lerp_col(COL_GLASS_TOP, COL_GLASS_BOT, t > 1.0f ? 1.0f : t);
-            /* BMW-blue light pooling in the lower right, like light passing through the glass */
-            float ddx = lx - gx, ddy = fy - gy, g = 1.0f - sqrtf(ddx * ddx + ddy * ddy) / gr;
-            if (g > 0.0f) fc = lerp_col(fc, COL_BMW_SKY, g * g * 0.55f);
-            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * 128.0f));
-            /* liquid sheen: a soft diagonal wash over the upper left and one thin streak */
-            float diag = ty + 0.55f * tx;
-            if (diag < 0.48f) {
-                float k = 1.0f - diag / 0.48f;
-                blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * k * k * 40.0f));
-            }
-            float st = fabsf(diag - 0.56f);
-            if (st < 0.012f) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (1.0f - st / 0.012f) * 16.0f));
-            /* L-shaped luminous bevel: distance into the slab from its left side and from its bottom */
-            float in_l = lx, in_b = by;
-            if (in_l < lw || in_b < bw) {
-                uint32_t ec = in_l < lw ? lerp_col(COL_BMW_ICE, COL_BMW_SKY, ty * 0.8f)
-                                        : lerp_col(COL_BMW_SKY, COL_BMW_DEEP, tx);
-                float ea = in_l < lw ? 225.0f : (1.0f - 0.45f * tx) * 215.0f;
-                blend_px(xx, yy, ec, (uint8_t)(cov * ea));
-                if (in_l < 1.2f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * 150.0f * (1.0f - ty * 0.6f)));
-            } else if (in_l < lw + 1.0f * SS || in_b < bw + 1.0f * SS) {
-                blend_px(xx, yy, 0xFF04122E, (uint8_t)(cov * 110.0f));
-            } else {
-                if (in_l < lw + 12.0f * SS) {
-                    float k = 1.0f - (in_l - lw) / (12.0f * SS);
-                    blend_px(xx, yy, COL_BMW_ICE, (uint8_t)(cov * k * k * 34.0f));
-                }
-                /* specular rim: bright along the top, fading down the right */
-                if (fy < 1.4f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (215.0f - 140.0f * tx)));
-                else if (d > -1.1f * SS) blend_px(xx, yy, COL_GLASS_ICE, (uint8_t)(cov * (ty < 0.5f ? 130.0f - 120.0f * ty : 70.0f)));
-            }
-        }
-    }
-}
-
-/* Frosted-glass parallelogram key (same lean as the slab): w is the width of each row, the top row
- * starts at x. Translucent icy fill, top specular line, ice-blue left edge and a hairline rim. */
-static void fill_skew_tile(int x, int y, int w, int h, int r, uint32_t c_top, uint32_t c_bot, uint8_t a) {
-    const float s = CARD_SKEW;
-    float fx = (float)(x * SS), fy = (float)(y * SS), fw = (float)(w * SS), fh = (float)(h * SS);
-    float hw = fw * 0.5f, hh = fh * 0.5f, cx = fx + hw, cy = fy + hh;
-    for (int yy = (int)fy; yy < (int)(fy + fh); yy++) {
-        float off = s * ((float)yy + 0.5f - fy);
-        float ty = ((float)yy - fy) / (fh - 1.0f);
-        uint32_t c = lerp_col(c_top, c_bot, ty);
-        uint8_t ba = (uint8_t)(a * (1.0f - 0.45f * ty));
-        for (int xx = (int)(fx + off) - 1; xx < (int)(fx + off + fw) + 2; xx++) {
-            float lx = (float)xx + 0.5f - off;
-            float d = rrect_sdf(lx, (float)yy + 0.5f, cx, cy, hw, hh, (float)(r * SS));
-            float cov = 0.5f - d;
-            if (cov <= 0.0f) continue;
-            if (cov > 1.0f) cov = 1.0f;
-            blend_px(xx, yy, dither_px(xx, yy, c), (uint8_t)(cov * ba));
-            if (ty < 0.5f) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (1.0f - ty * 2.0f) * (1.0f - ty * 2.0f) * 22.0f));
-            if ((float)yy - fy < 1.2f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * 170.0f));
-            else if (lx - fx < 2.0f * SS) blend_px(xx, yy, COL_BMW_ICE, (uint8_t)(cov * 190.0f));
-            else if (d > -1.1f * SS) blend_px(xx, yy, COL_WHITE, (uint8_t)(cov * (60.0f - 40.0f * ty)));
+            float lx = xs - x, t = 0.5f * ty + 0.5f * (lx / wb);
+            uint32_t fc = lerp_col(CARD_FILL_TOP, CARD_FILL_BOTTOM, t > 1.0f ? 1.0f : t);
+            if (by < CARD_THICK_H * SS) fc = lerp_col(fc, CARD_THICK_COL, 0.75f);
+            if (lx < CARD_ACCENT_W * SS) fc = lerp_col(fc, CARD_ACCENT, CARD_ACCENT_ALPHA / 255.0f);
+            blend_px(xx, yy, dither_px(xx, yy, fc), (uint8_t)(cov * CARD_ALPHA));
+            if (fy < 1.0f * SS || lx < 1.0f * SS)
+                blend_px(xx, yy, CARD_EDGE_HIGHLIGHT, (uint8_t)(cov * CARD_EDGE_HL_ALPHA));
         }
     }
 }
@@ -1945,32 +2143,135 @@ static void glass_button(int x, int y, int w, int h, int r) {
 
 static void open_charging(void);
 
+/* ---- Status bar (iDrive X): one thin row straight on the background, no pills; the edge vignette
+ * keeps it readable. Left: low-beam indicator, then the open app's name over its content column.
+ * Right, edge-to-edge evenly spaced on one centre line: outside temp, [bell], speaker, Bluetooth,
+ * vehicle (battery), phone link, profile, clock. A pull-down handle sits centred at the very top. ---- */
+#define STATUS_CY        18    /* shared centre line of every item */
+#define STATUS_MARGIN    18    /* screen edge to the headlight glyph = clock to the screen edge */
+#define STATUS_GAP       16    /* edge-to-edge spacing between right-hand items */
+#define STATUS_ICON_A    230   /* ~90% white */
+#define STATUS_STROKE    1.5f
+#define STATUS_AVATAR_R  9.0f
+#define STATUS_LAMP_COL  0xFF3DDC84
+#define HANDLE_W         36
+#define HANDLE_H         3
+#define HANDLE_Y         3
+#define HANDLE_ALPHA     64    /* white at 25% */
+
+/* ISO low-beam tell-tale: a "D" lamp with four beams slanting down to the left; x0 is its left edge */
+static void st_lowbeam(float x0, float cy, uint32_t col) {
+    const float t = 1.3f, lx = x0 + 9.0f, r = 5.5f;
+    draw_line_f(lx, cy - r, lx, cy + r, t, col, 255);
+    draw_line_f(lx, cy - r, lx + 3.0f, cy - r, t, col, 255);
+    draw_line_f(lx, cy + r, lx + 3.0f, cy + r, t, col, 255);
+    draw_ring_arc(lx + 3.0f, cy, r, t, 270.0f, 180.0f, col, 255);
+    for (int i = 0; i < 4; i++) {
+        float y = cy - 4.5f + 3.0f * (float)i;
+        draw_line_f(x0 + 6.5f, y, x0 + 0.5f, y + 2.2f, t, col, 255);
+    }
+}
+
+static void st_speaker(float cx, float cy, uint32_t col, uint8_t a) {
+    static const float p[][2] = {{-5.0f, -2.6f}, {-1.8f, -2.6f}, {2.6f, -6.5f}, {2.6f, 6.5f}, {-1.8f, 2.6f}, {-5.0f, 2.6f}, {-5.0f, -2.6f}};
+    ico_polyline(cx, cy, p, 7, STATUS_STROKE, col, a);
+}
+
+static void st_phone(float cx, float cy, uint32_t col, uint8_t a) {
+    stroke_rounded(cx - 4.0f, cy - 7.0f, 8.0f, 14.0f, 2.0f, STATUS_STROKE, col, a);
+    draw_line_f(cx - 1.2f, cy + 4.6f, cx + 1.2f, cy + 4.6f, 1.2f, col, a);
+}
+
+static void st_bell(float cx, float cy, uint32_t col, uint8_t a) {
+    draw_ring_arc(cx, cy - 1.5f, 4.2f, STATUS_STROKE, 180.0f, 180.0f, col, a);
+    draw_line_f(cx - 4.2f, cy - 1.5f, cx - 4.6f, cy + 3.6f, STATUS_STROKE, col, a);
+    draw_line_f(cx + 4.2f, cy - 1.5f, cx + 4.6f, cy + 3.6f, STATUS_STROKE, col, a);
+    draw_line_f(cx - 6.0f, cy + 3.8f, cx + 6.0f, cy + 3.8f, STATUS_STROKE, col, a);
+    draw_ring_arc(cx, cy + 4.6f, 1.8f, STATUS_STROKE, 0.0f, 180.0f, col, a);
+}
+
+/* Round profile picture: neutral grey head-and-shoulders silhouette (no user photo yet) */
+static void st_avatar(float cx, float cy, float r) {
+    const uint32_t bg = 0xFF4A515C, fg = 0xFFB4BAC4;
+    float X = cx * SS, Y = cy * SS, R = r * SS;
+    for (int yy = (int)(Y - R) - 1; yy <= (int)(Y + R) + 1; yy++) {
+        for (int xx = (int)(X - R) - 1; xx <= (int)(X + R) + 1; xx++) {
+            int in = 0, fig = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                for (int sx = 0; sx < 4; sx++) {
+                    float px = ((float)xx + (sx + 0.5f) / 4.0f - X) / R, py = ((float)yy + (sy + 0.5f) / 4.0f - Y) / R;
+                    if (px * px + py * py > 1.0f) continue;
+                    in++;
+                    float hy = py + 0.22f, sh = py - 0.92f;
+                    if (px * px + hy * hy < 0.36f * 0.36f || (px * px) / 0.5f + sh * sh < 0.5f) fig++;
+                }
+            }
+            if (!in) continue;
+            blend_px(xx, yy, mix_px(bg, fg, (uint32_t)(fig * 255 / in)), (uint8_t)(in * 255 / 16));
+        }
+    }
+}
+
+static const char *app_title(int view, int *x) {
+    switch (view) {
+    case VIEW_PHONE:   *x = 124; return "Telephone";
+    case VIEW_MEDIA:   *x = 124; return (link_up() && media_app[0]) ? media_app : "Media";
+    case VIEW_SYSTEM:  *x = 68;  return "Settings";
+    case VIEW_VEHICLE: *x = 68;  return "Vehicle";
+    case VIEW_NOTIFS:  *x = 68;  return "Notifications";
+    case VIEW_APPS:    *x = 100; return "Apps";
+    case VIEW_SPORT:   *x = 64;  return "Sport";
+    default:           return NULL;
+    }
+}
+
 static void draw_status_bar(int bat_pct, float temp_c) {
-    /* Top-left drive-ready indicator */
-    stroke_rounded(16, 13, 25, 12, 3.0f, 1.4f, 0xFF3DDC84, 255);
-    fill_rounded_pill(20, 17, 7, 4, 1, 0xFF3DDC84, 255);
-    fill_rounded_pill(30, 17, 7, 4, 1, 0xFF3DDC84, 255);
-
-    const int cy = 21;
-    ico_phone_small(784, cy, COL_WHITE, 230);
+    const int cy = STATUS_CY;
     char s[32];
-    snprintf(s, sizeof(s), "%.0f", temp_c);
-    int tx = 798;
-    draw_text_b(tx, text_top_for_cy(cy, 15.0f), s, COL_WHITE, 15.0f);
-    int tw = measure_text_ex(FACE_BOLD, s, 15.0f);
-    draw_degree(tx + tw + 3.5f, cy - 4.5f, 2.0f, COL_WHITE);
-    draw_text_sz(tx + tw + 7, text_top_for_cy(cy + 1, 12.0f), "c", COL_WHITE, 12.0f);
-    ico_speaker(852, cy, COL_WHITE, 230);
-    ico_bt(876, cy, COL_WHITE, 235);
-    ico_wifi(899, cy - 1, COL_WHITE, 235);
-    ico_battery_h(916, cy - 5, bat_pct, COL_WHITE, 230);
-    if (hit_box(906, 2, 40, 38)) open_charging();
-    ico_avatar(954, cy);
+    fill_rounded_pill(W / 2 - HANDLE_W / 2, HANDLE_Y, HANDLE_W, HANDLE_H, HANDLE_H / 2, COL_WHITE, HANDLE_ALPHA);
+    st_lowbeam(STATUS_MARGIN, cy, STATUS_LAMP_COL);
 
+    int tx = 0;
+    const char *title = app_title(current_view, &tx);
+    if (title) {
+        text_draw(FONT_STATUS, tx, text_top(FONT_STATUS, cy), title);
+        if (current_view == VIEW_MEDIA && link_up() && media_title[0])
+            draw_circle_f(tx + text_wf(FONT_STATUS, title) + 10.0f, cy, 3.0f, media_playing ? STATUS_LAMP_COL : COL_MUTED, 255);
+    }
+
+    /* Right group, laid out from the clock leftwards */
+    const uint32_t ic = COL_WHITE;
+    int up = link_up();
+    float x = (float)(W - STATUS_MARGIN);
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
     snprintf(s, sizeof(s), "%02d:%02d", tm ? tm->tm_hour : 1, tm ? tm->tm_min : 41);
-    draw_text_ex(FACE_MED, 1006 - measure_text_ex(FACE_MED, s, 15.0f), text_top_for_cy(cy, 15.0f), s, COL_WHITE, 15.0f, 255);
+    x -= text_wf(FONT_STATUS, s);
+    text_draw(FONT_STATUS, (int)lroundf(x), text_top(FONT_STATUS, cy), s);
+
+    x -= STATUS_GAP + STATUS_AVATAR_R;
+    st_avatar(x, cy, STATUS_AVATAR_R);
+    x -= STATUS_AVATAR_R + STATUS_GAP + 4.0f;
+    st_phone(x, cy, ic, up ? STATUS_ICON_A : 100);
+    if (hit_box((int)x - 14, 0, 28, 38)) current_view = VIEW_PHONE;
+    x -= 4.0f + STATUS_GAP + 24.0f;
+    ico_battery_h((int)lroundf(x), cy - 5, bat_pct, ic, STATUS_ICON_A);
+    if (hit_box((int)x - 8, 0, 40, 38)) open_charging();
+    x -= STATUS_GAP + 3.5f;
+    ico_bt(x, cy, ic, STATUS_ICON_A);
+    x -= 3.5f + STATUS_GAP + 2.6f;
+    st_speaker(x, cy, ic, STATUS_ICON_A);
+    x -= 5.0f + STATUS_GAP;
+    if (up && link_shm->notif_count) {
+        x -= 6.0f;
+        st_bell(x, cy, ic, STATUS_ICON_A);
+        draw_circle_f(x + 4.5f, cy - 5.5f, 2.2f, COL_TXT_ACTIVE, 255);
+        if (hit_box((int)x - 14, 0, 28, 38)) current_view = VIEW_NOTIFS;
+        x -= 6.0f + STATUS_GAP;
+    }
+    snprintf(s, sizeof(s), "%.0f", temp_c);
+    int vw = text_value_unit(FONT_STATUS, FONT_STATUS_UNIT, 0, cy, s, "°c", 0, 0, 0);
+    text_value_unit(FONT_STATUS, FONT_STATUS_UNIT, (int)lroundf(x) - vw, cy, s, "°c", text_styles[FONT_STATUS].col, 255, 1);
 }
 
 /* ---- Icons rasterised from SVG (tools/icons) ---- */
@@ -2051,34 +2352,145 @@ static void build_view_bg(int media) {
                 float g = 1.0f - d / 0.8f;
                 if (g > 0) c = mix_px(c, 0xFF1B3570, (uint32_t)(g * g * 150.0f));
             }
-            float e = fminf(fminf(fx, 1.0f - fx) * 3.0f, fminf(fy, 1.0f - fy) * 4.0f);
-            if (e < 1.0f) c = mix_px(c, 0xFF000000, (uint32_t)((1.0f - e) * 110.0f));
             view_bg[y * PW + x] = dither_px(x, y, c);
         }
     }
 }
 
+/* ---- Bottom bar (iDrive X climate + dock). No band or pill: thin white glyphs sit straight on the
+ * screen content over a soft bottom scrim. Geometry measured off the iDrive X reference, scaled to
+ * 1024 px wide; tune here. ---- */
+#define BAR_TOP              512   /* top of the dock layer; content above is untouched */
+#define BAR_CY               560   /* shared centre line of icons and temperatures */
+#define BAR_HIT_Y            (BAR_TOP + 4)
+#define BAR_HIT_H            (H - BAR_HIT_Y)
+#define ICON_SIZE            18.0f /* dock glyph box */
+#define ICON_STROKE          1.6f
+#define ICON_ALPHA           230   /* ≈ 90 % white */
+#define DOCK_COUNT           7
+#define DOCK_SPACING         57
+#define DOCK_CX              (W / 2) /* Home (index 3) sits on the screen centre */
+#define DOCK_HIT_W           54
+#define TEMP_ALPHA           240
+#define SIGN_LEN             10.0f /* "–" / "+" glyph length */
+#define CLIM_L_X             147   /* driver group: x of its "–" */
+#define CLIM_R_X             (W - 147 - CLIM_PLUS_DX) /* passenger group mirrors it */
+#define CLIM_TEMP_DX         59    /* "21.0°" centre, from the "–" */
+#define CLIM_SEAT_DX         110   /* seat glyph centre */
+#define CLIM_PLUS_DX         143   /* "+" centre */
+#define CLIM_HIT_W           48
+#define SEAT_ICON_X          98    /* small seat / vehicle-settings glyph, far left */
+#define UNDERLINE_DY         15    /* underline centre below BAR_CY */
+#define UNDERLINE_THICKNESS  2.0f
+#define UNDERLINE_GAP        2.0f
+#define UNDERLINE_SPLIT_DX   72    /* blue/red split, from the "–" */
+
 static void climate_hits(int x0, float *target) {
-    if (hit_box(x0 - 8, 518, 44, 78)) { *target -= 0.5f; if (*target < 16.0f) *target = 16.0f; }
-    if (hit_box(x0 + 140, 518, 44, 78)) { *target += 0.5f; if (*target > 28.0f) *target = 28.0f; }
+    if (hit_box(x0 - CLIM_HIT_W / 2, BAR_HIT_Y, CLIM_HIT_W, BAR_HIT_H)) { *target -= 0.5f; if (*target < 16.0f) *target = 16.0f; }
+    if (hit_box(x0 + CLIM_PLUS_DX - CLIM_HIT_W / 2, BAR_HIT_Y, CLIM_HIT_W, BAR_HIT_H)) { *target += 0.5f; if (*target > 28.0f) *target = 28.0f; }
+}
+
+/* Thin seat in side profile, facing right: headrest, reclined back, cushion */
+static void bar_seat(float cx, float cy, uint32_t col, uint8_t a) {
+    static const float back[][2] = {{-2.6f, -3.0f}, {-4.4f, 5.2f}, {4.6f, 5.2f}};
+    ico_polyline(cx, cy, back, 3, ICON_STROKE, col, a);
+    draw_line_f(cx - 2.6f, cy - 7.4f, cx - 1.6f, cy - 5.6f, ICON_STROKE + 0.6f, col, a);
+}
+
+static void bar_wave(float x, float y0, float h, uint32_t col, uint8_t a) {
+    float px = x, py = y0;
+    for (int i = 1; i <= 8; i++) {
+        float t = (float)i / 8.0f, nx = x + 1.2f * sinf(t * 6.2832f), ny = y0 + h * t;
+        draw_line_f(px, py, nx, ny, 1.3f, col, a);
+        px = nx; py = ny;
+    }
+}
+
+static void bar_seat_heat(float cx, float cy, uint32_t col, uint8_t a) {
+    bar_seat(cx - 3.0f, cy, col, a);
+    bar_wave(cx + 4.5f, cy - 7.0f, 7.0f, col, a);
+    bar_wave(cx + 8.0f, cy - 7.0f, 7.0f, col, a);
 }
 
 static void draw_climate_group(int x0, float temp, int right_side) {
-    const int cy = 552;
-    draw_line_f(x0 + 8, cy, x0 + 18, cy, 1.6f, COL_WHITE, 220);
+    const float cy = (float)BAR_CY, sl = SIGN_LEN * 0.5f;
+    draw_line_f(x0 - sl, cy, x0 + sl, cy, ICON_STROKE * 0.85f, COL_WHITE, ICON_ALPHA);
     char t[16];
     snprintf(t, sizeof(t), "%.1f", temp);
-    int tw = measure_text_ex(FACE_LIGHT, t, 26.0f);
-    int tcx = x0 + 70;
-    draw_text_ex(FACE_LIGHT, tcx - tw / 2, text_top_for_cy(cy, 26.0f), t, COL_WHITE, 26.0f, 255);
-    draw_degree(tcx + tw / 2 + 4.5f, cy - 8.0f, 2.4f, COL_WHITE);
-    if (right_side) ico_seat((float)(x0 + 128), (float)cy + 1, 0.9f, COL_WHITE, 235);
-    else ico_seat_heat((float)(x0 + 128), (float)cy, COL_WHITE, 235);
-    draw_line_f(x0 + 158, cy, x0 + 168, cy, 1.6f, COL_WHITE, 220);
-    draw_line_f(x0 + 163, cy - 5, x0 + 163, cy + 5, 1.6f, COL_WHITE, 220);
-    /* Blue (cool) under the set-point, red (warm) under the seat, as on iDrive */
-    fill_rounded_pill(x0 + 4, 570, 84, 3, 1, COL_CLIM_BLUE, 255);
-    fill_rounded_pill(x0 + 92, 570, 80, 3, 1, COL_CLIM_RED, 255);
+    /* "21.0" + small raised "°", centred as one unit on the set-point slot */
+    int tw = text_value_unit(FONT_TEMP, FONT_TEMP_UNIT, 0, BAR_CY, t, "°", 0, 0, 0);
+    text_value_unit(FONT_TEMP, FONT_TEMP_UNIT, x0 + CLIM_TEMP_DX - tw / 2, BAR_CY, t, "°", text_styles[FONT_TEMP].col, TEMP_ALPHA, 1);
+    if (right_side) bar_seat((float)(x0 + CLIM_SEAT_DX), cy, COL_WHITE, ICON_ALPHA);
+    else bar_seat_heat((float)(x0 + CLIM_SEAT_DX), cy, COL_WHITE, ICON_ALPHA);
+    float px = (float)(x0 + CLIM_PLUS_DX);
+    draw_line_f(px - sl, cy, px + sl, cy, ICON_STROKE * 0.85f, COL_WHITE, ICON_ALPHA);
+    draw_line_f(px, cy - sl, px, cy + sl, ICON_STROKE * 0.85f, COL_WHITE, ICON_ALPHA);
+    /* Blue (cool) under "–" and the set-point, red (warm) under the seat and "+", as on iDrive */
+    float uy = cy + UNDERLINE_DY, ut = UNDERLINE_THICKNESS, ux0 = x0 - sl, ux1 = px + sl;
+    float us = (float)(x0 + UNDERLINE_SPLIT_DX), g = UNDERLINE_GAP * 0.5f;
+    draw_line_f(ux0 + ut * 0.5f, uy, us - g - ut * 0.5f, uy, ut, COL_CLIM_BLUE, 255);
+    draw_line_f(us + g + ut * 0.5f, uy, ux1 - ut * 0.5f, uy, ut, COL_CLIM_RED, 255);
+}
+
+/* Dock glyphs: one ICON_SIZE box, ICON_STROKE weight, drawn as vectors so they stay crisp at 2x.
+ * Coordinates are on an 18-unit grid scaled by k. */
+#define BAR_K (ICON_SIZE / 18.0f)
+static void bar_music(float cx, float cy, uint32_t col, uint8_t a) {
+    const float k = BAR_K, l = cx - 3.4f * k, r = cx + 5.8f * k;
+    draw_line_f(l, cy + 5.0f * k, l, cy - 5.6f * k, ICON_STROKE, col, a);
+    draw_line_f(r, cy + 3.2f * k, r, cy - 7.6f * k, ICON_STROKE, col, a);
+    draw_line_f(l, cy - 5.8f * k, r, cy - 7.8f * k, 2.8f * k, col, a);
+    draw_circle_f(l - 2.5f * k, cy + 5.4f * k, 2.9f * k, col, a);
+    draw_circle_f(r - 2.5f * k, cy + 3.6f * k, 2.9f * k, col, a);
+}
+
+static void bar_nav(float cx, float cy, uint32_t col, uint8_t a) {
+    /* cursor arrow, tip up-left */
+    const float k = BAR_K, tx = cx - 6.6f * k, ty = cy - 7.6f * k;
+    fill_tri_aa(tx, ty, cx + 7.6f * k, cy - 1.2f * k, cx + 0.8f * k, cy + 0.8f * k, col, a);
+    fill_tri_aa(tx, ty, cx + 0.8f * k, cy + 0.8f * k, cx - 1.4f * k, cy + 8.2f * k, col, a);
+}
+
+static void bar_phone(float cx, float cy, uint32_t col, uint8_t a) {
+    /* handset: one arc, earpiece top-left, mouthpiece bottom-right */
+    const float k = BAR_K, ox = cx + 5.4f * k, oy = cy - 5.4f * k, r = 10.6f * k;
+    draw_ring_arc(ox, oy, r, ICON_STROKE + 0.3f, 92.0f, 86.0f, col, a);
+    draw_line_f(ox - r + 0.2f * k, oy - 0.6f * k, ox - r + 3.4f * k, oy - 0.6f * k, 3.6f * k, col, a);
+    draw_line_f(ox + 0.6f * k, oy + r - 0.2f * k, ox + 0.6f * k, oy + r - 3.4f * k, 3.6f * k, col, a);
+}
+
+static void bar_home(float cx, float cy, uint32_t col, uint8_t a) {
+    const float k = BAR_K;
+    fill_tri_aa(cx - 9.4f * k, cy - 0.4f * k, cx, cy - 8.8f * k, cx + 9.4f * k, cy - 0.4f * k, col, a);
+    draw_line_f(cx - 4.8f * k, cy + 0.6f * k, cx + 4.8f * k, cy + 0.6f * k, 4.0f * k, col, a);
+    draw_line_f(cx - 4.8f * k, cy + 0.6f * k, cx - 4.8f * k, cy + 6.6f * k, 4.0f * k, col, a);
+    draw_line_f(cx + 4.8f * k, cy + 0.6f * k, cx + 4.8f * k, cy + 6.6f * k, 4.0f * k, col, a);
+}
+
+static void bar_fan(float cx, float cy, uint32_t col, uint8_t a) {
+    const float k = BAR_K;
+    for (int b = 0; b < 4; b++) {
+        float t0 = (b * 90.0f - 40.0f) * 0.0174533f, t1 = t0 + 0.95f, tm = (t0 + t1) * 0.5f;
+        fill_tri_aa(cx, cy, cx + 6.4f * k * cosf(t0), cy + 6.4f * k * sinf(t0), cx + 6.4f * k * cosf(t1), cy + 6.4f * k * sinf(t1), col, a);
+        draw_circle_f(cx + 5.6f * k * cosf(tm), cy + 5.6f * k * sinf(tm), 3.1f * k, col, a);
+    }
+    draw_circle_f(cx, cy, 2.4f * k, col, a);
+}
+
+static void bar_car(float cx, float cy, uint32_t col, uint8_t a) {
+    const float k = BAR_K;
+    const float roof[][2] = {{-7.0f * k, -0.8f * k}, {-5.2f * k, -6.0f * k}, {5.2f * k, -6.0f * k}, {7.0f * k, -0.8f * k}};
+    ico_polyline(cx, cy, roof, 4, ICON_STROKE, col, a);
+    stroke_rounded(cx - 9.0f * k, cy - 1.0f * k, 18.0f * k, 7.0f * k, 2.2f * k, ICON_STROKE, col, a);
+    draw_circle_f(cx - 5.2f * k, cy + 2.5f * k, 1.4f * k, col, a);
+    draw_circle_f(cx + 5.2f * k, cy + 2.5f * k, 1.4f * k, col, a);
+    draw_line_f(cx - 6.8f * k, cy + 6.4f * k, cx - 6.8f * k, cy + 7.8f * k, 2.6f * k, col, a);
+    draw_line_f(cx + 6.8f * k, cy + 6.4f * k, cx + 6.8f * k, cy + 7.8f * k, 2.6f * k, col, a);
+}
+
+static void bar_more(float cx, float cy, uint32_t col, uint8_t a) {
+    const float k = BAR_K;
+    for (int b = -1; b <= 1; b++) draw_line_f(cx + (b * 8.6f - 1.6f) * k, cy, cx + (b * 8.6f + 1.6f) * k, cy, 3.8f * k, col, a);
 }
 
 static void request_projection(int aa_live) {
@@ -2094,7 +2506,7 @@ static void request_projection(int aa_live) {
 
 /* Dock: rendered into a cache only when its state changes (it used to cost 16 ms a frame); the
  * active-screen indicator is drawn on top and glides between icons. */
-#define DOCK_H (H - 512)
+#define DOCK_H (H - BAR_TOP)
 static uint32_t dock_cache[PW * DOCK_H * SS];
 static uint32_t dock_key = 0;
 static float dock_ind_x = -1.0f;
@@ -2112,38 +2524,29 @@ static int dock_target(int i) {
     }
 }
 static int dock_active(int i) { return current_view == dock_target(i) && i != 1 && i != 3; }
-#define DOCK_ICON_X(i) (316 + (i) * 66)
+#define DOCK_ICON_X(i) (DOCK_CX + ((i) - DOCK_COUNT / 2) * DOCK_SPACING)
 
-/* Dock layer, drawn onto whatever canvas is current (see dock_bake): a smoked frozen-glass band
- * over the blurred map, an ice-blue hairline on top, and a liquid-glass pill holding the controls. */
+/* Dock layer, drawn onto whatever canvas is current (see dock_bake): the climate groups and dock
+ * glyphs straight on the content; the screen-edge vignette darkens the background behind them. */
 static void dock_render(void) {
-    for (int y = 512 * SS; y < PH; y++) {
-        float t = (float)(y - 512 * SS) / (PH - 512 * SS);
-        uint32_t c = lerp_col(0xFF07142E, 0xFF02060F, t);
-        uint8_t a = (uint8_t)(150.0f + 70.0f * t);
-        for (int x = 0; x < PW; x++) blend_px(x, y, dither_px(x, y, c), a);
-    }
-    fill_rect_alpha(0, 512, W, 1, COL_BMW_ICE, 90);
-    for (int k = 1; k < 12; k++) fill_rect_alpha(0, 512 + k, W, 1, COL_BMW_SKY, (uint8_t)(26 - k * 2 > 0 ? 26 - k * 2 : 0));
-    glass_body(56, 522, 912, 64, 22, 0xFF173A78, 0xFF07142E, 120, COL_BMW_ICE, 120, 40, 0);
-    ico_seat((float)26, 552.0f, 0.9f, COL_WHITE, 225);
-    draw_climate_group(70, climate_left, 0);
-    for (int i = 0; i < 7; i++) {
-        int cx = DOCK_ICON_X(i), icon = -1;
-        switch (i) {
-            case 0: icon = ICON_DOCK_MUSIC; break;
-            case 1: icon = ICON_DOCK_NAV; break;
-            case 2: icon = ICON_DOCK_PHONE; break;
-            case 3: icon = current_view == VIEW_HOME ? ICON_DOCK_APPS : ICON_DOCK_HOME; break;
-            case 4: icon = ICON_DOCK_FAN; break;
-            case 5: icon = ICON_DOCK_CAR; break;
-        }
+    const float cy = (float)BAR_CY;
+    bar_seat((float)SEAT_ICON_X, cy, COL_WHITE, ICON_ALPHA);
+    draw_climate_group(CLIM_L_X, climate_left, 0);
+    for (int i = 0; i < DOCK_COUNT; i++) {
+        float cx = (float)DOCK_ICON_X(i);
         uint32_t col = dock_active(i) ? COL_BMW_ICE : COL_WHITE;
-        if (dock_active(i)) for (int g = 0; g < 4; g++) draw_circle_f((float)cx, 552.0f, 22.0f - g * 4.0f, COL_BMW_SKY, 10);
-        if (icon >= 0) draw_icon(icon, (float)cx, 552.0f, col, 240);
-        else for (int b = 0; b < 3; b++) fill_rounded_pill(cx - 14 + b * 10, 549, 8, 7, 2, col, 235);
+        uint8_t a = dock_active(i) ? 255 : ICON_ALPHA;
+        switch (i) {
+            case 0: bar_music(cx, cy, col, a); break;
+            case 1: bar_nav(cx, cy, col, a); break;
+            case 2: bar_phone(cx, cy, col, a); break;
+            case 3: bar_home(cx, cy, col, a); break;
+            case 4: bar_fan(cx, cy, col, a); break;
+            case 5: bar_car(cx, cy, col, a); break;
+            default: bar_more(cx, cy, col, a); break;
+        }
     }
-    draw_climate_group(782, climate_right, 1);
+    draw_climate_group(CLIM_R_X, climate_right, 1);
 }
 
 /* Bake the dock layer as premultiplied ARGB (drawn on black and on white; alpha from the difference). */
@@ -2153,15 +2556,15 @@ static void dock_bake(void) {
     int sw = cv_w, sh = cv_h, c0 = clip_y0, c1 = clip_y1;
     for (int pass = 0; pass < 2; pass++) {
         uint32_t *buf = pass ? dock_tw : dock_tb, fill = pass ? 0xFFFFFFFFu : 0xFF000000u;
-        for (int k = 512 * SS * PW; k < PW * PH; k++) buf[k] = fill;
+        for (int k = BAR_TOP * SS * PW; k < PW * PH; k++) buf[k] = fill;
         set_canvas(buf, PW, PH);
-        clip_y0 = 512 * SS; clip_y1 = PH;
+        clip_y0 = BAR_TOP * SS; clip_y1 = PH;
         dock_render();
     }
     set_canvas(save, sw, sh);
     clip_y0 = c0; clip_y1 = c1;
     for (int k = 0; k < PW * DOCK_H * SS; k++) {
-        uint32_t b = dock_tb[512 * SS * PW + k], w = dock_tw[512 * SS * PW + k];
+        uint32_t b = dock_tb[BAR_TOP * SS * PW + k], w = dock_tw[BAR_TOP * SS * PW + k];
         int d = (int)(((w >> 16) & 255) - ((b >> 16) & 255)) + (int)(((w >> 8) & 255) - ((b >> 8) & 255)) + (int)((w & 255) - (b & 255));
         int a = 255 - d / 3;
         if (a < 0) a = 0; else if (a > 255) a = 255;
@@ -2171,20 +2574,20 @@ static void dock_bake(void) {
 
 static inline uint32_t premul_over(uint32_t src, uint32_t dst);
 
-/* Draws the dock over the frosted backdrop and its sliding indicator. fresh: backbuf below the dock
- * line holds this frame's background (re-frost it); otherwise reuse the last frost (transitions). */
+/* Draws the dock over the content behind it and its sliding indicator. fresh: backbuf below the dock
+ * line holds this frame's background (keep a copy); otherwise reuse the last copy (transitions). */
 static void dock_paint_ex(int fresh) {
     uint32_t key = 2166136261u;
     int k[4] = {current_view, (int)(climate_left * 10.0f), (int)(climate_right * 10.0f), current_view == VIEW_HOME};
     for (int i = 0; i < 4; i++) key = (key ^ (uint32_t)k[i]) * 16777619u;
     if (key != dock_key) { dock_bake(); dock_key = key; }
-    if (fresh) frost_region(dock_bd, 0, 498 * SS, PW, PH);
+    if (fresh) memcpy(&dock_bd[BAR_TOP * SS * PW], &backbuf[BAR_TOP * SS * PW], (size_t)PW * DOCK_H * SS * 4);
     for (int k2 = 0; k2 < PW * DOCK_H * SS; k2++) {
-        int o = 512 * SS * PW + k2;
+        int o = BAR_TOP * SS * PW + k2;
         backbuf[o] = premul_over(dock_cache[k2], dock_bd[o]) | 0xFF000000u;
     }
     float target = -1.0f;
-    for (int i = 0; i < 7; i++) if (dock_active(i)) target = (float)DOCK_ICON_X(i);
+    for (int i = 0; i < DOCK_COUNT; i++) if (dock_active(i)) target = (float)DOCK_ICON_X(i);
     float dt = dock_ind_ms ? (float)(frame_ms - dock_ind_ms) / 1000.0f : 0.016f;
     if (dt > 0.1f) dt = 0.1f;
     dock_ind_ms = frame_ms;
@@ -2193,23 +2596,24 @@ static void dock_paint_ex(int fresh) {
     dock_ind_x += (target - dock_ind_x) * (1.0f - expf(-dt * 16.0f));
     if (fabsf(target - dock_ind_x) < 0.3f) dock_ind_x = target;
     int ix = (int)lroundf(dock_ind_x);
-    /* M tricolour indicator with a soft BMW-blue bloom */
-    for (int g = 3; g >= 1; g--) fill_rounded_pill(ix - 15 - g * 3, 576 - g, 30 + g * 6, 3 + g * 2, 3 + g, COL_BMW_SKY, (uint8_t)(16 * (4 - g)));
-    fill_rounded_pill(ix - 15, 576, 10, 3, 1, COL_BMW_ICE, 255);
-    fill_rounded_pill(ix - 5, 576, 10, 3, 1, COL_BMW_SKY, 255);
-    fill_rounded_pill(ix + 5, 576, 10, 3, 1, COL_BMW_M_RED, 255);
+    /* M tricolour indicator: a short hairline under the active glyph, on the underline's line */
+    int iy = BAR_CY + UNDERLINE_DY - 1;
+    for (int g = 2; g >= 1; g--) fill_rounded_pill(ix - 10 - g * 2, iy - g, 20 + g * 4, 2 + g * 2, 1 + g, COL_BMW_SKY, (uint8_t)(18 * (3 - g)));
+    fill_rounded_pill(ix - 9, iy, 6, 2, 1, COL_BMW_ICE, 255);
+    fill_rounded_pill(ix - 3, iy, 6, 2, 1, COL_BMW_SKY, 255);
+    fill_rounded_pill(ix + 3, iy, 6, 2, 1, COL_BMW_M_RED, 255);
 }
 static void dock_paint(void) { dock_paint_ex(0); }
 static int dock_indicator_moving(void) {
-    for (int i = 0; i < 7; i++) if (dock_active(i)) return fabsf((float)DOCK_ICON_X(i) - dock_ind_x) > 0.3f;
+    for (int i = 0; i < DOCK_COUNT; i++) if (dock_active(i)) return fabsf((float)DOCK_ICON_X(i) - dock_ind_x) > 0.3f;
     return 0;
 }
 
 static void dock_hits(void) {
-    climate_hits(70, &climate_left);
-    climate_hits(782, &climate_right);
-    for (int i = 0; i < 7; i++) {
-        if (hit_box(DOCK_ICON_X(i) - 30, 516, 60, 84)) {
+    climate_hits(CLIM_L_X, &climate_left);
+    climate_hits(CLIM_R_X, &climate_right);
+    for (int i = 0; i < DOCK_COUNT; i++) {
+        if (hit_box(DOCK_ICON_X(i) - DOCK_HIT_W / 2, BAR_HIT_Y, DOCK_HIT_W, BAR_HIT_H)) {
             current_view = dock_target(i);
             if (i == 1) map_full = 0;
         }
@@ -2264,38 +2668,61 @@ static void draw_tile(int cx, int ty, int kind) {
 }
 
 static void draw_tile_label(int cx, int y, const char *s, int fade) {
-    int w = measure_text_ex(FACE_BOLD, s, 15.0f);
+    int w = text_w(FONT_BUTTON, s);
     if (fade) {
         int x0 = cx - 44;
         text_clip_x1 = cx + 44;
         text_fade_w = 18;
-        draw_text_b(w > 88 ? x0 : cx - w / 2, y, s, COL_WHITE, 15.0f);
+        text_draw_c(FONT_BUTTON, w > 88 ? x0 : cx - w / 2, y, s, CARD_ICON_COLOR);
         text_clip_x1 = 1 << 30;
         text_fade_w = 0;
     } else {
-        draw_text_b(cx - w / 2, y, s, COL_WHITE, 15.0f);
+        text_draw_c(FONT_BUTTON, cx - w / 2, y, s, CARD_ICON_COLOR);
     }
 }
 
-/* Generic now-playing art: gradient tile + vinyl disc + note */
-static void draw_media_art(int x, int y, int s) {
-    fill_rounded_grad(x, y, s, s, 9, 0xFF3B82F6, 0xFF1E3A8A, 255);
-    gloss_top(x, y, s, s, 9);
-    stroke_rounded((float)x + 0.5f, (float)y + 0.5f, s - 1.0f, s - 1.0f, 8.5f, 1.0f, COL_WHITE, 60);
-    float ecx = x + s * 0.5f, ecy = y + s * 0.5f;
-    float spin = media_playing ? anim_phase * 2.0f : 0.0f;
-    draw_circle_f(ecx, ecy, s * 0.36f, 0xFF0B1120, 235);
-    for (int i = 1; i <= 3; i++) draw_ring_arc(ecx, ecy, s * (0.12f + 0.07f * i), 0.8f, 0, 360, COL_WHITE, 28);
-    draw_ring_arc(ecx, ecy, s * 0.30f, 1.4f, spin * 57.3f, 50.0f, COL_WHITE, 70);
-    draw_circle_f(ecx, ecy, s * 0.10f, 0xFF60A5FA, 255);
-    draw_circle_f(ecx, ecy, 2.0f, 0xFF0B1120, 255);
+/* Thin outline music note (stroke CARD_ICON_STROKE) at scale k (1 = ~12px tall) */
+static void ico_note_thin(float cx, float cy, float k, uint32_t col, uint8_t a) {
+    float t = CARD_ICON_STROKE;
+    draw_ring_arc(cx - 3.0f * k, cy + 4.0f * k, 2.2f * k, t, 0, 360, col, a);
+    draw_ring_arc(cx + 4.0f * k, cy + 2.6f * k, 2.2f * k, t, 0, 360, col, a);
+    draw_line_f(cx - 0.8f * k, cy + 4.0f * k, cx - 0.8f * k, cy - 4.6f * k, t, col, a);
+    draw_line_f(cx + 6.2f * k, cy + 2.6f * k, cx + 6.2f * k, cy - 6.0f * k, t, col, a);
+    draw_line_f(cx - 0.8f * k, cy - 4.6f * k, cx + 6.2f * k, cy - 6.0f * k, t, col, a);
 }
 
-/* Previous / next track glyph (dir -1 = previous) */
+/* Now-playing artwork placeholder: flat dark square, sharp corners, thin grey note */
+static void draw_media_art(int x, int y, int s) {
+    fill_rounded_pill(x, y, s, s, 1, CARD_ART_COLOR, 255);
+    ico_note_thin(x + s * 0.5f, y + s * 0.5f, s / 56.0f, CARD_LABEL_COLOR, 255);
+}
+
+/* Thin outline triangle */
+static void tri_outline(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t col, uint8_t a) {
+    draw_line_f(x0, y0, x1, y1, CARD_ICON_STROKE, col, a);
+    draw_line_f(x1, y1, x2, y2, CARD_ICON_STROKE, col, a);
+    draw_line_f(x2, y2, x0, y0, CARD_ICON_STROKE, col, a);
+}
+
+/* Previous / next track glyph, thin outline (dir -1 = previous) */
 static void ico_track(float cx, float cy, int dir, uint32_t col, uint8_t a) {
     float d = (float)dir;
-    fill_tri_aa(cx - 7 * d, cy - 8, cx - 7 * d, cy + 8, cx + 5 * d, cy, col, a);
-    draw_line_f(cx + 7 * d, cy - 8, cx + 7 * d, cy + 8, 2.4f, col, a);
+    tri_outline(cx - 4.5f * d, cy - 5.5f, cx - 4.5f * d, cy + 5.5f, cx + 3.5f * d, cy, col, a);
+    draw_line_f(cx + 5.0f * d, cy - 5.5f, cx + 5.0f * d, cy + 5.5f, CARD_ICON_STROKE, col, a);
+}
+
+static void ico_play_thin(float cx, float cy, uint32_t col, uint8_t a) {
+    tri_outline(cx - 3.5f, cy - 6.0f, cx - 3.5f, cy + 6.0f, cx + 5.5f, cy, col, a);
+}
+
+static void ico_pause_thin(float cx, float cy, uint32_t col, uint8_t a) {
+    draw_line_f(cx - 3.0f, cy - 5.5f, cx - 3.0f, cy + 5.5f, CARD_ICON_STROKE, col, a);
+    draw_line_f(cx + 3.0f, cy - 5.5f, cx + 3.0f, cy + 5.5f, CARD_ICON_STROKE, col, a);
+}
+
+static void ico_target_thin(float cx, float cy, uint32_t col, uint8_t a) {
+    draw_ring_arc(cx, cy, 6.5f, CARD_ICON_STROKE, 0, 360, col, a);
+    draw_ring_arc(cx, cy, 2.0f, CARD_ICON_STROKE, 0, 360, col, a);
 }
 
 static int nav_banner_live(void);
@@ -2410,7 +2837,7 @@ static void map_recentre_button(int x, int y) {
     if (!map_recentre_shown()) return;
     glass_button(x, y, 168, 40, 10);
     ico_nav_arrow(x + 24, y + 20, 7.0f, 0.785f, COL_WHITE, 245);
-    draw_text_sz(x + 40, text_top_for_cy(y + 20, 15.0f), "Recentre", COL_WHITE, 15.0f);
+    text_draw(FONT_BUTTON, x + 40, text_top(FONT_BUTTON, y + 20), "Recentre");
     if (hit_box(x, y, 168, 40)) { map_ctl("recentre"); map_moved_ms = 0; }
 }
 
@@ -2466,7 +2893,7 @@ static int ms_key(int x, int y, int w, int h, const char *label, int accent) {
     fill_rounded_grad(x, y, w, h, 10, top, bot, 240);
     stroke_rounded(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, 9.5f, 1.0f, COL_WHITE, 26);
     fill_rect_alpha(x + 10, y + 1, w - 20, 1, COL_WHITE, 40);
-    if (label) draw_text_b_centered(x + w / 2, text_top_for_cy(y + h / 2, 22.0f), label, COL_WHITE, 22.0f);
+    if (label) text_center(FONT_HEADLINE, x + w / 2, text_top(FONT_HEADLINE, y + h / 2), label);
     return hit_box(x, y, w, h);
 }
 
@@ -2479,35 +2906,35 @@ static void render_map_search(void) {
     fill_rounded_grad(fx, fy, fw, fh, 14, 0xFF1E2850, 0xFF141B38, 250);
     stroke_rounded(fx + 0.5f, fy + 0.5f, fw - 1.0f, fh - 1.0f, 13.5f, 1.4f, COL_BMW_GLOW, 200);
     ico_search(fx + 30, fy + fh / 2, 12.0f, COL_TEXT_2, 235);
-    const int tx = fx + 56, ty = text_top_for_cy(fy + fh / 2, 22.0f);
+    const int tx = fx + 56, ty = text_top(FONT_HEADLINE, fy + fh / 2);
     if (ms_len) {
         /* Keep the caret end in view for long queries */
         const char *shown = ms_query;
-        while (*shown && measure_text_w(shown, 22.0f) > fw - 120) shown++;
-        draw_text_sz(tx, ty, shown, COL_WHITE, 22.0f);
-        int cw = measure_text_w(shown, 22.0f);
+        while (*shown && text_w(FONT_HEADLINE, shown) > fw - 120) shown++;
+        text_draw(FONT_HEADLINE, tx, ty, shown);
+        int cw = text_w(FONT_HEADLINE, shown);
         fill_rect_alpha(tx + cw + 2, fy + 14, 2, fh - 28, COL_BMW_GLOW, 255);
         if (ms_key(fx + fw - 52, fy + 8, 40, 40, "x", 0)) { ms_len = 0; ms_query[0] = '\0'; }
     } else {
         fill_rect_alpha(tx, fy + 14, 2, fh - 28, COL_BMW_GLOW, 255);
-        draw_text_sz(tx + 8, ty, "Search places", COL_TEXT_3, 22.0f);
+        text_draw_c(FONT_HEADLINE, tx + 8, ty, "Search places", COL_TXT_SECONDARY);
     }
     if (ms_key(fx + fw + 12, fy, 1000 - fx - fw - 12, fh, NULL, 0)) map_search_open = 0;
-    draw_text_b_centered((fx + fw + 12 + 1000) / 2, text_top_for_cy(fy + fh / 2, 17.0f), "Cancel", COL_WHITE, 17.0f);
+    text_center(FONT_TITLE, (fx + fw + 12 + 1000) / 2, text_top(FONT_TITLE, fy + fh / 2), "Cancel");
 
     /* Recent searches */
     if (ms_recent_n) {
-        draw_text_sz(fx + 4, 96, "RECENT", COL_TEXT_3, 13.0f);
+        text_draw(FONT_SECONDARY, fx + 4, 96, "RECENT");
         int cx = fx;
         for (int i = 0; i < ms_recent_n; i++) {
-            int w = measure_text_w(ms_recent[i], 16.0f) + 56;
+            int w = text_w(FONT_TITLE, ms_recent[i]) + 56;
             if (w > 300) w = 300;
             if (cx + w > 1000) break;
             fill_rounded_grad(cx, 120, w, 44, 22, 0xFF243058, 0xFF1A2244, 235);
             stroke_rounded(cx + 0.5f, 120.5f, w - 1.0f, 43.0f, 21.5f, 1.0f, COL_WHITE, 28);
             ico_search(cx + 22, 142, 7.0f, COL_TEXT_3, 230);
             text_clip_x1 = cx + w - 14; text_fade_w = 16;
-            draw_text_sz(cx + 38, text_top_for_cy(142, 16.0f), ms_recent[i], COL_TEXT_2, 16.0f);
+            text_draw_c(FONT_TITLE, cx + 38, text_top(FONT_TITLE, 142), ms_recent[i], COL_TEXT_2);
             text_clip_x1 = 1 << 30; text_fade_w = 0;
             if (hit_box(cx, 120, w, 44)) { map_search_submit(ms_recent[i]); return; }
             cx += w + 10;
@@ -2535,7 +2962,7 @@ static void render_map_search(void) {
     int sx = 24 + 2 * pitch + 588;
     if (ms_key(sx, y4, 996 - sx, kh, NULL, 1)) map_search_submit(ms_query);
     ico_search(sx + 34, y4 + kh / 2, 9.0f, COL_WHITE, 245);
-    draw_text_ex(FACE_BOLD, sx + 52, text_top_for_cy(y4 + kh / 2, 18.0f), "Search", COL_WHITE, 18.0f, 255);
+    text_draw(FONT_TITLE_L, sx + 52, text_top(FONT_TITLE_L, y4 + kh / 2), "Search");
 }
 
 /* Glass keys floating over the map (also redrawn by the live-map fast path) */
@@ -2554,7 +2981,7 @@ static void draw_map_buttons(int live_map) {
     } else {
         glass_button(616, 416, 168, 40, 10);
         ico_nav_arrow(640, 436, 7.0f, 0.785f, COL_WHITE, 245);
-        draw_text_sz(656, text_top_for_cy(436, 15.0f), live_map ? "Centre map" : "Centre vehicle", COL_WHITE, 15.0f);
+        text_draw(FONT_BUTTON, 656, text_top(FONT_BUTTON, 436), live_map ? "Centre map" : "Centre vehicle");
         if (hit_box(616, 416, 168, 40)) {
             if (live_map) mirror_pan = 0.5f;
             else map_recentering = 1;
@@ -2562,9 +2989,9 @@ static void draw_map_buttons(int live_map) {
     }
     if (!live_map && link_up() && !nav_banner_live()) {
         const char *hint = "Live map: start ApacheOS map in RTR Dash";
-        int hw = measure_text_w(hint, 13.0f) + 28;
+        int hw = text_w(FONT_SECONDARY, hint) + 28;
         glass_button(1008 - hw, 56, hw, 32, 10);
-        draw_text_sz(1008 - hw + 14, text_top_for_cy(72, 13.0f), hint, COL_TEXT_2, 13.0f);
+        text_draw_c(FONT_SECONDARY, 1008 - hw + 14, text_top(FONT_SECONDARY, 72), hint, COL_TEXT_2);
     }
     glass_button(944, 416, 48, 40, 10);
     ico_car_front(968, 436, COL_WHITE, 235);
@@ -2631,7 +3058,7 @@ static void ico_maneuver(float cx, float cy, int m, int exit_no, uint32_t col) {
         if (exit_no > 0) {
             char e[4];
             snprintf(e, sizeof(e), "%d", exit_no);
-            draw_text_b_centered((int)cx, text_top_for_cy((int)cy - 2, 13.0f), e, col, 13.0f);
+            text_center_c(FONT_SECONDARY, (int)cx, text_top(FONT_SECONDARY, (int)cy - 2), e, col);
         }
         break;
     }
@@ -2681,15 +3108,15 @@ static void draw_nav_banner_at(int NAV_BX, int NAV_BY) {
     else snprintf(rt, sizeof(rt), "%dh %02dm", secs / 3600, (secs % 3600) / 60);
     fmt_nav_dist(n->nav_rem_m, rd, sizeof(rd));
     int rx = NAV_BX + NAV_BW - 18;
-    int rtw = measure_text_ex(FACE_BOLD, rt, 20.0f);
-    int rdw = measure_text_w(rd, 14.0f);
-    draw_text_ex(FACE_BOLD, rx - rtw, NAV_BY + 22, rt, COL_WHITE, 20.0f, 255);
-    draw_text_sz(rx - rdw, NAV_BY + 52, rd, COL_TEXT_3, 14.0f);
+    int rtw = text_w(FONT_BODY, rt);
+    int rdw = text_w(FONT_LABEL, rd);
+    text_draw(FONT_BODY, rx - rtw, NAV_BY + 22, rt);
+    text_draw_c(FONT_LABEL, rx - rdw, NAV_BY + 52, rd, COL_TXT_SECONDARY);
     int right_w = (rtw > rdw ? rtw : rdw) + 24;
 
     text_clip_x1 = rx - right_w; text_fade_w = 24;
-    draw_text_ex(FACE_BOLD, NAV_BX + 98, NAV_BY + 12, big, COL_WHITE, 32.0f, 255);
-    draw_text_sz_alpha(NAV_BX + 98, NAV_BY + 58, line2, c2, 15.0f, 255);
+    text_draw(FONT_DISPLAY, NAV_BX + 98, NAV_BY + 12, big);
+    text_draw_c(FONT_BUTTON, NAV_BX + 98, NAV_BY + 58, line2, c2);
     text_clip_x1 = 1 << 30; text_fade_w = 0;
 }
 
@@ -2722,9 +3149,69 @@ static void render_map_full(int live_map) {
 }
 
 
+/* ---- Flowing liquid (charging screen, and inside the Home cards) ---- */
+#define LQ_CELL 8
+#define LQ_W (W / LQ_CELL + 2)
+#define LQ_H (H / LQ_CELL + 2)
+static uint32_t lq[LQ_W * LQ_H];
+
+/* Flowing liquid colour at u (0..1.7 across the screen), v (0..1 down it); ex, ey: offset from
+ * the centre of the surface it fills, for the soft vignette */
+static uint32_t liquid_col(float u, float v, float tm, float ex, float ey) {
+    const float dr = 6, dg = 30, db = 90, mr = 28, mg = 112, mb = 205;
+    float a = sinf(u * 2.2f + tm * 0.35f + 1.3f * sinf(v * 1.9f - tm * 0.27f));
+    float b = sinf(v * 2.6f - tm * 0.31f + 1.5f * sinf(u * 1.7f + tm * 0.22f));
+    float c = sinf((u + v) * 1.6f + tm * 0.18f + a * 0.9f);
+    float f = 0.5f + 0.22f * a + 0.18f * b + 0.10f * c;
+    float k1 = fabsf(sinf(u * 3.0f + b * 2.2f + tm * 0.5f)), k2 = fabsf(sinf(v * 3.4f + a * 2.0f - tm * 0.4f));
+    k1 *= k1; k1 *= k1; k1 *= k1;
+    k2 *= k2; k2 *= k2; k2 *= k2;
+    float caust = k1 * 0.45f + k2 * 0.35f;
+    float e = 1.0f - 0.9f * (ex * ex * 1.4f + ey * ey * 2.0f);
+    float r = (dr + (mr - dr) * f + caust * 120.0f) * e, g = (dg + (mg - dg) * f + caust * 175.0f) * e,
+          bl = (db + (mb - db) * f + caust * 230.0f) * e;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (bl > 255) bl = 255;
+    if (r < 0) r = 0;
+    if (g < 0) g = 0;
+    if (bl < 0) bl = 0;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+}
+
+/* Bilinear, dithered expansion of a liquid cell grid (LQ_CELL px cells) into a pixel buffer */
+typedef struct { const uint32_t *grid; int gw; uint32_t *dst; int dw; } lq_expand_t;
+static void liquid_expand(int i0, int i1, void *ctx) {
+    const lq_expand_t *e = (const lq_expand_t *)ctx;
+    static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    const int cs = LQ_CELL * SS;
+    int cr[LQ_W], cg[LQ_W], cb[LQ_W];
+    for (int y = i0; y < i1; y++) {
+        int gy = y / cs, fy = (y % cs) * 256 / cs;
+        const uint32_t *r0 = &e->grid[gy * e->gw], *r1 = &e->grid[(gy + 1) * e->gw];
+        for (int gx = 0; gx < e->gw; gx++) {
+            uint32_t a = r0[gx], b = r1[gx];
+            cr[gx] = (int)((a >> 16) & 255) * (256 - fy) + (int)((b >> 16) & 255) * fy;
+            cg[gx] = (int)((a >> 8) & 255) * (256 - fy) + (int)((b >> 8) & 255) * fy;
+            cb[gx] = (int)(a & 255) * (256 - fy) + (int)(b & 255) * fy;
+        }
+        uint32_t *d = &e->dst[y * e->dw];
+        const uint8_t *bay = bayer[y & 3];
+        for (int gx = 0, x = 0; x < e->dw; gx++) {
+            int R = cr[gx], G = cg[gx], B = cb[gx];
+            int dR = (cr[gx + 1] - R) / cs, dG = (cg[gx + 1] - G) / cs, dB = (cb[gx + 1] - B) / cs;
+            for (int k = 0; k < cs && x < e->dw; k++, x++) {
+                int dv = bay[x & 3] * 16;
+                d[x] = 0xFF000000u | ((uint32_t)((R + dv) >> 8) << 16) | ((uint32_t)((G + dv) >> 8) << 8) | (uint32_t)((B + dv) >> 8);
+                R += dR; G += dG; B += dB;
+            }
+        }
+    }
+}
+
 /* ---- Home widget stack: vertically swipeable cards that snap one card at a time ---- */
 static int sorted_notifs(int *idx);
-static void draw_avatar(float cx, float cy, float r, const char *name, float px);
+static void draw_avatar(float cx, float cy, float r, const char *name, int st);
 static void ico_bell(float cx, float cy, uint32_t col, uint8_t a);
 
 #define WG_X 80
@@ -2811,34 +3298,52 @@ static void wg_scroll_update(void) {
 
 }
 
-static void wg_header(int y, const char *title) {
-    draw_text_sz(WG_X + 48, text_top_for_cy(y + 24, 16.0f), title, COL_WHITE, 16.0f);
+/* Card label ("My Phone" / "Suggestions" style): small, light weight, grey */
+static void wg_label(int x, int y, const char *title) {
+    text_draw_c(FONT_LABEL, x, text_top(FONT_LABEL, y + 24), title, COL_TXT_SECONDARY);
 }
 
+static void wg_header(int y, const char *title) { wg_label(WG_X + 48, y, title); }
+
+/* Matte graphite key inside a card: same lean as the slab, flat fill, 1px top/left catch-light */
 static void wg_pill(int x, int y, int w, int h) {
-    fill_skew_tile(x, y, w, h, 6, 0xFFD6E8FF, 0xFF8DB8F0, 46);
+    const float s = CARD_SKEW;
+    float fx = (float)(x * SS), fy = (float)(y * SS), fw = (float)(w * SS), fh = (float)(h * SS);
+    float hw = fw * 0.5f, hh = fh * 0.5f, cx = fx + hw, cy = fy + hh, R = (float)(CARD_RADIUS * SS);
+    for (int yy = (int)fy; yy < (int)(fy + fh); yy++) {
+        float off = s * ((float)yy + 0.5f - fy), ty = ((float)yy - fy) / (fh - 1.0f);
+        uint32_t c = lerp_col(CARD_TILE_TOP, CARD_TILE_BOTTOM, ty);
+        for (int xx = (int)(fx + off) - 1; xx < (int)(fx + off + fw) + 2; xx++) {
+            float lx = (float)xx + 0.5f - off;
+            float cov = 0.5f - rrect_sdf(lx, (float)yy + 0.5f, cx, cy, hw, hh, R);
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            blend_px(xx, yy, dither_px(xx, yy, c), (uint8_t)(cov * 255.0f));
+            if ((float)yy - fy < 1.0f * SS || lx - fx < 1.0f * SS)
+                blend_px(xx, yy, CARD_EDGE_HIGHLIGHT, (uint8_t)(cov * CARD_EDGE_HL_ALPHA));
+        }
+    }
 }
 
 static void wg_media(int y) {
     int has_media = link_up() && media_title[0];
     if (has_media && strstr(media_app, "Spotify")) ico_spotify(112, y + 24);
-    else ico_music(112, y + 24, COL_WHITE, 255);
-    draw_text_sz(128, text_top_for_cy(y + 24, 16.0f), has_media ? media_app : "Media", COL_WHITE, 16.0f);
+    else ico_note_thin(112, y + 24, 1.0f, CARD_LABEL_COLOR, 255);
+    wg_label(124, y, has_media ? media_app : "Media");
     text_clip_x1 = 376; text_fade_w = 32;
-    draw_text_ex(FACE_MED, 104, y + 40, has_media ? media_title : "Nothing playing", COL_WHITE, 34.0f, 255);
+    text_draw(FONT_HEADLINE, 104, y + 46, has_media ? media_title : "Nothing playing");
     text_clip_x1 = 376; text_fade_w = 26;
-    draw_text_b(104, y + 84, has_media ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"),
-                COL_TEXT_2, 16.0f);
+    text_draw(FONT_SECONDARY, 104, y + 80, has_media ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"));
     text_clip_x1 = 1 << 30; text_fade_w = 0;
     draw_media_art(384, y + 16, 88);
     const int ccy = y + 160;
     const int ctl_x[4] = {128, 208, 288, 436};
-    uint8_t ca = has_media ? 245 : 110;
-    ico_track(ctl_x[0], ccy, -1, COL_WHITE, ca);
-    if (media_playing) ico_pause(ctl_x[1], ccy, COL_WHITE, ca);
-    else ico_play_outline(ctl_x[1], ccy, COL_WHITE, ca);
-    ico_track(ctl_x[2], ccy, 1, COL_WHITE, ca);
-    ico_target(ctl_x[3], ccy, COL_WHITE, 235);
+    uint8_t ca = has_media ? 255 : 120;
+    ico_track(ctl_x[0], ccy, -1, CARD_ICON_COLOR, ca);
+    if (media_playing) ico_pause_thin(ctl_x[1], ccy, CARD_ICON_COLOR, ca);
+    else ico_play_thin(ctl_x[1], ccy, CARD_ICON_COLOR, ca);
+    ico_track(ctl_x[2], ccy, 1, CARD_ICON_COLOR, ca);
+    ico_target_thin(ctl_x[3], ccy, CARD_ICON_COLOR, 255);
     if (has_media && wg_tap(ctl_x[0] - 26, ccy - 26, 52, 52)) link_cmd("media prev");
     if (has_media && wg_tap(ctl_x[1] - 26, ccy - 26, 52, 52)) link_cmd("media toggle");
     if (has_media && wg_tap(ctl_x[2] - 26, ccy - 26, 52, 52)) link_cmd("media next");
@@ -2846,7 +3351,7 @@ static void wg_media(int y) {
 }
 
 static void wg_shortcuts(int y) {
-    ico_apps(108, y + 24, COL_WHITE, 255);
+    ico_apps(108, y + 24, CARD_LABEL_COLOR, 255);
     wg_header(y, "Shortcuts");
     static const char *lbl[4] = {"Phone", "Notifications", "Full map", "Vehicle"};
     for (int i = 0; i < 4; i++) {
@@ -2855,14 +3360,14 @@ static void wg_shortcuts(int y) {
         wg_pill(px, py, pw, ph);
         px += (int)lroundf(CARD_SKEW * ph * 0.5f);
         float icx = px + 26.0f, icy = py + 25.0f;
-        if (i == 0) ico_phone(icx, icy, COL_WHITE, 240);
-        else if (i == 1) ico_bell(icx, icy, COL_WHITE, 240);
-        else if (i == 2) ico_nav_arrow(icx, icy, 7.0f, 0.785f, COL_WHITE, 240);
-        else ico_car_front(icx, icy, COL_WHITE, 240);
-        draw_text_sz(px + 48, text_top_for_cy(py + 25, 15.0f), lbl[i], COL_WHITE, 15.0f);
+        if (i == 0) ico_phone(icx, icy, CARD_ICON_COLOR, 255);
+        else if (i == 1) ico_bell(icx, icy, CARD_ICON_COLOR, 255);
+        else if (i == 2) ico_nav_arrow(icx, icy, 7.0f, 0.785f, CARD_ICON_COLOR, 255);
+        else ico_car_front(icx, icy, CARD_ICON_COLOR, 255);
+        text_draw(FONT_BUTTON, px + 48, text_top(FONT_BUTTON, py + 25), lbl[i]);
         char num[4];
         snprintf(num, sizeof(num), "%d", i + 1);
-        draw_text_sz(px + pw - 18, py + ph - 20, num, COL_WHITE, 13.0f);
+        text_draw(FONT_SECONDARY, px + pw - 18, py + ph - 20, num);
         if (wg_tap(px, py, pw, ph)) {
             if (i == 0) current_view = VIEW_PHONE;
             else if (i == 1) current_view = VIEW_NOTIFS;
@@ -2873,7 +3378,7 @@ static void wg_shortcuts(int y) {
 }
 
 static void wg_nav(int y) {
-    ico_nav_arrow(110, y + 24, 7.0f, 0.785f, COL_WHITE, 255);
+    ico_nav_arrow(110, y + 24, 7.0f, 0.785f, CARD_LABEL_COLOR, 255);
     wg_header(y, "Navigation");
     if (nav_banner_live()) {
         const link_shm_t *n = link_shm;
@@ -2888,35 +3393,35 @@ static void wg_nav(int y) {
         if (n->nav_rem_s >= 0) snprintf(rem, sizeof(rem), "%d min  -  %s left", (n->nav_rem_s + 59) / 60, rd);
         else snprintf(rem, sizeof(rem), "%s left", rd);
         text_clip_x1 = WG_X + WG_W - 16; text_fade_w = 24;
-        draw_text_ex(FACE_BOLD, 184, y + 46, big, COL_WHITE, 26.0f, 255);
-        draw_text_sz(184, y + 80, road[0] ? road : instr, COL_TEXT_2, 14.0f);
-        draw_text_sz(184, y + 100, rem, COL_TEXT_3, 13.0f);
+        text_draw(FONT_HEADLINE_L, 184, y + 48, big);
+        text_draw(FONT_SECONDARY, 184, y + 80, road[0] ? road : instr);
+        text_draw(FONT_SECONDARY, 184, y + 100, rem);
         text_clip_x1 = 1 << 30; text_fade_w = 0;
     } else {
-        draw_text_ex(FACE_MED, 104, y + 50, "No active route", COL_WHITE, 24.0f, 255);
-        draw_text_sz(104, y + 88, mirror_live() ? "Start a route in RTR Dash" : "Map not connected", COL_TEXT_3, 14.0f);
+        text_draw(FONT_HEADLINE, 104, y + 52, "No active route");
+        text_draw(FONT_SECONDARY, 104, y + 86, mirror_live() ? "Start a route in RTR Dash" : "Map not connected");
         wg_pill(352, y + 56, 128, 44);
-        draw_text_b_centered(416, text_top_for_cy(y + 78, 14.0f), "Full map", COL_WHITE, 14.0f);
+        text_draw_c(FONT_LABEL, 416 - text_w(FONT_LABEL, "Full map") / 2, text_top(FONT_LABEL, y + 78), "Full map", CARD_ICON_COLOR);
     }
     if (wg_tap(WG_X, y, WG_W, wg_h[WG_NAV])) { map_full = 1; map_last_layout = -1; }
 }
 
 static void wg_notifs(int y) {
-    ico_bell(110, y + 24, COL_WHITE, 255);
+    ico_bell(110, y + 24, CARD_LABEL_COLOR, 255);
     wg_header(y, "Notifications");
     if (!link_up()) {
-        draw_text_sz(104, y + 64, "Connect phone: ApacheOS Link", COL_TEXT_3, 15.0f);
+        text_draw(FONT_SECONDARY, 104, y + 64, "Connect phone: ApacheOS Link");
     } else {
         int idx[LINK_MAX_NOTIFS];
         int n = sorted_notifs(idx);
         if (n > 0) {
             char cnt[8];
             snprintf(cnt, sizeof(cnt), "%d", n);
-            int bw = measure_text_w(cnt, 12.0f) + 16;
+            int bw = text_w(FONT_CAPTION, cnt) + 16;
             fill_rounded_pill(WG_X + WG_W - 24 - bw, y + 14, bw, 20, 10, COL_BMW_SKY, 230);
-            draw_text_b_centered(WG_X + WG_W - 24 - bw / 2, text_top_for_cy(y + 24, 12.0f), cnt, COL_WHITE, 12.0f);
+            text_center_c(FONT_CAPTION, WG_X + WG_W - 24 - bw / 2, text_top(FONT_CAPTION, y + 24), cnt, COL_TXT_PRIMARY);
         }
-        if (n == 0) draw_text_sz(104, y + 64, "No notifications", COL_TEXT_3, 15.0f);
+        if (n == 0) text_draw(FONT_SECONDARY, 104, y + 64, "No notifications");
         for (int i = 0; i < n && i < 2; i++) {
             const link_notif_t *nt = &link_shm->notifs[idx[i]];
             char app[40], title[96], text[256];
@@ -2924,10 +3429,10 @@ static void wg_notifs(int y) {
             LINK_TEXT(nt->title, title);
             LINK_TEXT(nt->text, text);
             int ry = y + 48 + i * 60;
-            draw_avatar(122.0f, ry + 24.0f, 17.0f, app, 14.0f);
+            draw_avatar(122.0f, ry + 24.0f, 17.0f, app, FONT_LABEL);
             text_clip_x1 = WG_X + WG_W - 20; text_fade_w = 24;
-            draw_text_ex(FACE_BOLD, 150, ry + 6, title[0] ? title : app, COL_WHITE, 15.0f, 255);
-            draw_text_sz(150, ry + 28, text, COL_TEXT_2, 13.0f);
+            text_draw(FONT_BUTTON, 150, ry + 6, title[0] ? title : app);
+            text_draw(FONT_SECONDARY, 150, ry + 28, text);
             text_clip_x1 = 1 << 30; text_fade_w = 0;
         }
     }
@@ -2935,11 +3440,11 @@ static void wg_notifs(int y) {
 }
 
 static void wg_contacts(int y) {
-    ico_phone(110, y + 24, COL_WHITE, 255);
+    ico_phone(110, y + 24, CARD_LABEL_COLOR, 255);
     wg_header(y, "Contacts");
     int n = link_up() ? (int)link_shm->contact_count : 0;
     if (n == 0) {
-        draw_text_sz(104, y + 64, link_up() ? "No contacts synced" : "Connect phone: ApacheOS Link", COL_TEXT_3, 15.0f);
+        text_draw(FONT_SECONDARY, 104, y + 64, link_up() ? "No contacts synced" : "Connect phone: ApacheOS Link");
         return;
     }
     int shown = 0;
@@ -2951,17 +3456,17 @@ static void wg_contacts(int y) {
         size_t k = 0;
         while (name[k] && name[k] != ' ' && k < sizeof(first) - 1) { first[k] = name[k]; k++; }
         first[k] = 0;
-        draw_avatar((float)cx, y + 74.0f, 24.0f, name, 18.0f);
+        draw_avatar((float)cx, y + 74.0f, 24.0f, name, FONT_TITLE_L);
         text_clip_x1 = cx + 44; text_fade_w = 12;
-        draw_text_centered(cx, y + 108, first, COL_TEXT_2, 13.0f);
+        text_draw(FONT_SECONDARY, cx - text_w(FONT_SECONDARY, first) / 2, y + 108, first);
         text_clip_x1 = 1 << 30; text_fade_w = 0;
         if (wg_tap(cx - 44, y + 44, 88, 90)) { sel_contact = i; current_view = VIEW_PHONE; }
     }
 }
 
 static void wg_suggest(int y) {
-    ico_suggest(110, y + 24, COL_WHITE, 255);
-    draw_text_sz(124, text_top_for_cy(y + 24, 16.0f), "Suggestions", COL_WHITE, 16.0f);
+    ico_suggest(110, y + 24, CARD_LABEL_COLOR, 255);
+    wg_label(124, y, "Suggestions");
     const int tile_cx[3] = {167, 292, 417};
     for (int i = 0; i < 3; i++) draw_tile(tile_cx[i], y + 48, i);
     draw_tile_label(tile_cx[0], y + 104, "Weather", 0);
@@ -2987,10 +3492,10 @@ static void wg_content(int i, int y) {
  * re-baked only when its data changes. Alpha comes from drawing each layer on black and on white. */
 #define WG_BW 528
 #define WG_BAND_TOP 8
-#define WG_BAND_EXTRA 24
+#define WG_BAND_EXTRA 36
 #define WG_MAXBH (208 + WG_BAND_EXTRA)
 static uint32_t wg_bg[WG_COUNT][WG_BW * SS * WG_MAXBH * SS];
-static uint32_t wg_band[WG_COUNT][WG_BW * SS * WG_MAXBH * SS];
+static uint32_t wg_band[WG_COUNT][WG_BW * SS * WG_MAXBH * SS]; /* content layer, over slab + liquid */
 static uint32_t wg_tmp_b[WG_BW * SS * WG_MAXBH * SS], wg_tmp_w[WG_BW * SS * WG_MAXBH * SS];
 static uint32_t wg_sig_done[WG_COUNT];
 static uint8_t wg_bg_done[WG_COUNT];
@@ -3020,7 +3525,7 @@ static void wg_two_pass(int i, int slab, uint32_t *out) {
         for (int k = 0; k < n; k++) buf[k] = fill;
         set_canvas(buf, bw, bh);
         clip_y0 = 0; clip_y1 = bh;
-        if (slab) draw_slab_card(WG_X, WG_BAND_TOP, WG_W, wg_h[i], 5);
+        if (slab) draw_slab_card(WG_X, WG_BAND_TOP, WG_W, wg_h[i], CARD_RADIUS);
         else wg_content(i, WG_BAND_TOP);
     }
     wg_baking = 0;
@@ -3048,17 +3553,15 @@ static inline uint32_t premul_over(uint32_t src, uint32_t dst) {
 }
 
 static void wg_bake(int i) {
-    int n = WG_BW * SS * (wg_h[i] + WG_BAND_EXTRA) * SS;
     if (!wg_bg_done[i]) {
         wg_two_pass(i, 1, wg_bg[i]);
         int bw = WG_BW * SS, bh = (wg_h[i] + WG_BAND_EXTRA) * SS;
         for (int y = 0; y < bh; y++)
             for (int x = 0; x < bw; x++)
-                wg_mask[i][y * bw + x] = (uint8_t)(slab_cov(x, y, WG_X * SS, WG_BAND_TOP * SS, WG_W * SS, wg_h[i] * SS, 5 * SS) * 255.0f);
+                wg_mask[i][y * bw + x] = (uint8_t)(slab_cov(x, y, WG_X * SS, WG_BAND_TOP * SS, WG_W * SS, wg_h[i] * SS, CARD_RADIUS * SS) * 255.0f);
         wg_bg_done[i] = 1;
     }
     wg_two_pass(i, 0, wg_band[i]);
-    for (int k = 0; k < n; k++) wg_band[i][k] = premul_over(wg_band[i][k], wg_bg[i][k]);
 }
 
 static uint32_t fnv(uint32_t h, const void *p, size_t n) {
@@ -3105,8 +3608,8 @@ static uint32_t wg_sig(int i) {
  * above it. Swiping up slides the front card up and
  * away while the card behind grows forward into its place. The deck position p is continuous
  * (card index + fraction), derived from wg_scroll so dragging and the snap spring work unchanged. */
-#define DECK_PEEK 14.0f
 #define DECK_BOTTOM (WG_Y1 - 6)
+#define WG_SHADOW_Y1 512 /* the front card's drop shadow may run below the column, down to the dock */
 static float wg_deck_pos(void) {
     float top = 0.0f;
     for (int i = 0; i < WG_COUNT - 1; i++) {
@@ -3117,9 +3620,46 @@ static float wg_deck_pos(void) {
     return (float)(WG_COUNT - 1) + (wg_scroll - top) / (float)(wg_h[WG_COUNT - 1] + WG_GAP);
 }
 
-static void wg_blit_card(int i, float top, float sc, int dim, int fade, float clip_bot) {
+/* The charging screen's liquid, in band coordinates (shared by every card), redrawn once a frame */
+#define CLQ_W (WG_BW / LQ_CELL + 2)
+#define CLQ_H (WG_MAXBH / LQ_CELL + 2)
+static const int card_liquid_on = CARD_LIQUID_ALPHA > 0;
+static uint32_t wg_lq_grid[CLQ_W * CLQ_H];
+static uint32_t wg_lq[WG_BW * SS * WG_MAXBH * SS];
+static uint64_t wg_lq_ms = 0;
+
+static void wg_liquid_update(void) {
+    if (!CARD_LIQUID_ALPHA || frame_ms == wg_lq_ms) return;
+    wg_lq_ms = frame_ms;
+    float tm = (float)(frame_ms % 3600000u) / 1000.0f;
+    const float ku = 1.7f / (1024.0f * CARD_LIQUID_SCALE), kv = 1.0f / (600.0f * CARD_LIQUID_SCALE);
+    for (int gy = 0; gy < CLQ_H; gy++) {
+        float py = (float)(gy * LQ_CELL), ey = (py - (WG_BAND_TOP + 104.0f)) / 208.0f;
+        for (int gx = 0; gx < CLQ_W; gx++) {
+            float px = (float)(gx * LQ_CELL), ex = (px - (WG_X + WG_W * 0.5f)) / (float)WG_W;
+            wg_lq_grid[gy * CLQ_W + gx] = liquid_col(px * ku, py * kv, tm, ex * 0.8f, ey * 0.6f);
+        }
+    }
+    lq_expand_t e = { wg_lq_grid, CLQ_W, wg_lq, WG_BW * SS };
+    par_for(WG_MAXBH * SS, liquid_expand, &e);
+}
+
+static inline uint32_t bilerp_px(const uint32_t *s0, const uint32_t *s1, int xi, int wx, int wy) {
+    uint32_t a = s0[xi], b = s0[xi + 1], c = s1[xi], d = s1[xi + 1], o = 0;
+    for (int sh = 0; sh < 32; sh += 8) {
+        int t = (int)((a >> sh) & 255) * (256 - wx) + (int)((b >> sh) & 255) * wx;
+        int u = (int)((c >> sh) & 255) * (256 - wx) + (int)((d >> sh) & 255) * wx;
+        int v = (t * (256 - wy) + u * wy) >> 16;
+        o |= (uint32_t)(v > 255 ? 255 : v) << sh;
+    }
+    return o;
+}
+
+/* Per pixel, bottom to top: map, frosted map (slab body), slab + shadow, liquid (slab body),
+ * press lift, content; then the deck's dim and fade. */
+static void wg_blit_card(int i, float top, float sc, int dim, int fade, float clip_bot, int lift) {
     int cy0 = (WG_Y0 - 6) * SS, cy1 = (int)(clip_bot * SS), bw = WG_BW * SS;
-    if (cy1 > WG_Y1 * SS) cy1 = WG_Y1 * SS;
+    if (cy1 > WG_SHADOW_Y1 * SS) cy1 = WG_SHADOW_Y1 * SS;
     int bh = (wg_h[i] + WG_BAND_EXTRA) * SS;
     float bcy = ((float)WG_BAND_TOP + wg_h[i] * 0.5f) * SS, bcx = (WG_X + WG_W * 0.5f) * SS;
     float scy = (top + wg_h[i] * 0.5f * sc) * SS;
@@ -3128,54 +3668,50 @@ static void wg_blit_card(int i, float top, float sc, int dim, int fade, float cl
     if (wg_sig_done[i] != wg_sig(i)) { wg_bake(i); wg_sig_done[i] = wg_sig(i); }
     int scaled = sc < 0.999f;
     float inv = 1.0f / sc;
+    uint32_t fa = fade >= 256 ? 256 : (uint32_t)fade;
     for (int sy = r0 < cy0 ? cy0 : r0; sy < (r1 > cy1 ? cy1 : r1); sy++) {
         uint32_t *dst = &backbuf[sy * PW];
         float rf = bcy + ((float)sy + 0.5f - scy) * inv - 0.5f;
         int ri = (int)floorf(rf);
         if (ri < 0 || ri >= bh) continue;
-        int wy = (int)((rf - ri) * 256.0f);
-        const uint32_t *s0 = &wg_band[i][ri * bw];
-        const uint32_t *s1 = &wg_band[i][(ri + 1 < bh ? ri + 1 : ri) * bw];
-        const uint8_t *mrow0 = &wg_mask[i][ri * bw], *mrow = &wg_mask[i][(wy >= 128 && ri + 1 < bh ? ri + 1 : ri) * bw];
+        int wy = (int)((rf - ri) * 256.0f), ri1 = ri + 1 < bh ? ri + 1 : ri;
+        const uint32_t *b0 = &wg_bg[i][ri * bw], *b1 = &wg_bg[i][ri1 * bw];
+        const uint32_t *f0 = &wg_band[i][ri * bw], *f1 = &wg_band[i][ri1 * bw];
+        const uint32_t *lrow = &wg_lq[ri * bw];
+        const uint8_t *mrow0 = &wg_mask[i][ri * bw], *mrow = &wg_mask[i][(wy >= 128 ? ri1 : ri) * bw];
         const uint32_t *frow = &wg_frost[sy * PW];
         for (int x = (WG_X - 12) * SS; x < bw; x++) {
-            uint32_t px, m;
+            uint32_t bgp, fgp, lc, m;
             if (!scaled) {
-                px = s0[x];
-                m = mrow0[x];
+                bgp = b0[x]; fgp = f0[x]; lc = lrow[x]; m = mrow0[x];
             } else {
                 float xf = bcx + ((float)x + 0.5f - bcx) * inv - 0.5f;
                 int xi = (int)floorf(xf);
                 if (xi < 0 || xi + 1 >= bw) continue;
                 int wx = (int)((xf - xi) * 256.0f);
                 m = mrow[wx >= 128 ? xi + 1 : xi];
-                uint32_t a = s0[xi], b = s0[xi + 1], c = s1[xi], d = s1[xi + 1], o = 0;
-                for (int sh = 0; sh < 32; sh += 8) {
-                    int t = (int)((a >> sh) & 255) * (256 - wx) + (int)((b >> sh) & 255) * wx;
-                    int u = (int)((c >> sh) & 255) * (256 - wx) + (int)((d >> sh) & 255) * wx;
-                    int v = (t * (256 - wy) + u * wy) >> 16;
-                    o |= (uint32_t)(v > 255 ? 255 : v) << sh;
-                }
-                px = o;
+                bgp = bilerp_px(b0, b1, xi, wx, wy);
+                fgp = bilerp_px(f0, f1, xi, wx, wy);
+                lc = lrow[xi];
             }
-            uint32_t a = px >> 24;
-            if (!a) continue;
-            if (dim < 256 || fade < 256) {
-                int m = dim * fade >> 8;
-                uint32_t rr = ((px >> 16) & 255) * m >> 8, gg = ((px >> 8) & 255) * m >> 8, bb = (px & 255) * m >> 8;
-                a = a * (uint32_t)fade >> 8;
-                if (!a) continue;
-                px = (a << 24) | (rr << 16) | (gg << 8) | bb;
+            if (!(bgp >> 24) && !(fgp >> 24)) continue;
+            uint32_t base = dst[x], under = base;
+            if (m) under = mix_px(under, frow[x], (m * fa) >> 8);
+            uint32_t c = premul_over(bgp, under) | 0xFF000000u;
+            if (m) {
+                if (CARD_LIQUID_ALPHA) c = mix_px(c, lc, CARD_LIQUID_ALPHA * m / 255);
+                if (lift) c = mix_px(c, CARD_EDGE_HIGHLIGHT, CARD_PRESS_LIFT * m / 255);
             }
-            uint32_t under = dst[x];
-            if (m) under = mix_px(under, frow[x], (m * (uint32_t)fade) >> 8);
-            dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, under) | 0xFF000000u);
+            c = premul_over(fgp, c) | 0xFF000000u;
+            if (dim < 256) c = mix_px(c, 0xFF000000u, (uint32_t)(256 - dim) * (bgp >> 24) >> 8);
+            dst[x] = fa < 256 ? mix_px(base, c, fa) : c;
         }
     }
 }
 
 static void wg_compose(void) {
     wg_frost_update();
+    wg_liquid_update();
     float p = wg_deck_pos();
     int f0 = (int)floorf(p);
     if (f0 < 0) f0 = 0;
@@ -3192,15 +3728,17 @@ static void wg_compose(void) {
             /* front / leaving: slides straight up, solid until it fades over the last 30% */
             float top = (float)(DECK_BOTTOM - wg_h[i]) + rel * (float)(wg_h[i] + 40);
             int fade = rel > -0.7f ? 256 : (int)((1.0f + rel) / 0.3f * 256.0f);
-            wg_blit_card(i, top, 1.0f, 256, fade < 0 ? 0 : fade, (float)WG_Y1);
-        } else {
+            int lift = rel > -0.02f && touch_down && !press_moved && press_x0 >= WG_X && press_x0 < WG_X + WG_W &&
+                       press_y0 >= (int)top && press_y0 < (int)top + wg_h[i];
+            wg_blit_card(i, top, 1.0f, 256, fade < 0 ? 0 : fade, (float)WG_SHADOW_Y1, lift);
+        } else if (rel < 1.0f) {
+            /* no cards peek out behind the front one: the next card only appears while it grows forward */
             float d = rel;
             float sc = 1.0f - 0.06f * d;
-            /* top edge peeks above the front card; anything that would hang below the front card is cut off */
-            float top = (float)DECK_BOTTOM - hf - DECK_PEEK * d;
+            float top = (float)DECK_BOTTOM - hf;
             int dim = 256 - (int)(d * 72.0f);
-            int fade = d > 2.0f ? (int)((2.6f - d) / 0.6f * 256.0f) : 256;
-            wg_blit_card(i, top, sc, dim, fade, (float)DECK_BOTTOM);
+            int fade = (int)((1.0f - d) * 256.0f);
+            wg_blit_card(i, top, sc, dim, fade, (float)DECK_BOTTOM, 0);
         }
     }
 }
@@ -3231,7 +3769,7 @@ static void render_widgets(void) {
 
 /* Swipe frames redraw only the widget column over the live map. */
 #define WG_RX0 56
-#define WG_RX1 516
+#define WG_RX1 532
 static int wg_fast_ok = 0;
 static void wg_fast_frame(void) {
     if (mirror_live()) {
@@ -3279,11 +3817,8 @@ static void render_home(int aa_live) {
     }
 
     /* Layout on an 8px grid: cards x 80..504, 24px inner padding */
-    /* Left rail */
-    ico_car_top(40, 240, COL_WHITE, 215);
-    ico_seat_heat(42, 312, COL_WHITE, 215);
-    if (hit_box(16, 216, 48, 48)) current_view = VIEW_VEHICLE;
-    if (hit_box(16, 288, 48, 48)) current_view = VIEW_SYSTEM;
+    /* Left rail: decorative signature only, no touch targets */
+    draw_signature();
 
     render_widgets();
 
@@ -3299,7 +3834,7 @@ static void render_sport(float temp_c) {
     fill_rect(64, 50, 42, 3, COL_CYAN);
     fill_rect(106, 50, 42, 3, COL_BMW_BLUE);
     fill_rect(148, 50, 42, 3, COL_M_RED);
-    draw_text_sz(64, 72, "BMW xDRIVE  |  M-SPORT TELEMETRY", COL_SILVER, 15.0f);
+    text_draw_c(FONT_BUTTON, 64, 72, "BMW xDRIVE  |  M-SPORT TELEMETRY", COL_SILVER);
 
     float spd = map_cruise ? (42.0f + 78.0f * (0.5f + 0.5f * sinf(anim_phase * 0.9f))) : 0.0f;
     float rpm = map_cruise ? (1.8f + 6.2f * (0.5f + 0.5f * sinf(anim_phase * 1.1f))) : 0.8f;
@@ -3319,12 +3854,12 @@ static void render_sport(float temp_c) {
                      lx + (int)(cosf(ang) * 116.0f), ly + (int)(sinf(ang) * 116.0f), 1.6f, COL_MUTED, 190);
         if (t % 2 == 0) {
             char nl[8]; snprintf(nl, sizeof(nl), "%d", t * 20);
-            draw_text_centered(lx + (int)(cosf(ang) * 90.0f), ly + (int)(sinf(ang) * 90.0f) - 6, nl, COL_MUTED, 11.0f);
+            text_center_c(FONT_TINY, lx + (int)(cosf(ang) * 90.0f), ly + (int)(sinf(ang) * 90.0f) - 6, nl, COL_MUTED);
         }
     }
     char sb[16]; snprintf(sb, sizeof(sb), "%d", (int)spd);
-    draw_text_centered(lx, ly - 36, sb, COL_WHITE, 60.0f);
-    draw_text_centered(lx, ly + 36, "KM/H", COL_SILVER, 15.0f);
+    text_center(FONT_GAUGE, lx, ly - 36, sb);
+    text_center_c(FONT_BUTTON, lx, ly + 36, "KM/H", COL_SILVER);
 
     /* Right Tachometer Pod with radial ticks, numeric scale & glowing tip */
     int rx = 768, ry = 264;
@@ -3341,34 +3876,34 @@ static void render_sport(float temp_c) {
         draw_line_aa(rx + (int)(cosf(ang) * 108.0f), ry + (int)(sinf(ang) * 108.0f),
                      rx + (int)(cosf(ang) * 116.0f), ry + (int)(sinf(ang) * 116.0f), 1.6f, t >= 7 ? COL_M_RED : COL_MUTED, 210);
         char nl[8]; snprintf(nl, sizeof(nl), "%d", t);
-        draw_text_centered(rx + (int)(cosf(ang) * 90.0f), ry + (int)(sinf(ang) * 90.0f) - 6, nl, t >= 7 ? COL_M_RED : COL_MUTED, 11.0f);
+        text_center_c(FONT_TINY, rx + (int)(cosf(ang) * 90.0f), ry + (int)(sinf(ang) * 90.0f) - 6, nl, t >= 7 ? COL_M_RED : COL_MUTED);
     }
     char rb[16]; snprintf(rb, sizeof(rb), "%.1f", rpm);
-    draw_text_centered(rx, ry - 36, rb, COL_WHITE, 60.0f);
-    draw_text_centered(rx, ry + 36, "x1000 RPM", COL_SILVER, 15.0f);
+    text_center(FONT_GAUGE, rx, ry - 36, rb);
+    text_center_c(FONT_BUTTON, rx, ry + 36, "x1000 RPM", COL_SILVER);
 
     /* Center Gear & Live xDrive Torque Split */
     int gear = 1 + (int)(spd / 26.0f); if (gear > 8) gear = 8;
     char gb[8]; snprintf(gb, sizeof(gb), "D%d", map_cruise ? gear : 0);
     draw_idrive_3d_card(446, 156, 132, 134, 18, 0xFF121C2C, 0xFF0A1019, 228, mode_colors[ride_mode], 1);
-    draw_text_centered(512, 174, "xDRIVE", COL_SILVER, 13.0f);
-    draw_text_centered(512, 204, map_cruise ? gb : "P", COL_WHITE, 34.0f);
+    text_center_c(FONT_SECONDARY, 512, 174, "xDRIVE", COL_SILVER);
+    text_center(FONT_DISPLAY, 512, 204, map_cruise ? gb : "P");
 
     int rear_pct = 55 + (int)(15.0f * sinf(anim_phase * 0.9f));
     int front_pct = 100 - rear_pct;
     char tq[32]; snprintf(tq, sizeof(tq), "F %d%%  |  R %d%%", front_pct, rear_pct);
-    draw_text_centered(512, 310, tq, COL_SILVER, 13.0f);
+    text_center_c(FONT_SECONDARY, 512, 310, tq, COL_SILVER);
     fill_rounded_pill(446, 334, 132, 5, 2, 0xFF1A2538, 220);
     fill_rounded_pill(446, 334, (132 * front_pct) / 100, 5, 2, COL_BMW_SKY, 240);
 
     int secs = lap_ms / 1000;
     char lstr[64]; snprintf(lstr, sizeof(lstr), "LAP %02d:%02d.%02d   |   TEMP %.1fC", secs / 60, secs % 60, (lap_ms % 1000) / 10, temp_c);
-    draw_text_sz(64, 444, lstr, COL_WHITE, 18.0f);
+    text_draw(FONT_TITLE_L, 64, 444, lstr);
     draw_frosted_card(658, 430, 144, 48, 14, 0xFF141D2B, 0xFF0C121C, 220, lap_running ? COL_M_RED : COL_GREEN, 1);
-    draw_text_centered(730, 445, lap_running ? "STOP" : "START LAP", COL_WHITE, 15.0f);
+    text_center(FONT_BUTTON, 730, 445, lap_running ? "STOP" : "START LAP");
     if (hit_box(658, 430, 144, 48)) lap_running = !lap_running;
     draw_frosted_card(818, 430, 130, 48, 14, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
-    draw_text_centered(883, 445, "RESET", COL_SILVER, 15.0f);
+    text_center_c(FONT_BUTTON, 883, 445, "RESET", COL_SILVER);
     if (hit_box(818, 430, 130, 48)) { lap_running = 0; lap_ms = 0; }
 }
 
@@ -3408,7 +3943,7 @@ static void draw_album_art(int x, int y, int sz) {
 
 static void draw_skip15(int icon, float cx, float cy) {
     draw_icon(icon, cx, cy, COL_WHITE, 235);
-    draw_text_b_centered((int)cx, text_top_for_cy((int)cy + 1, 11.0f), "15", COL_WHITE, 11.0f);
+    text_center_c(FONT_TINY, (int)cx, text_top(FONT_TINY, (int)cy + 1), "15", COL_TXT_PRIMARY);
 }
 
 /* Media: iDrive "now playing" - big light title, progress, transport row, cover art on the right */
@@ -3425,11 +3960,10 @@ static void render_media(void) {
     if (has) LINK_TEXT(link_shm->media_album, album);
     const int lx = 124, rx = 606;
     text_clip_x1 = rx; text_fade_w = 56;
-    draw_text_ex(FACE_LIGHT, lx, 112, has ? media_title : "Nothing playing", COL_WHITE, 40.0f, 255);
+    text_draw(FONT_DISPLAY_L, lx, 112, has ? media_title : "Nothing playing");
     text_clip_x1 = rx; text_fade_w = 40;
-    draw_text_ex(FACE_LIGHT, lx, 168, has ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"),
-                 COL_TEXT_2, 20.0f, 255);
-    if (album[0]) draw_text_sz(lx, 216, album, COL_TEXT_3, 13.0f);
+    text_draw_c(FONT_BODY, lx, 168, has ? media_artist : (link_up() ? "Play music on your phone" : "Connect phone: ApacheOS Link"), COL_TEXT_2);
+    if (album[0]) text_draw(FONT_SECONDARY, lx, 216, album);
     text_clip_x1 = 1 << 30; text_fade_w = 0;
 
     /* Progress */
@@ -3440,8 +3974,8 @@ static void render_media(void) {
     fmt_mss(has ? pos : 0, t0, sizeof(t0));
     t1[0] = '-';
     fmt_mss(has && media_dur > pos ? media_dur - pos : 0, t1 + 1, sizeof(t1) - 1);
-    draw_text_sz(lx, 258, t0, COL_TEXT_2, 13.0f);
-    draw_text_sz(rx - measure_text_w(t1, 13.0f), 258, t1, COL_TEXT_2, 13.0f);
+    text_draw_c(FONT_SECONDARY, lx, 258, t0, COL_TEXT_2);
+    text_draw_c(FONT_SECONDARY, rx - text_w(FONT_SECONDARY, t1), 258, t1, COL_TEXT_2);
     const int py = 288, pw = rx - lx;
     fill_rounded_pill(lx, py - 1, pw, 3, 1, COL_WHITE, 52);
     if (f > 0.0f) fill_rounded_pill(lx, py - 1, (int)(pw * f), 3, 1, COL_WHITE, 235);
@@ -3472,7 +4006,7 @@ static void render_media(void) {
     int spd = link_up() && link_shm->media_speed_x100 > 0 ? link_shm->media_speed_x100 : 100;
     if (spd % 100 == 0) snprintf(sp, sizeof(sp), "%dx", spd / 100);
     else snprintf(sp, sizeof(sp), "%d.%dx", spd / 100, (spd % 100) / 10);
-    draw_text_ex(FACE_MED, 764 - measure_text_ex(FACE_MED, sp, 15.0f) / 2, text_top_for_cy(cy, 15.0f), sp, COL_WHITE, 15.0f, ca);
+    text_draw_ca(FONT_BUTTON, 764 - text_w(FONT_BUTTON, sp) / 2, text_top(FONT_BUTTON, cy), sp, text_styles[FONT_BUTTON].col, ca);
     draw_icon(ICON_NEXT, 824, cy, COL_WHITE, ca);
     if (has && tap_box(678, cy - 26, 52, 52)) link_cmd("media prev");
     if (has && tap_box(740, cy - 26, 48, 52)) link_cmd("media speed");
@@ -3481,7 +4015,7 @@ static void render_media(void) {
 
 static void render_apps(void) {
     draw_idrive_3d_card(64, 54, 896, 444, 22, 0xFF0D131D, 0xFF080B12, 232, COL_CARD_BORDER, 0);
-    draw_text_sz(100, 78, "APPLICATIONS", COL_SILVER, 18.0f);
+    text_draw_c(FONT_TITLE_L, 100, 78, "APPLICATIONS", COL_SILVER);
     const char *app_names[6] = {
         openauto_available ? "OpenAuto (AA)" : "Navigation",
         "xDrive Gauges", "Spotify Media", "Vehicle Status", "System Setup", "Cruise Demo"
@@ -3491,7 +4025,7 @@ static void render_apps(void) {
         int col = i % 3, row = i / 3;
         int ax = 104 + col * 276, ay = 136 + row * 164;
         draw_idrive_3d_card(ax, ay, 248, 140, 18, 0xFF141D2B, 0xFF0C121C, 225, COL_CARD_BORDER, 0);
-        draw_text_centered(ax + 124, ay + 58, app_names[i], COL_WHITE, 18.0f);
+        text_center(FONT_TITLE_L, ax + 124, ay + 58, app_names[i]);
         if (hit_box(ax, ay, 248, 140)) {
             if (i == 0 && (openauto_available || frame_aa_live)) {
                 request_projection(frame_aa_live);
@@ -3532,7 +4066,7 @@ static void blit_premul(int x, int y, int w, int h, const uint32_t *src) {
             if ((unsigned)px >= (unsigned)cv_w) continue;
             uint32_t p = s[c];
             uint32_t a = p >> 24;
-            if (!a) continue;
+            if (!p) continue;
             if (a == 255) { d[px] = p; continue; }
             uint32_t q = d[px], ia = 255 - a;
             uint32_t rr = ((p >> 16) & 0xFF) + (((q >> 16) & 0xFF) * ia + 127) / 255;
@@ -3606,7 +4140,7 @@ static void draw_car_stage(void) {
         car_bg_valid = 1;
     }
     if (car_img) blit_premul(CAR_SX * SS, CAR_SY * SS, CAR_SW * SS, CAR_SH * SS, car_img);
-    draw_text_centered(CAR_SX + CAR_SW / 2, CAR_SY + CAR_SH - 26, "DRAG TO ROTATE", COL_SILVER, 11.0f);
+    text_center_c(FONT_TINY, CAR_SX + CAR_SW / 2, CAR_SY + CAR_SH - 26, "DRAG TO ROTATE", COL_SILVER);
 }
 
 /* While the car is being turned, redraw only its stage over the cached background. */
@@ -3634,7 +4168,7 @@ static void car_fast_frame(void) {
     for (int r = 0; r < CAR_SH * SS; r++)
         memcpy(&backbuf[(CAR_SY * SS + r) * PW + CAR_SX * SS], &car_bg[r * CAR_SW * SS], CAR_SW * SS * 4);
     if (car_img) blit_premul(CAR_SX * SS, CAR_SY * SS, CAR_SW * SS, CAR_SH * SS, car_img);
-    draw_text_centered(CAR_SX + CAR_SW / 2, CAR_SY + CAR_SH - 26, "DRAG TO ROTATE", COL_SILVER, 11.0f);
+    text_center_c(FONT_TINY, CAR_SX + CAR_SW / 2, CAR_SY + CAR_SH - 26, "DRAG TO ROTATE", COL_SILVER);
     clock_gettime(CLOCK_MONOTONIC, &tc);
     present_fb_region(CAR_SX, CAR_SY, CAR_SX + CAR_SW, CAR_SY + CAR_SH);
     clock_gettime(CLOCK_MONOTONIC, &td);
@@ -3655,62 +4189,62 @@ static void car_fast_frame(void) {
 static void render_vehicle(int bat_pct, int volt_mv, int curr_ma, float temp_c,
                            long uptime_s, unsigned long free_mb, unsigned long total_mb) {
     draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
-    draw_text_sz(68, 74, "BMW xDRIVE  |  VEHICLE & KERNEL DIAGNOSTICS", COL_SILVER, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 74, "BMW xDRIVE  |  VEHICLE & KERNEL DIAGNOSTICS", COL_SILVER);
 
     draw_car_stage();
     draw_frosted_card(646, 360, 280, 100, 16, 0xFF121B29, 0xFF0A0F18, 220, COL_CARD_BORDER, 0);
-    draw_text_centered(786, 376, "xDRIVE AWD  |  NOMINAL", COL_GREEN, 15.0f);
+    text_center_c(FONT_BUTTON, 786, 376, "xDRIVE AWD  |  NOMINAL", COL_GREEN);
     char vt[64];
     snprintf(vt, sizeof(vt), "MODE: %s   |   %.1f C", mode_names[ride_mode], temp_c);
-    draw_text_centered(786, 410, vt, COL_SILVER, 15.0f);
+    text_center_c(FONT_BUTTON, 786, 410, vt, COL_SILVER);
 
     char b[128];
     unsigned long used_mb = total_mb > free_mb ? (total_mb - free_mb) : 0;
     snprintf(b, sizeof(b), "BATTERY:  %d%%  |  %d mV  |  %d mA", bat_pct, volt_mv, curr_ma);
-    draw_text_sz(68, 134, b, COL_GREEN, 18.0f);
+    text_draw_c(FONT_TITLE_L, 68, 134, b, COL_GREEN);
     snprintf(b, sizeof(b), "RAM USED: %lu MB / %lu MB", used_mb, total_mb);
-    draw_text_sz(68, 184, b, COL_WHITE, 18.0f);
+    text_draw(FONT_TITLE_L, 68, 184, b);
     snprintf(b, sizeof(b), "KERNEL:   4.4.146+ armv7l  |  %ld s", uptime_s);
-    draw_text_sz(68, 232, b, COL_SILVER, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 232, b, COL_SILVER);
     snprintf(b, sizeof(b), "DISPLAY:  1024x600 RGBA_8888 (mtkfb)");
-    draw_text_sz(68, 278, b, COL_SILVER, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 278, b, COL_SILVER);
     snprintf(b, sizeof(b), "INPUTS:   %s  |  %s", touch_fd >= 0 ? "gt9xx Touch" : "No Touch", kpd_fd >= 0 ? "mtk-kpd" : "No Keys");
-    draw_text_sz(68, 324, b, COL_CYAN, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 324, b, COL_CYAN);
     snprintf(b, sizeof(b), "WIRELESS: Wi-Fi AP + BT Android Auto");
-    draw_text_sz(68, 370, b, COL_SILVER, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 370, b, COL_SILVER);
     snprintf(b, sizeof(b), "AUDIO:    mt-snd-card (/dev/snd/pcmC0D0p)");
-    draw_text_sz(68, 416, b, COL_AMBER, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 416, b, COL_AMBER);
 }
 
 /* SYSTEM SETTINGS VIEW */
 static void render_system(void) {
     draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
-    draw_text_sz(68, 74, "SYSTEM SETTINGS", COL_SILVER, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 74, "SYSTEM SETTINGS", COL_SILVER);
     char bbuf[64]; snprintf(bbuf, sizeof(bbuf), "DISPLAY BRIGHTNESS: %d%%", (brightness_level * 100) / 255);
-    draw_text_sz(68, 128, bbuf, COL_WHITE, 18.0f);
+    text_draw(FONT_TITLE_L, 68, 128, bbuf);
     int sx = 68, sy = 166, sw = 888, sh = 42;
     draw_frosted_card(sx, sy, sw, sh, 12, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
     int fill = ((brightness_level - 20) * (sw - 8)) / (255 - 20); if (fill < 16) fill = 16;
     fill_rounded_pill(sx + 4, sy + 4, fill, sh - 8, 10, COL_BMW_SKY, 230);
     if (drag_box(sx, sy - 12, sw, sh + 24)) write_brightness(20 + ((touch_x - sx) * (255 - 20)) / sw);
 
-    draw_text_sz(68, 240, "xDRIVE DRIVING MODE", COL_SILVER, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 240, "xDRIVE DRIVING MODE", COL_SILVER);
     for (int m = 0; m < 4; m++) {
         int mx = 68 + m * 226, my = 272;
         int active = (ride_mode == m);
         draw_idrive_3d_card(mx, my, 210, 68, 16, 0xFF141D2B, 0xFF0C121C, 220, active ? mode_colors[m] : COL_CARD_BORDER, active ? 1 : 0);
-        draw_text_centered(mx + 105, my + 24, mode_names[m], active ? mode_colors[m] : COL_SILVER, 18.0f);
+        text_center_c(FONT_TITLE_L, mx + 105, my + 24, mode_names[m], active ? mode_colors[m] : COL_SILVER);
         if (hit_box(mx, my, 210, 68)) ride_mode = m;
     }
 
     draw_frosted_card(68, 388, 260, 72, 16, 0xFF142238, 0xFF0C1524, 230, COL_BMW_SKY, 1);
-    draw_text_centered(198, 414, "REBOOT SYSTEM", COL_WHITE, 18.0f);
+    text_center(FONT_TITLE_L, 198, 414, "REBOOT SYSTEM");
 #ifndef __APPLE__
     if (hit_box(68, 388, 260, 72)) { sync(); reboot(RB_AUTOBOOT); }
 #endif
 
     draw_frosted_card(352, 388, 260, 72, 16, 0xFF3A1016, 0xFF22090D, 230, COL_M_RED, 1);
-    draw_text_centered(482, 414, "POWER OFF", COL_WHITE, 18.0f);
+    text_center(FONT_TITLE_L, 482, 414, "POWER OFF");
 #ifndef __APPLE__
     if (hit_box(352, 388, 260, 72)) { sync(); reboot(RB_POWER_OFF); }
 #else
@@ -3729,7 +4263,7 @@ static uint32_t avatar_col(const char *s) {
     return pal[h % 6];
 }
 
-static void draw_avatar(float cx, float cy, float r, const char *name, float px) {
+static void draw_avatar(float cx, float cy, float r, const char *name, int st) {
     draw_circle_f(cx, cy, r, avatar_col(name), 255);
     char ini[2] = {'?', 0};
     for (const char *p = name; p && *p; p++) {
@@ -3738,7 +4272,7 @@ static void draw_avatar(float cx, float cy, float r, const char *name, float px)
             break;
         }
     }
-    draw_text_b_centered((int)cx, text_top_for_cy((int)cy, px), ini, COL_WHITE, px);
+    text_center(st, (int)cx, text_top(st, (int)cy), ini);
 }
 
 static void ico_bell(float cx, float cy, uint32_t col, uint8_t a) {
@@ -3811,63 +4345,24 @@ static void link_frame(void) {
     }
 }
 
+/* Active call: green handset, caller and timer in the status row, centred under the handle */
 static void draw_link_status(void) {
-    char dev[48], s[96];
-    int up = link_up();
-    int x = 54;
-    /* Full-screen apps show their name top-left instead of the phone/notification pills */
-    if (current_view == VIEW_MEDIA || current_view == VIEW_PHONE) {
-        const char *title = current_view == VIEW_PHONE ? "Telephone" : (up && media_app[0] ? media_app : "Media");
-        draw_text_ex(FACE_MED, 96, text_top_for_cy(21, 16.0f), title, COL_WHITE, 16.0f, 245);
-        if (current_view == VIEW_MEDIA && up && media_title[0])
-            draw_circle_f(96 + measure_text_ex(FACE_MED, title, 16.0f) + 14.0f, 21.0f, 4.5f, media_playing ? 0xFF3DDC84 : COL_MUTED, 255);
-        goto call_pill;
-    }
-    if (up) {
-        LINK_TEXT(link_shm->device, dev);
-        if (link_shm->battery_pct >= 0) snprintf(s, sizeof(s), "%s  %d%%", dev, link_shm->battery_pct);
-        else snprintf(s, sizeof(s), "%s", dev);
-    } else {
-        snprintf(s, sizeof(s), "Phone not connected");
-    }
-    int w = measure_text_ex(FACE_MED, s, 13.0f) + 44;
-    fill_rounded_pill(x, 8, w, 26, 13, 0xFF1B2440, 210);
-    draw_circle_f(x + 14.0f, 21.0f, 4.0f, up ? 0xFF3DDC84 : COL_MUTED, 255);
-    ico_phone_small(x + 28, 21, COL_WHITE, up ? 235 : 140);
-    draw_text_sz_alpha(x + 38, text_top_for_cy(21, 13.0f), s, COL_WHITE, 13.0f, up ? 240 : 150);
-    if (hit_box(x, 4, w, 34)) current_view = VIEW_PHONE;
-    x += w + 8;
-
-    int n = up ? (int)link_shm->notif_count : 0;
-    int bw = n ? 58 : 38;
-    fill_rounded_pill(x, 8, bw, 26, 13, n ? 0xFF1E3A8A : 0xFF1B2440, 210);
-    ico_bell(x + 19.0f, 19.0f, COL_WHITE, up ? 235 : 140);
-    if (n) {
-        char c[8];
-        snprintf(c, sizeof(c), "%d", n);
-        draw_text_b(x + 32, text_top_for_cy(21, 13.0f), c, COL_WHITE, 13.0f);
-    }
-    if (hit_box(x, 4, bw, 34)) current_view = VIEW_NOTIFS;
-
-call_pill:
-    if (up && (link_shm->call_state == LINK_CALL_ACTIVE || link_shm->call_state == LINK_CALL_DIALING)) {
-        char name[64], d[16];
-        LINK_TEXT(link_shm->call_name, name);
-        if (link_shm->call_state == LINK_CALL_ACTIVE) fmt_dur(frame_ms - call_t0, d, sizeof(d));
-        else snprintf(d, sizeof(d), "calling");
-        snprintf(s, sizeof(s), "%s  %s", name[0] ? name : "Call", d);
-        int cw = measure_text_ex(FACE_BOLD, s, 13.0f) + 44;
-        int cx = 512 - cw / 2;
-        fill_rounded_pill(cx, 8, cw, 26, 13, 0xFF15803D, 235);
-        ico_phone_small(cx + 18, 21, COL_WHITE, 255);
-        draw_text_b(cx + 32, text_top_for_cy(21, 13.0f), s, COL_WHITE, 13.0f);
-        if (hit_box(cx, 4, cw, 34)) current_view = VIEW_PHONE;
-    }
+    char name[64], d[16], s[96];
+    if (!link_up() || (link_shm->call_state != LINK_CALL_ACTIVE && link_shm->call_state != LINK_CALL_DIALING)) return;
+    LINK_TEXT(link_shm->call_name, name);
+    if (link_shm->call_state == LINK_CALL_ACTIVE) fmt_dur(frame_ms - call_t0, d, sizeof(d));
+    else snprintf(d, sizeof(d), "calling");
+    snprintf(s, sizeof(s), "%s  %s", name[0] ? name : "Call", d);
+    int cw = text_w(FONT_STATUS, s) + 18;
+    int cx = W / 2 - cw / 2;
+    st_phone(cx + 4.0f, STATUS_CY, STATUS_LAMP_COL, 255);
+    text_draw(FONT_STATUS, cx + 18, text_top(FONT_STATUS, STATUS_CY), s);
+    if (hit_box(cx - 8, 0, cw + 16, 38)) current_view = VIEW_PHONE;
 }
 
 static void draw_not_linked(int cx, int cy) {
-    draw_text_b_centered(cx, cy - 30, "Phone not connected", COL_WHITE, 22.0f);
-    draw_text_centered(cx, cy + 6, "Join the ApacheOS Wi-Fi and open ApacheOS Link", COL_TEXT_3, 15.0f);
+    text_center(FONT_HEADLINE, cx, cy - 30, "Phone not connected");
+    text_center_c(FONT_BUTTON, cx, cy + 6, "Join the ApacheOS Wi-Fi and open ApacheOS Link", COL_TXT_SECONDARY);
 }
 
 /* Telephone: iDrive layout - phone + menu on the left, the selected list on the right */
@@ -3888,12 +4383,12 @@ static void draw_phone_glyph(int x, int y) {
 static int phone_row(int y, int icon, uint32_t icol, const char *avatar, const char *l1, const char *l2, const char *right,
                      int card) {
     if (icon >= 0) draw_icon(icon, 432, y + 22, icol, 235);
-    else if (avatar) draw_avatar(434.0f, y + 26.0f, 17.0f, avatar, 14.0f);
+    else if (avatar) draw_avatar(434.0f, y + 26.0f, 17.0f, avatar, FONT_LABEL);
     text_clip_x1 = right ? 780 : 900; text_fade_w = 28;
-    draw_text_ex(FACE_LIGHT, 462, y + 6, l1, COL_WHITE, 20.0f, 255);
-    if (l2 && l2[0]) draw_text_sz(462, y + 32, l2, COL_TEXT_3, 13.0f);
+    text_draw(FONT_BODY, 462, y + 6, l1);
+    if (l2 && l2[0]) text_draw(FONT_SECONDARY, 462, y + 32, l2);
     text_clip_x1 = 1 << 30; text_fade_w = 0;
-    if (right) draw_text_sz((card ? 918 : 966) - measure_text_w(right, 13.0f), y + 10, right, COL_TEXT_2, 13.0f);
+    if (right) text_draw_c(FONT_SECONDARY, (card ? 918 : 966) - text_w(FONT_SECONDARY, right), y + 10, right, COL_TEXT_2);
     if (card) {
         liquid_glass(934, y + 6, 40, 40, 10, 0);
         draw_icon(ICON_CARD, 954, y + 26, COL_WHITE, 220);
@@ -3923,14 +4418,14 @@ static void render_phone(void) {
 
     int up = link_up();
     draw_phone_glyph(124, 72);
-    draw_text_ex(FACE_MED, 186, 84, "My Phone", up ? COL_SEL : COL_TEXT_3, 18.0f, 255);
+    text_draw_c(FONT_TITLE, 186, 86, "My Phone", up ? COL_SEL : COL_TXT_SECONDARY);
     if (up) {
         int lvl = link_shm->signal_level;
         draw_icon(ICON_SIGNAL, 196, 124, COL_WHITE, lvl < 0 ? 90 : (uint8_t)(120 + lvl * 33));
         int b = link_shm->battery_pct;
         ico_battery_h(212, 119, b < 0 ? 0 : b, b >= 0 && b <= 20 ? COL_MISSED : 0xFF3DDC84, 255);
     } else {
-        draw_text_sz(186, 112, "Not connected", COL_TEXT_3, 13.0f);
+        text_draw(FONT_SECONDARY, 186, 112, "Not connected");
     }
 
     static const char *menu[4] = {"Calls", "Favourites", "Contacts", "Dial"};
@@ -3940,7 +4435,7 @@ static void render_phone(void) {
         int my = 212 + i * 48;
         uint32_t c = phone_tab == i ? COL_SEL : COL_WHITE;
         draw_icon(micon[i], 138, my, c, 240);
-        draw_text_ex(FACE_LIGHT, 162, text_top_for_cy(my, 20.0f), menu[i], c, 20.0f, 255);
+        text_draw_c(FONT_BODY, 162, text_top(FONT_BODY, my), menu[i], c);
         if (tap_box(116, my - 22, 220, 44)) { phone_tab = i; sel_contact = -1; }
     }
 
@@ -3951,10 +4446,10 @@ static void render_phone(void) {
         /* All / Missed filter pills */
         liquid_glass(512, 78, 108, 34, 17, !calls_missed_only);
         draw_icon(ICON_CALLS, 540, 95, calls_missed_only ? COL_WHITE : COL_SEL, 235);
-        draw_text_ex(FACE_MED, 556, text_top_for_cy(95, 15.0f), "All", calls_missed_only ? COL_WHITE : COL_SEL, 15.0f, 255);
+        text_draw_c(FONT_LABEL, 556, text_top(FONT_LABEL, 95), "All", calls_missed_only ? COL_TXT_PRIMARY : COL_SEL);
         if (calls_missed_only) liquid_glass(636, 78, 124, 34, 17, 1);
         draw_icon(ICON_CALL_MISSED, 662, 95, calls_missed_only ? COL_SEL : COL_MISSED, 235);
-        draw_text_ex(FACE_MED, 678, text_top_for_cy(95, 15.0f), "Missed", calls_missed_only ? COL_SEL : COL_WHITE, 15.0f, 255);
+        text_draw_c(FONT_LABEL, 678, text_top(FONT_LABEL, 95), "Missed", calls_missed_only ? COL_SEL : COL_TXT_PRIMARY);
         if (tap_box(512, 70, 108, 50)) { calls_missed_only = 0; phone_scroll[TAB_CALLS] = 0; }
         if (tap_box(636, 70, 124, 50)) { calls_missed_only = 1; phone_scroll[TAB_CALLS] = 0; }
 
@@ -3962,8 +4457,8 @@ static void render_phone(void) {
         for (uint32_t i = 0; i < link_shm->call_count && i < LINK_MAX_CALLS; i++)
             if (!calls_missed_only || link_shm->calls[i].kind == LINK_CALL_MISSED) idx[n++] = (int)i;
         if (n == 0) {
-            draw_text_ex(FACE_LIGHT, 462, 160, calls_missed_only ? "No missed calls" : "No recent calls", COL_TEXT_3, 20.0f, 255);
-            draw_text_sz(462, 194, "Allow call log access in ApacheOS Link to see calls here", COL_TEXT_3, 13.0f);
+            text_draw_c(FONT_BODY, 462, 160, calls_missed_only ? "No missed calls" : "No recent calls", COL_TXT_SECONDARY);
+            text_draw(FONT_SECONDARY, 462, 194, "Allow call log access in ApacheOS Link to see calls here");
             return;
         }
         phone_list_scroll(TAB_CALLS, n, rh, ly0, ly1);
@@ -3996,10 +4491,10 @@ static void render_phone(void) {
             if (!favs || link_shm->contacts[i].fav) idx[n++] = i;
         char hdr[48];
         snprintf(hdr, sizeof(hdr), favs ? "%d favourites" : "%d contacts", n);
-        draw_text_sz(462, 88, hdr, COL_TEXT_3, 13.0f);
+        text_draw(FONT_SECONDARY, 462, 88, hdr);
         if (n == 0) {
-            draw_text_ex(FACE_LIGHT, 462, 160, favs ? "No favourites" : "No contacts", COL_TEXT_3, 20.0f, 255);
-            if (favs) draw_text_sz(462, 194, "Star contacts on your phone to see them here", COL_TEXT_3, 13.0f);
+            text_draw_c(FONT_BODY, 462, 160, favs ? "No favourites" : "No contacts", COL_TXT_SECONDARY);
+            if (favs) text_draw(FONT_SECONDARY, 462, 194, "Star contacts on your phone to see them here");
             return;
         }
         if (!favs && sel_contact >= 0 && sel_contact < total) {
@@ -4024,15 +4519,14 @@ static void render_phone(void) {
     } else {
         /* Dial pad */
         size_t dl = strlen(dial_buf);
-        int tw = measure_text_ex(FACE_LIGHT, dial_buf, 34.0f);
-        if (dl) draw_text_ex(FACE_LIGHT, 700 - tw / 2, 84, dial_buf, COL_WHITE, 34.0f, 255);
-        else draw_text_ex(FACE_LIGHT, 700 - measure_text_ex(FACE_LIGHT, "Enter a number", 20.0f) / 2, 94, "Enter a number", COL_TEXT_3, 20.0f, 255);
+        int tw = text_w(FONT_DISPLAY, dial_buf);
+        if (dl) text_draw(FONT_DISPLAY, 700 - tw / 2, 84, dial_buf);
+        else text_draw_c(FONT_BODY, 700 - text_w(FONT_BODY, "Enter a number") / 2, 94, "Enter a number", COL_TXT_SECONDARY);
         static const char *keys[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"};
         for (int k = 0; k < 12; k++) {
             int kx = 610 + (k % 3) * 90, ky = 176 + (k / 3) * 62;
             liquid_glass(kx - 36, ky - 26, 72, 52, 26, 0);
-            draw_text_ex(FACE_LIGHT, kx - measure_text_ex(FACE_LIGHT, keys[k], 26.0f) / 2, text_top_for_cy(ky, 26.0f), keys[k],
-                         COL_WHITE, 26.0f, 255);
+            text_draw(FONT_HEADLINE_L, kx - text_w(FONT_HEADLINE_L, keys[k]) / 2, text_top(FONT_HEADLINE_L, ky), keys[k]);
             if (tap_box(kx - 40, ky - 30, 80, 60) && dl < sizeof(dial_buf) - 1) { dial_buf[dl++] = keys[k][0]; dial_buf[dl] = 0; }
         }
         fill_rounded_grad(664, 430, 72, 56, 28, 0xFF34D36A, 0xFF138A3E, 255);
@@ -4046,18 +4540,18 @@ static void render_phone(void) {
 
 static void render_notifs(void) {
     draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
-    draw_text_sz(68, 74, "NOTIFICATIONS", COL_SILVER, 15.0f);
+    text_draw_c(FONT_BUTTON, 68, 74, "NOTIFICATIONS", COL_SILVER);
     if (!link_up()) { draw_not_linked(512, 280); return; }
 
     int idx[LINK_MAX_NOTIFS];
     int n = sorted_notifs(idx);
     if (n == 0) {
         ico_bell(512, 240, COL_TEXT_3, 200);
-        draw_text_centered(512, 268, "No notifications", COL_TEXT_3, 18.0f);
+        text_center_c(FONT_TITLE_L, 512, 268, "No notifications", COL_TXT_SECONDARY);
         return;
     }
     draw_frosted_card(808, 62, 152, 38, 19, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
-    draw_text_b_centered(884, text_top_for_cy(81, 13.0f), "CLEAR ALL", COL_WHITE, 13.0f);
+    text_center(FONT_BUTTON, 884, text_top(FONT_BUTTON, 81), "CLEAR ALL");
     if (hit_box(808, 58, 152, 46)) {
         for (int i = 0; i < n; i++) link_cmd("dismiss %s", link_shm->notifs[idx[i]].key);
     }
@@ -4089,11 +4583,11 @@ static void render_notifs(void) {
 
         fill_rounded_grad(lx, y, lw, rh - 8, 14, 0xFF18233A, 0xFF111A2C, 235);
         stroke_rounded(lx + 0.5f, y + 0.5f, lw - 1.0f, rh - 9.0f, 13.5f, 1.0f, COL_WHITE, 18);
-        draw_avatar(lx + 34.0f, y + (rh - 8) * 0.5f, 20.0f, app, 16.0f);
+        draw_avatar(lx + 34.0f, y + (rh - 8) * 0.5f, 20.0f, app, FONT_TITLE);
         text_clip_x1 = lx + lw - 70; text_fade_w = 40;
-        draw_text_sz(lx + 68, y + 6, meta, COL_BMW_GLOW, 12.0f);
-        draw_text_b(lx + 68, y + 22, title[0] ? title : app, COL_WHITE, 16.0f);
-        draw_text_sz(lx + 68, y + 44, text, COL_TEXT_2, 13.0f);
+        text_draw_c(FONT_CAPTION, lx + 68, y + 6, meta, COL_BMW_GLOW);
+        text_draw(FONT_TITLE, lx + 68, y + 22, title[0] ? title : app);
+        text_draw_c(FONT_SECONDARY, lx + 68, y + 44, text, COL_TEXT_2);
         text_clip_x1 = 1 << 30; text_fade_w = 0;
 
         float bx = lx + lw - 34.0f, by = y + (rh - 8) * 0.5f;
@@ -4113,11 +4607,11 @@ static void draw_toast(void) {
     int y = 48 - (int)((1.0f - t) * 30.0f);
     uint8_t a = (uint8_t)(t * 245.0f);
     draw_idrive_3d_card(262, y, 500, 76, 18, 0xFF15213A, 0xFF0C1426, a, COL_BMW_SKY, 1);
-    draw_avatar(300.0f, y + 38.0f, 20.0f, toast_app, 16.0f);
+    draw_avatar(300.0f, y + 38.0f, 20.0f, toast_app, FONT_TITLE);
     text_clip_x1 = 744; text_fade_w = 30;
-    draw_text_sz_alpha(334, y + 8, toast_app, COL_BMW_GLOW, 12.0f, a);
-    draw_text_ex(FACE_BOLD, 334, y + 24, toast_title[0] ? toast_title : toast_app, COL_WHITE, 16.0f, a);
-    draw_text_sz_alpha(334, y + 46, toast_text, COL_TEXT_2, 13.0f, a);
+    text_draw_ca(FONT_CAPTION, 334, y + 8, toast_app, COL_BMW_GLOW, a);
+    text_draw_ca(FONT_TITLE, 334, y + 24, toast_title[0] ? toast_title : toast_app, text_styles[FONT_TITLE].col, a);
+    text_draw_ca(FONT_SECONDARY, 334, y + 46, toast_text, COL_TEXT_2, a);
     text_clip_x1 = 1 << 30; text_fade_w = 0;
 }
 
@@ -4135,21 +4629,21 @@ static void draw_incoming_call(void) {
     LINK_TEXT(link_shm->call_number, num);
     fill_rect_alpha(0, 0, W, H, 0xFF05070F, 175);
     draw_idrive_3d_card(262, 100, 500, 400, 26, 0xFF14213A, 0xFF0B1324, 242, COL_GREEN, 1);
-    draw_text_centered(512, 126, "INCOMING CALL", COL_GREEN, 15.0f);
+    text_center_c(FONT_BUTTON, 512, 126, "INCOMING CALL", COL_GREEN);
     float pulse = 0.5f + 0.5f * sinf(anim_phase * 5.0f);
     draw_ring_arc(512.0f, 214.0f, 54.0f + 8.0f * pulse, 2.0f, 0, 360, COL_GREEN, (uint8_t)(160 * (1.0f - pulse)));
-    draw_avatar(512.0f, 214.0f, 46.0f, name[0] ? name : num, 34.0f);
+    draw_avatar(512.0f, 214.0f, 46.0f, name[0] ? name : num, FONT_DISPLAY);
     text_clip_x1 = 740; text_fade_w = 20;
-    draw_text_b_centered(512, 280, name[0] ? name : "Unknown caller", COL_WHITE, 26.0f);
+    text_center(FONT_HEADLINE_L, 512, 280, name[0] ? name : "Unknown caller");
     text_clip_x1 = 1 << 30; text_fade_w = 0;
-    if (num[0] && strcmp(num, name)) draw_text_centered(512, 318, num, COL_TEXT_3, 15.0f);
+    if (num[0] && strcmp(num, name)) text_center_c(FONT_BUTTON, 512, 318, num, COL_TXT_SECONDARY);
 
     draw_circle_f(400.0f, (float)CALL_BTN_Y, 36.0f, COL_M_RED, 255);
     ico_phone(400.0f, (float)CALL_BTN_Y, COL_WHITE, 255);
-    draw_text_centered(400, CALL_BTN_Y + 44, "Decline", COL_TEXT_2, 13.0f);
+    text_center_c(FONT_SECONDARY, 400, CALL_BTN_Y + 44, "Decline", COL_TEXT_2);
     draw_circle_f(624.0f, (float)CALL_BTN_Y, 36.0f, 0xFF16A34A, 255);
     ico_phone(624.0f, (float)CALL_BTN_Y, COL_WHITE, 255);
-    draw_text_centered(624, CALL_BTN_Y + 44, "Answer", COL_TEXT_2, 13.0f);
+    text_center_c(FONT_SECONDARY, 624, CALL_BTN_Y + 44, "Answer", COL_TEXT_2);
 }
 
 /* =========================================================================
@@ -4310,11 +4804,6 @@ static int chg_prev_view = VIEW_HOME, chg_from = 0, chg_press_ok = 0;
 static int drawn_view = -1, drawn_full = 0;
 static uint64_t chg_t0 = 0;
 static int g_bat_pct = 0, g_charging = 0, g_fast = 0;
-#define LQ_CELL 8
-#define LQ_W (W / LQ_CELL + 2)
-#define LQ_H (H / LQ_CELL + 2)
-static uint32_t lq[LQ_W * LQ_H];
-
 static void open_charging(void) {
     if (current_view == VIEW_CHARGING) return;
     chg_prev_view = current_view;
@@ -4326,78 +4815,32 @@ static void open_charging(void) {
 
 static void liquid_rows(int i0, int i1, void *ctx) {
     float tm = *(const float *)ctx;
-    const float dr = 6, dg = 30, db = 90, mr = 28, mg = 112, mb = 205;
     for (int gy = i0; gy < i1; gy++) {
         float v = (float)gy / (LQ_H - 1);
         for (int gx = 0; gx < LQ_W; gx++) {
             float u = (float)gx / (LQ_W - 1) * 1.7f;
-            float a = sinf(u * 2.2f + tm * 0.35f + 1.3f * sinf(v * 1.9f - tm * 0.27f));
-            float b = sinf(v * 2.6f - tm * 0.31f + 1.5f * sinf(u * 1.7f + tm * 0.22f));
-            float c = sinf((u + v) * 1.6f + tm * 0.18f + a * 0.9f);
-            float f = 0.5f + 0.22f * a + 0.18f * b + 0.10f * c;
-            float k1 = fabsf(sinf(u * 3.0f + b * 2.2f + tm * 0.5f)), k2 = fabsf(sinf(v * 3.4f + a * 2.0f - tm * 0.4f));
-            k1 *= k1; k1 *= k1; k1 *= k1;
-            k2 *= k2; k2 *= k2; k2 *= k2;
-            float caust = k1 * 0.45f + k2 * 0.35f;
-            float ex = u / 1.7f - 0.5f, ey = v - 0.5f, e = 1.0f - 0.9f * (ex * ex * 1.4f + ey * ey * 2.0f);
-            float r = (dr + (mr - dr) * f + caust * 120.0f) * e, g = (dg + (mg - dg) * f + caust * 175.0f) * e,
-                  bl = (db + (mb - db) * f + caust * 230.0f) * e;
-            if (r > 255) r = 255;
-            if (g > 255) g = 255;
-            if (bl > 255) bl = 255;
-            if (r < 0) r = 0;
-            if (g < 0) g = 0;
-            if (bl < 0) bl = 0;
-            lq[gy * LQ_W + gx] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+            lq[gy * LQ_W + gx] = liquid_col(u, v, tm, u / 1.7f - 0.5f, v - 0.5f);
         }
     }
 }
 static void liquid_cells(float tm) { par_for(LQ_H, liquid_rows, &tm); }
 
-static void liquid_slice(int i0, int i1, void *ctx) {
-    (void)ctx;
-    static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-    const int cs = LQ_CELL * SS;
-    int cr[LQ_W], cg[LQ_W], cb[LQ_W];
-    for (int y = i0; y < i1; y++) {
-        int gy = y / cs, fy = (y % cs) * 256 / cs;
-        const uint32_t *r0 = &lq[gy * LQ_W], *r1 = &lq[(gy + 1) * LQ_W];
-        for (int gx = 0; gx < LQ_W; gx++) {
-            uint32_t a = r0[gx], b = r1[gx];
-            cr[gx] = (int)((a >> 16) & 255) * (256 - fy) + (int)((b >> 16) & 255) * fy;
-            cg[gx] = (int)((a >> 8) & 255) * (256 - fy) + (int)((b >> 8) & 255) * fy;
-            cb[gx] = (int)(a & 255) * (256 - fy) + (int)(b & 255) * fy;
-        }
-        uint32_t *d = &backbuf[y * PW];
-        const uint8_t *bay = bayer[y & 3];
-        for (int gx = 0, x = 0; x < PW; gx++) {
-            int R = cr[gx], G = cg[gx], B = cb[gx];
-            int dR = (cr[gx + 1] - R) / cs, dG = (cg[gx + 1] - G) / cs, dB = (cb[gx + 1] - B) / cs;
-            for (int k = 0; k < cs && x < PW; k++, x++) {
-                int dv = bay[x & 3] * 16;
-                d[x] = 0xFF000000u | ((uint32_t)((R + dv) >> 8) << 16) | ((uint32_t)((G + dv) >> 8) << 8) | (uint32_t)((B + dv) >> 8);
-                R += dR; G += dG; B += dB;
-            }
-        }
-    }
-}
-
 static void draw_big_number_raw(const char *num, int x, int y, float smear, uint8_t a) {
-    int nw = measure_text_ex(FACE_LIGHT, num, 132.0f);
+    int nw = text_w(FONT_HERO, num);
     for (int k = 1; k <= 2; k++) {
-        draw_text_ex(FACE_LIGHT, x - 2 * k, y, num, 0xFF9FD0FF, 132.0f, (uint8_t)(a * 0.12f));
-        draw_text_ex(FACE_LIGHT, x + 2 * k, y, num, 0xFF9FD0FF, 132.0f, (uint8_t)(a * 0.12f));
+        text_draw_ca(FONT_HERO, x - 2 * k, y, num, 0xFF9FD0FF, (uint8_t)(a * 0.12f));
+        text_draw_ca(FONT_HERO, x + 2 * k, y, num, 0xFF9FD0FF, (uint8_t)(a * 0.12f));
     }
     if (smear > 1.0f) {
         for (int k = -2; k <= 2; k++) {
             if (!k) continue;
-            draw_text_ex(FACE_LIGHT, x, y + (int)(k * smear / 2.0f), num, COL_WHITE, 132.0f, (uint8_t)(a * 0.2f));
+            text_draw_ca(FONT_HERO, x, y + (int)(k * smear / 2.0f), num, text_styles[FONT_HERO].col, (uint8_t)(a * 0.2f));
         }
-        draw_text_ex(FACE_LIGHT, x, y, num, COL_WHITE, 132.0f, (uint8_t)(a * 0.6f));
+        text_draw_ca(FONT_HERO, x, y, num, text_styles[FONT_HERO].col, (uint8_t)(a * 0.6f));
     } else {
-        draw_text_ex(FACE_LIGHT, x, y, num, COL_WHITE, 132.0f, a);
+        text_draw_ca(FONT_HERO, x, y, num, text_styles[FONT_HERO].col, a);
     }
-    draw_text_ex(FACE_LIGHT, x + nw + 12, y + 70, "%", COL_TEXT_2, 40.0f, a);
+    text_draw_ca(FONT_DISPLAY_L, x + nw + 12, y + 70, "%", COL_TEXT_2, a);
 }
 
 /* The glowing number is baked (on black and on white, for exact alpha) into a cached layer and
@@ -4408,7 +4851,7 @@ static uint32_t num_layer[NUM_LW * SS * NUM_LH * SS], num_b[NUM_LW * SS * NUM_LH
 static char num_key[48];
 
 static void draw_big_number(const char *num, int cx, int y, float smear, uint8_t a) {
-    int nw = measure_text_ex(FACE_LIGHT, num, 132.0f), pw = measure_text_ex(FACE_LIGHT, "%", 40.0f);
+    int nw = text_w(FONT_HERO, num), pw = text_w(FONT_DISPLAY_L, "%");
     int x = cx - (nw + 12 + pw) / 2, lx = cx - NUM_LW / 2, ly = y - 40;
     char key[48];
     snprintf(key, sizeof(key), "%s|%d|%d|%d", num, (int)smear, a, y);
@@ -4449,17 +4892,18 @@ static void draw_big_number(const char *num, int cx, int y, float smear, uint8_t
 static void render_charging(void) {
     float tm = ((float)frame_ms - (float)chg_t0) / 1000.0f;
     liquid_cells(tm + 40.0f);
-    par_for(PH, liquid_slice, NULL);
+    lq_expand_t ex = { lq, LQ_W, backbuf, PW };
+    par_for(PH, liquid_expand, &ex);
 
     float la = smooth01(0.05f, 0.6f, tm);
     if (la > 0.0f) {
         const char *w1 = g_charging ? (g_fast ? "FAST" : "") : "BATTERY";
         const char *w2 = g_charging ? "CHARGING" : "";
-        int a = measure_text_ex(FACE_BOLD, w1, 16.0f), b = measure_text_ex(FACE_MED, w2, 16.0f);
+        int a = text_w(FONT_TITLE, w1), b = text_w(FONT_TITLE, w2);
         int gap = (w1[0] && w2[0]) ? 6 : 0, x = 512 - (a + gap + b) / 2;
         int y = 150 - (int)((1.0f - la) * 10.0f);
-        draw_text_ex(FACE_BOLD, x, y, w1, COL_WHITE, 16.0f, (uint8_t)(255 * la));
-        draw_text_ex(FACE_MED, x + a + gap, y, w2, 0xFFD6E6FF, 16.0f, (uint8_t)(235 * la));
+        text_draw_ca(FONT_TITLE, x, y, w1, text_styles[FONT_TITLE].col, (uint8_t)(255 * la));
+        text_draw_ca(FONT_TITLE, x + a + gap, y, w2, 0xFFD6E6FF, (uint8_t)(235 * la));
     }
     float na = smooth01(0.25f, 0.75f, tm);
     if (na > 0.0f) {
@@ -4715,19 +5159,25 @@ int main(void) {
                 else map_full = 0;
             }
             if (live && quiet && mode && last_full_live_home == mode && frame_ms - last_full_ms < 500) {
-                if (mir_shm->seq == drawn_seq) { usleep(4000); continue; }
+                if (mir_shm->seq == drawn_seq) {
+                    /* the cards' liquid keeps flowing between phone-map frames */
+                    if (mode == 1 && card_liquid_on) { wg_fast_frame(); usleep(16000); }
+                    else usleep(4000);
+                    continue;
+                }
                 drawn_seq = mir_shm->seq;
                 if (mode == 2) {
                     render_mirror_clip(0, 0, W, H);
                     render_map_full(1);
                 } else {
                     render_mirror_clip(504, 44, W, 512);
-                    apply_vignette_clip(504, VIG_X1, 44, 512);
+                    apply_vignette_clip(504, W, 44, 512);
                     draw_map_buttons(1);
                     draw_nav_banner();
                 }
                 if (mode == 2) ov_present(0, 0, W, H);
                 else ov_present(504, 44, W, 512);
+                if (mode == 1 && card_liquid_on) wg_fast_frame();
                 continue;
             }
             last_full_ms = frame_ms;
@@ -4782,6 +5232,7 @@ int main(void) {
         } else if (app_bg) {
             build_view_bg(current_view == VIEW_MEDIA);
             memcpy(backbuf, view_bg, sizeof(backbuf));
+            apply_edge_vignette_px(0, PW, 0, PH);
         } else {
             render_map(aa_live);
         }
@@ -4803,7 +5254,7 @@ int main(void) {
                 else if (!touch_down && prev_touch_down) aa_send_touch(1, touch_x, touch_y);
             }
             draw_frosted_card(884, 14, 126, 36, 18, 0xFF0A1D42, 0xFF06122B, 220, COL_BMW_SKY, 0);
-            draw_text_b_centered(947, text_top_for_cy(32, 13.0f), "iDrive", COL_WHITE, 13.0f);
+            text_center(FONT_BUTTON, 947, text_top(FONT_BUTTON, 32), "iDrive");
         } else {
             if (!app_bg) apply_vignette();
             draw_status_bar(bat_pct, temp_d / 10.0f);

@@ -21,3 +21,6 @@ hwparam.json
 
 # macOS
 .DS_Store
+
+# Raw Tripo turntable captures (tools/make_bike_frames.py packs them into bike.frames)
+assets/bike_src/
