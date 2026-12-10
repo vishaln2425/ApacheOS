@@ -2457,12 +2457,7 @@ static void ico_bell(float cx, float cy, uint32_t col, uint8_t a);
 enum { WG_MEDIA, WG_SHORTCUTS, WG_NAV, WG_NOTIFS, WG_CONTACTS, WG_SUGGEST, WG_COUNT };
 static const int wg_h[WG_COUNT] = {208, 176, 136, 176, 144, 176};
 static float wg_scroll = 0.0f, wg_target = 0.0f, wg_vel = 0.0f, wg_svel = 0.0f;
-/* Cascade: each card's own scroll value trails wg_scroll, more the further it is behind the motion */
-static float wg_card_s[6];
-static int wg_cascade_moving(void) {
-    for (int i = 0; i < 6; i++) if (fabsf(wg_card_s[i] - wg_scroll) > 0.4f) return 1;
-    return 0;
-}
+
 static int wg_dragging = 0;
 static float wg_drag_from = 0.0f;
 static uint64_t wg_last_ms = 0;
@@ -2476,30 +2471,12 @@ static float wg_max(void) {
     float m = (float)(wg_total() - (WG_Y1 - WG_Y0));
     return m > 0.0f ? m : 0.0f;
 }
-static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f || fabsf(wg_svel) > 4.0f || wg_cascade_moving(); }
+static int wg_focus_moving(void);
+static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f || fabsf(wg_svel) > 4.0f || wg_focus_moving(); }
 
 /* A tap inside the visible part of the stack (never the end of a swipe). */
 static int wg_tap(int x, int y, int w, int h) {
     return !wg_baking && press_y0 >= WG_Y0 && press_y0 < WG_Y1 && tap_box(x, y, w, h);
-}
-
-/* The card at the top of the view leads; every card further behind the direction of travel trails it
- * by another 45 ms, so the stack ripples like a chain and the gaps close again as it settles. */
-static void wg_cascade_step(float dt) {
-    static float last = 0.0f;
-    static int dir = 0;
-    float d = wg_scroll - last;
-    last = wg_scroll;
-    if (d > 0.05f) dir = 1; else if (d < -0.05f) dir = -1;
-    int lead = 0;
-    for (float top = 0.0f; lead < WG_COUNT - 1 && top + wg_h[lead] * 0.5f < wg_scroll; lead++) top += (float)(wg_h[lead] + WG_GAP);
-    for (int i = 0; i < WG_COUNT; i++) {
-        int behind = dir > 0 ? i - lead : (dir < 0 ? lead - i : 0);
-        if (behind <= 0) { wg_card_s[i] = wg_scroll; continue; }
-        float tau = 0.045f * (float)(behind > 3 ? 3 : behind);
-        wg_card_s[i] += (wg_scroll - wg_card_s[i]) * (1.0f - expf(-dt / tau));
-        if (fabsf(wg_card_s[i] - wg_scroll) < 0.4f) wg_card_s[i] = wg_scroll;
-    }
 }
 
 static void wg_scroll_update(void) {
@@ -2517,7 +2494,6 @@ static void wg_scroll_update(void) {
         wg_dragging = 1;
         wg_target = wg_scroll;
         wg_svel = 0.0f;
-        wg_cascade_step(dt);
         return;
     }
     if (wg_dragging && !touch_down) {
@@ -2555,7 +2531,7 @@ static void wg_scroll_update(void) {
         wg_scroll += wg_svel * h2;
     }
     if (fabsf(wg_target - wg_scroll) < 0.4f && fabsf(wg_svel) < 4.0f) { wg_scroll = wg_target; wg_svel = 0.0f; }
-    wg_cascade_step(dt);
+
 }
 
 static void wg_header(int y, const char *title) {
@@ -2825,23 +2801,78 @@ static uint32_t wg_sig(int i) {
     return h | 1u;
 }
 
+/* Focus glow: the card at the top of the stack is focused. Its lit left bevel glows brighter with a soft
+ * halo spilling onto the map, and its face lifts slightly lighter. Focus is a continuous 0..1 per card
+ * (how close its top is to the top of the view), so a swipe hands the glow smoothly to the next card. */
+static float wg_focus_shown[WG_COUNT];
+static int wg_focus_moving(void) {
+    float top = 0.0f;
+    for (int i = 0; i < WG_COUNT; i++) {
+        float f = 1.0f - fabsf(top - wg_target) / (float)(wg_h[i] + WG_GAP);
+        if (fabsf((f < 0.0f ? 0.0f : f) - wg_focus_shown[i]) > 0.01f) return 1;
+        top += (float)(wg_h[i] + WG_GAP);
+    }
+    return 0;
+}
+
 static void wg_compose(void) {
+    int y = WG_Y0 - (int)lroundf(wg_scroll);
     int cy0 = (WG_Y0 - 6) * SS, cy1 = WG_Y1 * SS, bw = WG_BW * SS;
     float top = 0.0f;
     for (int i = 0; i < WG_COUNT; i++) {
-        int y = WG_Y0 + (int)lroundf(top - wg_card_s[i]);
+        float f = 1.0f - fabsf(top - wg_scroll) / (float)(wg_h[i] + WG_GAP);
+        f = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+        f = f * f * (3.0f - 2.0f * f);
+        wg_focus_shown[i] = f;
         top += (float)(wg_h[i] + WG_GAP);
-        int bh = (wg_h[i] + WG_BAND_EXTRA) * SS, btop = (y - WG_BAND_TOP) * SS;
+        int bh = (wg_h[i] + WG_BAND_EXTRA) * SS, btop = (y - WG_BAND_TOP) * SS, card_y = y;
+        y += wg_h[i] + WG_GAP;
         if (btop + bh <= cy0 || btop >= cy1) continue;
         if (wg_sig_done[i] != wg_sig(i)) { wg_bake(i); wg_sig_done[i] = wg_sig(i); }
+        int lift = (int)(f * 64.0f), edge_k = (int)(f * 150.0f), halo_k = (int)(f * 110.0f);
         for (int r = 0; r < bh; r++) {
             int sy = btop + r;
             if (sy < cy0 || sy >= cy1) continue;
             const uint32_t *src = &wg_band[i][r * bw];
             uint32_t *dst = &backbuf[sy * PW];
+            float ly = ((float)sy + 0.5f) / SS - (float)card_y;
+            int on_card = f > 0.01f && ly >= 0.0f && ly < (float)wg_h[i];
+            int ex = on_card ? (int)(((float)WG_X + CARD_SKEW * ly) * SS) : -1;
+            /* halo: soft blue light spilling left of the bevel onto the map */
+            if (on_card && halo_k) {
+                const int hw = 12 * SS;
+                for (int x = ex - hw; x < ex; x++) {
+                    if (x < 0) continue;
+                    float t = 1.0f - (float)(ex - x) / (float)hw;
+                    dst[x] = mix_px(dst[x], COL_CARD_EDGE, (uint8_t)(t * t * halo_k));
+                }
+            }
             for (int x = (WG_X - 12) * SS; x < bw; x++) {
                 uint32_t px = src[x], a = px >> 24;
                 if (!a) continue;
+                if (on_card && a > 200) {
+                    uint32_t rr = (px >> 16) & 255, gg = (px >> 8) & 255, bb = px & 255;
+                    int dx = x - ex;
+                    if (dx >= 0 && dx < 6 * SS) {
+                        /* bevel: push toward a bright ice blue */
+                        rr += (0x8C - (int)rr > 0 ? (0x8C - rr) : 0) * edge_k >> 8;
+                        gg += (0xD2 - (int)gg > 0 ? (0xD2 - gg) : 0) * edge_k >> 8;
+                        bb += (255 - bb) * edge_k >> 8;
+                    } else {
+                        /* face: lift toward a brighter royal blue (white text stays white) */
+                        uint32_t c = 0xFF3270D6;
+                        int k = lift;
+                        if (dx < 20 * SS) {
+                            c = COL_CARD_EDGE;
+                            k += (int)((1.0f - (float)(dx - 6 * SS) / (14.0f * SS)) * f * 50.0f);
+                        }
+                        uint32_t cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255;
+                        if (rr < cr) rr += (cr - rr) * k >> 8;
+                        if (gg < cg) gg += (cg - gg) * k >> 8;
+                        if (bb < cb) bb += (cb - bb) * k >> 8;
+                    }
+                    px = (a << 24) | (rr << 16) | (gg << 8) | bb;
+                }
                 dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, dst[x]) | 0xFF000000u);
             }
         }
@@ -4220,7 +4251,6 @@ int main(void) {
     if (getenv("APACHEOS_VIEW")) current_view = atoi(getenv("APACHEOS_VIEW"));
 #ifdef __APPLE__
     if (getenv("APACHEOS_WG_SCROLL")) wg_scroll = wg_target = (float)atof(getenv("APACHEOS_WG_SCROLL"));
-    for (int i = 0; i < WG_COUNT; i++) wg_card_s[i] = getenv("APACHEOS_WG_FROM") ? (float)atof(getenv("APACHEOS_WG_FROM")) : wg_scroll;
 #endif
 
     int aa_poll_div = 0;
