@@ -2467,12 +2467,11 @@ static int wg_total(void) {
     for (int i = 0; i < WG_COUNT; i++) t += wg_h[i] + (i ? WG_GAP : 0);
     return t;
 }
+/* Deck: the scroll runs until the last card is the front card */
 static float wg_max(void) {
-    float m = (float)(wg_total() - (WG_Y1 - WG_Y0));
-    return m > 0.0f ? m : 0.0f;
+    return (float)(wg_total() - wg_h[WG_COUNT - 1]);
 }
-static int wg_focus_moving(void);
-static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f || fabsf(wg_svel) > 4.0f || wg_focus_moving(); }
+static int wg_animating(void) { return wg_dragging || fabsf(wg_scroll - wg_target) > 0.5f || fabsf(wg_svel) > 4.0f; }
 
 /* A tap inside the visible part of the stack (never the end of a swipe). */
 static int wg_tap(int x, int y, int w, int h) {
@@ -2801,80 +2800,97 @@ static uint32_t wg_sig(int i) {
     return h | 1u;
 }
 
-/* Focus glow: the card at the top of the stack is focused. Its lit left bevel glows brighter with a soft
- * halo spilling onto the map, and its face lifts slightly lighter. Focus is a continuous 0..1 per card
- * (how close its top is to the top of the view), so a swipe hands the glow smoothly to the next card. */
-static float wg_focus_shown[WG_COUNT];
-static int wg_focus_moving(void) {
+/* Card deck: the front card sits at the top of the column; the next two wait behind it, smaller and
+ * darker, with only their bottom edges peeking out under it. Swiping up slides the front card up and
+ * away while the card behind grows forward into its place. The deck position p is continuous
+ * (card index + fraction), derived from wg_scroll so dragging and the snap spring work unchanged. */
+#define DECK_PEEK 14.0f
+static float wg_deck_pos(void) {
     float top = 0.0f;
-    for (int i = 0; i < WG_COUNT; i++) {
-        float f = 1.0f - fabsf(top - wg_target) / (float)(wg_h[i] + WG_GAP);
-        if (fabsf((f < 0.0f ? 0.0f : f) - wg_focus_shown[i]) > 0.01f) return 1;
-        top += (float)(wg_h[i] + WG_GAP);
+    for (int i = 0; i < WG_COUNT - 1; i++) {
+        float step = (float)(wg_h[i] + WG_GAP);
+        if (wg_scroll < top + step) return (float)i + (wg_scroll - top) / step;
+        top += step;
     }
-    return 0;
+    return (float)(WG_COUNT - 1) + (wg_scroll - top) / (float)(wg_h[WG_COUNT - 1] + WG_GAP);
+}
+
+static void wg_blit_card(int i, float top, float sc, int dim, int fade) {
+    int cy0 = (WG_Y0 - 6) * SS, cy1 = WG_Y1 * SS, bw = WG_BW * SS;
+    int bh = (wg_h[i] + WG_BAND_EXTRA) * SS;
+    float bcy = ((float)WG_BAND_TOP + wg_h[i] * 0.5f) * SS, bcx = (WG_X + WG_W * 0.5f) * SS;
+    float scy = (top + wg_h[i] * 0.5f * sc) * SS;
+    int r0 = (int)(scy - bcy * sc) - 1, r1 = (int)(scy + (bh - bcy) * sc) + 1;
+    if (r1 <= cy0 || r0 >= cy1) return;
+    if (wg_sig_done[i] != wg_sig(i)) { wg_bake(i); wg_sig_done[i] = wg_sig(i); }
+    int scaled = sc < 0.999f;
+    float inv = 1.0f / sc;
+    for (int sy = r0 < cy0 ? cy0 : r0; sy < (r1 > cy1 ? cy1 : r1); sy++) {
+        uint32_t *dst = &backbuf[sy * PW];
+        float rf = bcy + ((float)sy + 0.5f - scy) * inv - 0.5f;
+        int ri = (int)floorf(rf);
+        if (ri < 0 || ri >= bh) continue;
+        int wy = (int)((rf - ri) * 256.0f);
+        const uint32_t *s0 = &wg_band[i][ri * bw];
+        const uint32_t *s1 = &wg_band[i][(ri + 1 < bh ? ri + 1 : ri) * bw];
+        for (int x = (WG_X - 12) * SS; x < bw; x++) {
+            uint32_t px;
+            if (!scaled) {
+                px = s0[x];
+            } else {
+                float xf = bcx + ((float)x + 0.5f - bcx) * inv - 0.5f;
+                int xi = (int)floorf(xf);
+                if (xi < 0 || xi + 1 >= bw) continue;
+                int wx = (int)((xf - xi) * 256.0f);
+                uint32_t a = s0[xi], b = s0[xi + 1], c = s1[xi], d = s1[xi + 1], o = 0;
+                for (int sh = 0; sh < 32; sh += 8) {
+                    int t = (int)((a >> sh) & 255) * (256 - wx) + (int)((b >> sh) & 255) * wx;
+                    int u = (int)((c >> sh) & 255) * (256 - wx) + (int)((d >> sh) & 255) * wx;
+                    int v = (t * (256 - wy) + u * wy) >> 16;
+                    o |= (uint32_t)(v > 255 ? 255 : v) << sh;
+                }
+                px = o;
+            }
+            uint32_t a = px >> 24;
+            if (!a) continue;
+            if (dim < 256 || fade < 256) {
+                int m = dim * fade >> 8;
+                uint32_t rr = ((px >> 16) & 255) * m >> 8, gg = ((px >> 8) & 255) * m >> 8, bb = (px & 255) * m >> 8;
+                a = a * (uint32_t)fade >> 8;
+                if (!a) continue;
+                px = (a << 24) | (rr << 16) | (gg << 8) | bb;
+            }
+            dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, dst[x]) | 0xFF000000u);
+        }
+    }
 }
 
 static void wg_compose(void) {
-    int y = WG_Y0 - (int)lroundf(wg_scroll);
-    int cy0 = (WG_Y0 - 6) * SS, cy1 = WG_Y1 * SS, bw = WG_BW * SS;
-    float top = 0.0f;
-    for (int i = 0; i < WG_COUNT; i++) {
-        float f = 1.0f - fabsf(top - wg_scroll) / (float)(wg_h[i] + WG_GAP);
-        f = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
-        f = f * f * (3.0f - 2.0f * f);
-        wg_focus_shown[i] = f;
-        top += (float)(wg_h[i] + WG_GAP);
-        int bh = (wg_h[i] + WG_BAND_EXTRA) * SS, btop = (y - WG_BAND_TOP) * SS, card_y = y;
-        y += wg_h[i] + WG_GAP;
-        if (btop + bh <= cy0 || btop >= cy1) continue;
-        if (wg_sig_done[i] != wg_sig(i)) { wg_bake(i); wg_sig_done[i] = wg_sig(i); }
-        int lift = (int)(f * 64.0f), edge_k = (int)(f * 150.0f), halo_k = (int)(f * 110.0f);
-        for (int r = 0; r < bh; r++) {
-            int sy = btop + r;
-            if (sy < cy0 || sy >= cy1) continue;
-            const uint32_t *src = &wg_band[i][r * bw];
-            uint32_t *dst = &backbuf[sy * PW];
-            float ly = ((float)sy + 0.5f) / SS - (float)card_y;
-            int on_card = f > 0.01f && ly >= 0.0f && ly < (float)wg_h[i];
-            int ex = on_card ? (int)(((float)WG_X + CARD_SKEW * ly) * SS) : -1;
-            /* halo: soft blue light spilling left of the bevel onto the map */
-            if (on_card && halo_k) {
-                const int hw = 12 * SS;
-                for (int x = ex - hw; x < ex; x++) {
-                    if (x < 0) continue;
-                    float t = 1.0f - (float)(ex - x) / (float)hw;
-                    dst[x] = mix_px(dst[x], COL_CARD_EDGE, (uint8_t)(t * t * halo_k));
-                }
-            }
-            for (int x = (WG_X - 12) * SS; x < bw; x++) {
-                uint32_t px = src[x], a = px >> 24;
-                if (!a) continue;
-                if (on_card && a > 200) {
-                    uint32_t rr = (px >> 16) & 255, gg = (px >> 8) & 255, bb = px & 255;
-                    int dx = x - ex;
-                    if (dx >= 0 && dx < 6 * SS) {
-                        /* bevel: push toward a bright ice blue */
-                        rr += (0x8C - (int)rr > 0 ? (0x8C - rr) : 0) * edge_k >> 8;
-                        gg += (0xD2 - (int)gg > 0 ? (0xD2 - gg) : 0) * edge_k >> 8;
-                        bb += (255 - bb) * edge_k >> 8;
-                    } else {
-                        /* face: lift toward a brighter royal blue (white text stays white) */
-                        uint32_t c = 0xFF3270D6;
-                        int k = lift;
-                        if (dx < 20 * SS) {
-                            c = COL_CARD_EDGE;
-                            k += (int)((1.0f - (float)(dx - 6 * SS) / (14.0f * SS)) * f * 50.0f);
-                        }
-                        uint32_t cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255;
-                        if (rr < cr) rr += (cr - rr) * k >> 8;
-                        if (gg < cg) gg += (cg - gg) * k >> 8;
-                        if (bb < cb) bb += (cb - bb) * k >> 8;
-                    }
-                    px = (a << 24) | (rr << 16) | (gg << 8) | bb;
-                }
-                dst[x] = (a == 255) ? (px | 0xFF000000u) : (premul_over(px, dst[x]) | 0xFF000000u);
-            }
+    float p = wg_deck_pos();
+    int f0 = (int)floorf(p);
+    if (f0 < 0) f0 = 0;
+    if (f0 > WG_COUNT - 1) f0 = WG_COUNT - 1;
+    float fr = p - (float)f0;
+    /* height of the front slot eases between the leaving card and the arriving one */
+    float hf = (float)wg_h[f0];
+    if (f0 + 1 < WG_COUNT) hf += ((float)wg_h[f0 + 1] - hf) * (fr < 0.0f ? 0.0f : (fr > 1.0f ? 1.0f : fr));
+    /* back to front, the leaving card last so it slides over the deck */
+    for (int i = WG_COUNT - 1; i >= 0; i--) {
+        float rel = (float)i - p;
+        if (rel <= -1.0f || rel > 2.6f) continue;
+        if (rel <= 0.0f) {
+            /* front / leaving: slides straight up, solid until it fades over the last 30% */
+            float top = (float)WG_Y0 + rel * (float)(wg_h[i] + 40);
+            int fade = rel > -0.7f ? 256 : (int)((1.0f + rel) / 0.3f * 256.0f);
+            wg_blit_card(i, top, 1.0f, 256, fade < 0 ? 0 : fade);
+        } else {
+            float d = rel;
+            float sc = 1.0f - 0.06f * d;
+            float bottom = (float)WG_Y0 + hf + DECK_PEEK * d;
+            float top = bottom - (float)wg_h[i] * sc;
+            int dim = 256 - (int)(d * 72.0f);
+            int fade = d > 2.0f ? (int)((2.6f - d) / 0.6f * 256.0f) : 256;
+            wg_blit_card(i, top, sc, dim, fade);
         }
     }
 }
@@ -2894,11 +2910,10 @@ static void render_widgets(void) {
     if (touch_released) {
         int c0 = clip_y0, c1 = clip_y1;
         clip_y0 = clip_y1 = 0;
-        int y = WG_Y0 - (int)lroundf(wg_scroll);
-        for (int i = 0; i < WG_COUNT; i++) {
-            if (y + wg_h[i] > WG_Y0 && y < WG_Y1) wg_content(i, y);
-            y += wg_h[i] + WG_GAP;
-        }
+        /* only the settled front card of the deck takes taps */
+        float p = wg_deck_pos();
+        int f = (int)lroundf(p);
+        if (fabsf(p - (float)f) < 0.02f && f >= 0 && f < WG_COUNT) wg_content(f, WG_Y0);
         clip_y0 = c0; clip_y1 = c1;
     }
     wg_rail();
