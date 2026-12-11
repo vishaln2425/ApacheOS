@@ -1615,6 +1615,7 @@ static void present_raw(const uint32_t *src, int x0, int y0, int x1, int y1) {
 static void tl_present(int x0, int y0, int x1, int y1);
 static void present_fb_region(int x0, int y0, int x1, int y1) { tl_present(x0, y0, x1, y1); }
 static void present_fb(void) { present_fb_region(0, 0, W, H); }
+static void tl_present(int x0, int y0, int x1, int y1) { present_raw(backbuf, x0, y0, x1, y1); }
 
 /* Idle wait: sleeps up to ms but returns as soon as touch or a key has input, so idle screens
  * cost nothing between events and still react at once. */
