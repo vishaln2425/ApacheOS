@@ -1,9 +1,15 @@
 package com.apacheos.link
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -19,6 +25,7 @@ import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.provider.CallLog
 import android.provider.ContactsContract
+import android.provider.Settings
 import android.text.format.DateUtils
 import android.util.Base64
 import java.text.SimpleDateFormat
@@ -47,6 +54,8 @@ class LinkService : NotificationListenerService() {
     private var callCallback: TelephonyCallback? = null
     private var callState = TelephonyManager.CALL_STATE_IDLE
     private var dialedNumber = ""
+    private var ringMuted = false
+    private var lastVolPct = -1
     private var lastMediaJson = ""
     private var lastArtKey = ""
     private var artGen = 0
@@ -59,6 +68,25 @@ class LinkService : NotificationListenerService() {
         override fun onPlaybackStateChanged(state: PlaybackState?) = sendMedia()
         override fun onMetadataChanged(metadata: MediaMetadata?) = sendMedia()
         override fun onSessionDestroyed() = pickMediaSession()
+    }
+
+    private val audio by lazy { getSystemService(AudioManager::class.java) }
+
+    private val volumeObserver by lazy {
+        object : ContentObserver(main) {
+            override fun onChange(selfChange: Boolean) = sendVolume()
+        }
+    }
+
+    private var assistOn = false
+    private var assistHeard = false
+    private var assistT0 = 0L
+    private var assistQuietSince = 0L
+    private var assistSent = ""
+    private var assistFocus: AudioFocusRequest? = null
+
+    private val assistTick = object : Runnable {
+        override fun run() = pollAssistant()
     }
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { pickMediaSession() }
@@ -82,13 +110,16 @@ class LinkService : NotificationListenerService() {
         runCatching { sessions.addOnActiveSessionsChangedListener(sessionsListener, component, main) }
         pickMediaSession()
         registerCallState()
+        runCatching { contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, volumeObserver) }
         main.postDelayed(batteryTick, 60_000)
     }
 
     override fun onListenerDisconnected() {
+        endAssistant(null)
         main.removeCallbacksAndMessages(null)
         runCatching { sessions.removeOnActiveSessionsChangedListener(sessionsListener) }
         media?.unregisterCallback(mediaCallback)
+        runCatching { contentResolver.unregisterContentObserver(volumeObserver) }
         unregisterCallState()
         link.stop()
         instance = null
@@ -121,15 +152,26 @@ class LinkService : NotificationListenerService() {
         runCatching { activeNotifications }.getOrNull()?.forEach { sbn -> notifJson(sbn)?.let { link.send(it) } }
         lastMediaJson = ""
         lastArtKey = ""
+        lastVolPct = -1
         sendMedia()
+        sendVolume()
         sendCallState()
         sendContacts()
         sendCallLog()
     }
 
+    private val notifApps = setOf(
+        "com.whatsapp",
+        "com.whatsapp.w4b",
+        "com.instagram.android",
+        "com.google.android.apps.messaging",
+        "com.samsung.android.messaging",
+        "com.android.mms",
+    )
+
     private fun notifJson(sbn: StatusBarNotification): JSONObject? {
         val n = sbn.notification
-        if (sbn.packageName == packageName) return null
+        if (sbn.packageName !in notifApps) return null
         if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return null
         if (n.category == Notification.CATEGORY_TRANSPORT || n.category == Notification.CATEGORY_CALL) return null
         if (sbn.isOngoing) return null
@@ -152,10 +194,75 @@ class LinkService : NotificationListenerService() {
             "dial" -> dial(msg.optString("number"))
             "answer" -> callAction(answer = true)
             "hangup" -> callAction(answer = false)
+            "silence" -> silenceRinger()
+            "volume" -> setVolume(msg.optInt("pct", -1))
             "media_cmd" -> mediaCommand(msg.optString("cmd"))
             "dismiss" -> runCatching { cancelNotification(msg.optString("key")) }
             "sync" -> fullSync()
+            "assist_cmd" -> if (msg.optString("cmd") == "start") startAssistant() else endAssistant(null)
         }
+    }
+
+    /**
+     * Opens the phone's own assistant (Google Assistant, or whatever is set as the default) the way a
+     * headset button does, so it listens and answers through the connected Bluetooth headset. Media is
+     * ducked for as long as it runs. Android exposes no assistant transcript or mic level to other
+     * apps, so only the state is reported: listening while something records, responding while
+     * assistant audio plays, thinking in between.
+     */
+    private fun startAssistant() {
+        endAssistant(null)
+        val launched = listOf(Intent.ACTION_VOICE_COMMAND, Intent.ACTION_ASSIST).any { action ->
+            runCatching { startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+        }
+        if (!launched) {
+            sendAssist("error")
+            return
+        }
+        assistFocus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+            ).build().also { req -> runCatching { audio.requestAudioFocus(req) } }
+        assistOn = true
+        assistHeard = false
+        assistT0 = SystemClock.elapsedRealtime()
+        assistQuietSince = 0L
+        assistSent = ""
+        main.post(assistTick)
+    }
+
+    private fun pollAssistant() {
+        if (!assistOn) return
+        val now = SystemClock.elapsedRealtime()
+        val recording = runCatching { audio.activeRecordingConfigurations.isNotEmpty() }.getOrDefault(false)
+        val speaking = runCatching {
+            audio.activePlaybackConfigurations.any { it.audioAttributes.usage == AudioAttributes.USAGE_ASSISTANT }
+        }.getOrDefault(false)
+        when {
+            recording -> { assistHeard = true; assistQuietSince = 0L; sendAssist("listening") }
+            speaking -> { assistHeard = true; assistQuietSince = 0L; sendAssist("responding") }
+            assistHeard -> {
+                if (assistQuietSince == 0L) assistQuietSince = now
+                if (now - assistQuietSince < ASSIST_THINK_MS) sendAssist("thinking") else endAssistant("idle")
+            }
+            now - assistT0 > ASSIST_OPEN_MS -> endAssistant("error") // the assistant never opened
+        }
+        if (assistOn) main.postDelayed(assistTick, ASSIST_POLL_MS)
+    }
+
+    private fun endAssistant(report: String?) {
+        main.removeCallbacks(assistTick)
+        assistFocus?.let { req -> runCatching { audio.abandonAudioFocusRequest(req) } }
+        assistFocus = null
+        assistOn = false
+        if (report != null) sendAssist(report)
+    }
+
+    private fun sendAssist(state: String) {
+        if (state == assistSent || !::link.isInitialized || !link.isConnected) return
+        assistSent = state
+        link.send(JSONObject().put("t", "assist").put("state", state).put("level", -1))
     }
 
     private fun dial(number: String) {
@@ -176,12 +283,53 @@ class LinkService : NotificationListenerService() {
         runCatching { if (answer) telecom.acceptRingingCall() else telecom.endCall() }
     }
 
+    private fun volumePct(): Int {
+        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        return (audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 + max / 2) / max
+    }
+
+    private fun sendVolume() {
+        if (!::link.isInitialized || !link.isConnected) return
+        val pct = runCatching { volumePct() }.getOrNull() ?: return
+        if (pct == lastVolPct) return
+        lastVolPct = pct
+        link.send(JSONObject().put("t", "vol").put("pct", pct))
+    }
+
+    private fun setVolume(pct: Int) {
+        if (pct !in 0..100) return
+        runCatching {
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, (pct * max + 50) / 100, 0)
+        }
+        sendVolume()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun silenceRinger() {
+        if (callState != TelephonyManager.CALL_STATE_RINGING) return
+        runCatching { getSystemService(TelecomManager::class.java).silenceRinger() }
+        runCatching {
+            getSystemService(AudioManager::class.java).adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_MUTE, 0)
+            ringMuted = true
+        }
+    }
+
+    private fun restoreRinger() {
+        if (!ringMuted) return
+        ringMuted = false
+        runCatching {
+            getSystemService(AudioManager::class.java).adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_UNMUTE, 0)
+        }
+    }
+
     private fun registerCallState() {
         if (callCallback != null || !granted(Manifest.permission.READ_PHONE_STATE)) return
         val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
             override fun onCallStateChanged(state: Int) {
                 callState = state
                 if (state != TelephonyManager.CALL_STATE_OFFHOOK) dialedNumber = ""
+                if (state != TelephonyManager.CALL_STATE_RINGING) restoreRinger()
                 sendCallState()
                 if (state == TelephonyManager.CALL_STATE_IDLE) main.postDelayed({ sendCallLog() }, 2000)
             }
@@ -449,6 +597,9 @@ class LinkService : NotificationListenerService() {
         private const val MAX_CALLS = 40
         private const val ART_DIM = 400
         private const val ART_JPEG_QUALITY = 85
+        private const val ASSIST_POLL_MS = 100L
+        private const val ASSIST_OPEN_MS = 6_000L
+        private const val ASSIST_THINK_MS = 2_500L
         private val ART_URI_KEYS = arrayOf(
             MediaMetadata.METADATA_KEY_ALBUM_ART_URI,
             MediaMetadata.METADATA_KEY_ART_URI,

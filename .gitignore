@@ -24,3 +24,6 @@ hwparam.json
 
 # Raw Tripo turntable captures (tools/make_bike_frames.py packs them into bike.frames)
 assets/bike_src/
+
+# Raw Tripo helmet turntable captures (packed into helmet.frames the same way)
+assets/helmet_src/

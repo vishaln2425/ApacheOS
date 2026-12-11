@@ -85,56 +85,21 @@ if [ -d /sys/kernel/config/usb_gadget ]; then
     done
 fi
 
-# 5. Start interactive shell on USB CDC-ACM serial (/dev/ttyGS0) + SSH/Telnet
+# 5. Start interactive shell on USB CDC-ACM serial (/dev/ttyGS0)
 mdev -s
 [ -e /dev/ttyGS0 ] && (while true; do /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1; sleep 1; done) &
-if command -v dropbear >/dev/null 2>&1; then
-    mkdir -p /etc/dropbear
-    dropbear -R -B -p 22 >/var/log/dropbear.log 2>&1 &
-fi
-telnetd -l /bin/sh -b 172.16.42.1:23 >/dev/null 2>&1 &
 
-# 5b. Wi-Fi hotspot "ApacheOS" on ap0 (192.168.50.1) + phone companion link daemon (TCP :5300)
+# 5b. Wi-Fi hotspot "ApacheOS" on ap0 (192.168.50.1), phone link daemon (TCP :5300) and map mirror (TCP :5301)
 ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
 [ -x /sbin/apacheos-wifi.sh ] && /sbin/apacheos-wifi.sh >/var/log/apacheos-wifi.log 2>&1 &
 [ -x /usr/bin/apacheos-link ] && (while true; do /usr/bin/apacheos-link >>/var/log/apacheos-link.log 2>&1; sleep 1; done) &
-[ -x /usr/bin/aa_receiver ] && (while true; do /usr/bin/aa_receiver --mirror >>/var/log/mirror.log 2>&1; sleep 1; done) &
+[ -x /usr/bin/apacheos-mirror ] && (while true; do /usr/bin/apacheos-mirror >>/var/log/mirror.log 2>&1; sleep 1; done) &
 
-# 6. Mount external OpenAuto + AASDK system partition (/dev/mmcblk0p29) if present
-OPENAUTO_READY=0
-i=0
-while [ ! -b /dev/mmcblk0p29 ] && [ "$i" -lt 15 ]; do
-    sleep 0.2
-    i=$((i + 1))
-done
-if [ -b /dev/mmcblk0p29 ]; then
-    mkdir -p /mnt/openauto
-    if mount -t ext4 -o ro /dev/mmcblk0p29 /mnt/openauto 2>/dev/null; then
-        if [ ! -x /mnt/openauto/usr/local/bin/autoapp ]; then
-            umount /mnt/openauto 2>/dev/null
-        else
-            mount -o remount,rw,noatime /mnt/openauto 2>/dev/null || true
-            for d in dev dev/pts proc sys tmp run; do
-                mkdir -p "/mnt/openauto/$d"
-                mount --bind "/$d" "/mnt/openauto/$d" 2>/dev/null || true
-            done
-            OPENAUTO_READY=1
-            echo "ApacheOS: OpenAuto + AASDK mounted at /mnt/openauto" > /dev/kmsg 2>/dev/null || true
-        fi
-    fi
-fi
-
-# 7. Fallback Android Auto receiver (only when external OpenAuto partition is absent)
-if [ "$OPENAUTO_READY" -eq 0 ] && [ -x /usr/bin/aa_receiver ]; then
-    (while true; do /usr/bin/aa_receiver >/var/log/aa_receiver.log 2>&1; sleep 1; done) &
-fi
-
-# 8. Launch ApacheOS BMW iDrive X Infotainment UI (switches to OpenAuto on exit code 42).
+# 6. Launch ApacheOS BMW iDrive X Infotainment UI.
 #    GPU build (bionic, PowerVR) when the probe passed; after 3 quick crashes in a row it
 #    falls back to the static CPU build for the rest of this boot.
 UI_FAILS=0
 while true; do
-    rm -f /tmp/launch_openauto
     UI_T0=$(date +%s)
     if [ "$UI_GPU" -eq 1 ]; then
         gpu-env /usr/bin/apacheos-ui-bionic >/var/log/apacheos-ui.log 2>&1
@@ -142,7 +107,7 @@ while true; do
         /usr/bin/apacheos-ui >/var/log/apacheos-ui.log 2>&1
     fi
     UI_RC=$?
-    if [ "$UI_GPU" -eq 1 ] && [ "$UI_RC" -ne 0 ] && [ "$UI_RC" -ne 42 ] && [ $(( $(date +%s) - UI_T0 )) -lt 10 ]; then
+    if [ "$UI_GPU" -eq 1 ] && [ "$UI_RC" -ne 0 ] && [ $(( $(date +%s) - UI_T0 )) -lt 10 ]; then
         UI_FAILS=$((UI_FAILS + 1))
         cp /var/log/apacheos-ui.log "/var/log/apacheos-ui-gpu-fail$UI_FAILS.log" 2>/dev/null
         if [ "$UI_FAILS" -ge 3 ]; then
@@ -151,10 +116,6 @@ while true; do
         fi
     else
         UI_FAILS=0
-    fi
-    if [ "$OPENAUTO_READY" -eq 1 ] && { [ "$UI_RC" -eq 42 ] || [ -f /tmp/launch_openauto ]; }; then
-        rm -f /tmp/launch_openauto
-        chroot /mnt/openauto /usr/local/bin/launch-openauto.sh >/var/log/openauto.log 2>&1 || true
     fi
     sleep 1
 done

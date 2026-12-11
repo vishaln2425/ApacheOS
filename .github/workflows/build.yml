@@ -105,27 +105,27 @@ jobs:
         run: |
           cp /etc/resolv.conf build/rootfs/etc/resolv.conf
           mkdir -p build/rootfs/src
-          cp tools/aa_receiver.c tools/aa_shm.h tools/aa_cert.h tools/mirror_shm.h build/rootfs/src/
+          cp tools/mirror_receiver.c tools/mirror_shm.h build/rootfs/src/
           sudo chroot build/rootfs /bin/sh -c "
             apk update &&
             apk add --no-cache hostapd iw busybox-extras &&
             ln -sf /bin/busybox-extras /usr/sbin/udhcpd &&
-            apk add --no-cache gcc musl-dev make pkgconf curl tar xz openssl-dev openssl-libs-static &&
+            apk add --no-cache gcc musl-dev make pkgconf curl tar xz &&
             cd /src &&
             curl -fsSL https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz -o ff.tar.xz &&
             tar -xf ff.tar.xz && cd ffmpeg-6.1.2 &&
             ./configure --prefix=/usr/local --disable-all --disable-autodetect --disable-programs --disable-doc --enable-avcodec --enable-avutil --enable-swscale --enable-decoder=h264 --enable-parser=h264 --enable-static --disable-shared &&
             make -j\$(nproc) && make install &&
             cd /src &&
-            gcc -O2 -static -I/src -I/usr/local/include /src/aa_receiver.c -L/usr/local/lib -lavcodec -lswscale -lavutil -lssl -lcrypto -lpthread -lm -o /usr/bin/aa_receiver &&
-            strip /usr/bin/aa_receiver &&
-            apk del gcc musl-dev make pkgconf curl tar xz openssl-dev openssl-libs-static &&
+            gcc -O2 -static -I/src -I/usr/local/include /src/mirror_receiver.c -L/usr/local/lib -lavcodec -lswscale -lavutil -lpthread -lm -o /usr/bin/apacheos-mirror &&
+            strip /usr/bin/apacheos-mirror &&
+            apk del gcc musl-dev make pkgconf curl tar xz &&
             rm -rf /var/cache/apk/* /src /usr/local
           "
-          file build/rootfs/usr/bin/aa_receiver | grep -E "ELF 32-bit.*ARM"
-          ls -lh build/rootfs/usr/bin/aa_receiver
+          file build/rootfs/usr/bin/apacheos-mirror | grep -E "ELF 32-bit.*ARM"
+          ls -lh build/rootfs/usr/bin/apacheos-mirror
           cp ui/apacheos-ui build/rootfs/usr/bin/apacheos-ui
-          sudo chmod +x build/rootfs/usr/bin/apacheos-ui build/rootfs/usr/bin/aa_receiver
+          sudo chmod +x build/rootfs/usr/bin/apacheos-ui build/rootfs/usr/bin/apacheos-mirror
           cp build/wmt_init build/rootfs/usr/bin/wmt_init
           chmod +x build/rootfs/usr/bin/wmt_init
           cp build/apacheos-link build/rootfs/usr/bin/apacheos-link
@@ -137,6 +137,8 @@ jobs:
           chmod +x build/rootfs/sbin/apacheos-net.sh
           cp rootfs/sbin/apacheos-wifi.sh build/rootfs/sbin/apacheos-wifi.sh
           chmod +x build/rootfs/sbin/apacheos-wifi.sh
+          cp rootfs/sbin/apacheos-hotspot.sh build/rootfs/sbin/apacheos-hotspot.sh
+          chmod +x build/rootfs/sbin/apacheos-hotspot.sh
           mkdir -p build/rootfs/etc/hostapd build/rootfs/lib/modules build/rootfs/lib/firmware build/rootfs/vendor
           cp rootfs/etc/hostapd/hostapd.conf build/rootfs/etc/hostapd/hostapd.conf
           cp rootfs/etc/udhcpd.conf build/rootfs/etc/udhcpd.conf
@@ -161,6 +163,10 @@ jobs:
           if [ -f rootfs/usr/share/apacheos/bike.frames ]; then
             mkdir -p build/rootfs/usr/share/apacheos
             cp rootfs/usr/share/apacheos/bike.frames build/rootfs/usr/share/apacheos/bike.frames
+          fi
+          if [ -f rootfs/usr/share/apacheos/helmet.frames ]; then
+            mkdir -p build/rootfs/usr/share/apacheos
+            cp rootfs/usr/share/apacheos/helmet.frames build/rootfs/usr/share/apacheos/helmet.frames
           fi
           echo "apacheos-rtr" > build/rootfs/etc/hostname
           cd build/rootfs
@@ -239,35 +245,11 @@ jobs:
           ls -lh build/apacheos-boot.img
           test $(stat -c%s build/apacheos-boot.img) -le 16777216
 
-      - name: Build external OpenAuto + AASDK system partition (apacheos-system.img)
-        run: |
-          mkdir -p build/system-rootfs
-          tar -xzf alpine.tar.gz -C build/system-rootfs
-          cp /etc/resolv.conf build/system-rootfs/etc/resolv.conf
-          mkdir -p build/system-rootfs/src
-          cp tools/openauto/patch_aasdk_openauto.py tools/openauto/build_openauto_rootfs.sh build/system-rootfs/src/
-          chmod +x build/system-rootfs/src/build_openauto_rootfs.sh
-          sudo mount --bind /dev build/system-rootfs/dev
-          sudo mount -t proc proc build/system-rootfs/proc
-          sudo chroot build/system-rootfs /bin/sh /src/build_openauto_rootfs.sh
-          sudo umount build/system-rootfs/proc
-          sudo umount build/system-rootfs/dev
-          file build/system-rootfs/usr/local/bin/autoapp | grep -E "ELF 32-bit.*ARM"
-          sudo mkdir -p build/system-rootfs/usr/local/bin build/system-rootfs/root/.openauto/config
-          sudo cp tools/openauto/launch-openauto.sh build/system-rootfs/usr/local/bin/launch-openauto.sh
-          sudo chmod +x build/system-rootfs/usr/local/bin/launch-openauto.sh
-          sudo cp tools/openauto/openauto.ini build/system-rootfs/root/.openauto/config/openauto.ini
-          SYS_MB=$(sudo du -sm build/system-rootfs | awk '{print $1 + 64}')
-          echo "Packing apacheos-system.img (${SYS_MB}M ext4)..."
-          sudo mke2fs -t ext4 -d build/system-rootfs -L apacheos-sys -m 0 build/apacheos-system.img "${SYS_MB}M"
-          ls -lh build/apacheos-system.img
-
       - name: Upload ApacheOS Boot Image
         uses: actions/upload-artifact@v4
         with:
           name: apacheos-boot-img
           path: |
             build/apacheos-boot.img
-            build/apacheos-system.img
             build/boot/stock_recovery.img
             build/boot/stock_boot.img

@@ -2,7 +2,7 @@
  * apacheos-link: bridge between the ApacheOS Link phone app and the tablet UI.
  *   apacheos-link                 daemon: TCP :5300 (phone), shm /tmp/link_state, ctrl /tmp/link_ctrl.sock
  *   apacheos-link status          dump current state
- *   apacheos-link send <command>  dial <num> | answer | hangup | media play|pause|toggle|next|prev
+ *   apacheos-link send <command>  dial <num> | answer | hangup | media play|pause|toggle|next|prev | assist start|stop
  *                                 | dismiss <key> | sync
  * Wire format: one JSON object per line, field "t" names the message type.
  */
@@ -343,6 +343,17 @@ static void handle_msg(const char *js) {
             c->kind = !strcmp(k, "out") ? LINK_CALL_OUT : !strcmp(k, "missed") ? LINK_CALL_MISSED : LINK_CALL_IN;
             g->call_count++;
         }
+    } else if (!strcmp(t, "vol")) {
+        g->media_vol_pct = (int32_t)json_num(js, "pct", -1);
+    } else if (!strcmp(t, "assist")) {
+        char st[16] = "";
+        json_str(js, "state", st, sizeof(st));
+        g->assist_state = !strcmp(st, "listening") ? LINK_ASSIST_LISTENING : !strcmp(st, "thinking") ? LINK_ASSIST_THINKING :
+                          !strcmp(st, "responding") ? LINK_ASSIST_RESPONDING : !strcmp(st, "error") ? LINK_ASSIST_ERROR : LINK_ASSIST_IDLE;
+        long long lv = json_num(js, "level", -1);
+        g->assist_level = (int8_t)(lv < 0 ? -1 : lv > 100 ? 100 : lv);
+        if (!json_str(js, "text", g->assist_text, sizeof(g->assist_text))) g->assist_text[0] = 0;
+        g->assist_seq++;
     } else if (!strcmp(t, "art")) {
         handle_art(js);
     } else if (!strcmp(t, "ping")) {
@@ -360,11 +371,15 @@ static void handle_ctrl(char *cmd) {
     if (!strncmp(cmd, "dial ", 5)) {
         json_escape(cmd + 5, esc, sizeof(esc));
         snprintf(line, sizeof(line), "{\"t\":\"dial\",\"number\":\"%s\"}", esc);
-    } else if (!strcmp(cmd, "answer") || !strcmp(cmd, "hangup") || !strcmp(cmd, "sync")) {
+    } else if (!strcmp(cmd, "answer") || !strcmp(cmd, "hangup") || !strcmp(cmd, "silence") || !strcmp(cmd, "sync")) {
         snprintf(line, sizeof(line), "{\"t\":\"%s\"}", cmd);
     } else if (!strncmp(cmd, "media ", 6)) {
         json_escape(cmd + 6, esc, sizeof(esc));
         snprintf(line, sizeof(line), "{\"t\":\"media_cmd\",\"cmd\":\"%s\"}", esc);
+    } else if (!strncmp(cmd, "volume ", 7)) {
+        snprintf(line, sizeof(line), "{\"t\":\"volume\",\"pct\":%d}", atoi(cmd + 7));
+    } else if (!strcmp(cmd, "assist start") || !strcmp(cmd, "assist stop")) {
+        snprintf(line, sizeof(line), "{\"t\":\"assist_cmd\",\"cmd\":\"%s\"}", cmd + 7);
     } else if (!strncmp(cmd, "dismiss ", 8)) {
         json_escape(cmd + 8, esc, sizeof(esc));
         snprintf(line, sizeof(line), "{\"t\":\"dismiss\",\"key\":\"%s\"}", esc);
@@ -383,6 +398,10 @@ static void drop_client(const char *why) {
     g->connected = 0;
     g->call_state = LINK_CALL_IDLE;
     g->media_playing = 0;
+    g->media_vol_pct = -1;
+    g->assist_state = LINK_ASSIST_IDLE;
+    g->assist_level = -1;
+    g->assist_seq++;
     bump();
 }
 
@@ -443,6 +462,8 @@ int main(int argc, char **argv) {
     g->magic = LINK_SHM_MAGIC;
     g->battery_pct = -1;
     g->signal_level = -1;
+    g->media_vol_pct = -1;
+    g->assist_level = -1;
 
     int cfd = socket(AF_UNIX, SOCK_DGRAM, 0);
     struct sockaddr_un un = { .sun_family = AF_UNIX };

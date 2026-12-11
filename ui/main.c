@@ -18,8 +18,9 @@
 #include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <sys/sysinfo.h>
+#include <sys/wait.h>
+#include <poll.h>
 #endif
-#include "../tools/aa_shm.h"
 #include "../tools/link_shm.h"
 #include "../tools/mirror_shm.h"
 #include <math.h>
@@ -145,8 +146,6 @@
 #define CARD_TILE_BOTTOM     0xFF262B34
 
 static volatile int running = 1;
-static int launch_openauto = 0;
-static int openauto_available = 0;
 static uint32_t backbuf[PW * PH];
 static uint32_t blurtmp[PW * PH];
 
@@ -184,39 +183,6 @@ static int touch_up_event = 0;
 static int prev_touch_down = 0;
 static int prev_touch_x = 0, prev_touch_y = 0;
 static int touch_x = 0, touch_y = 0;
-
-/* Android Auto live H.264 shared frame + touch socket */
-static aa_shm_t *aa_shm = NULL;
-static int aa_sock = -1;
-static struct sockaddr_un aa_sock_addr;
-static int aa_fullscreen = 0;
-
-static void init_aa_ipc(void) {
-    if (!aa_shm) {
-        int sfd = open(AA_SHM_PATH, O_RDONLY);
-        if (sfd >= 0) {
-            void *p = mmap(NULL, sizeof(aa_shm_t), PROT_READ, MAP_SHARED, sfd, 0);
-            close(sfd);
-            if (p != MAP_FAILED) aa_shm = (aa_shm_t *)p;
-        }
-    }
-    if (aa_sock < 0) {
-        aa_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
-        if (aa_sock >= 0) {
-            memset(&aa_sock_addr, 0, sizeof(aa_sock_addr));
-            aa_sock_addr.sun_family = AF_UNIX;
-            snprintf(aa_sock_addr.sun_path, sizeof(aa_sock_addr.sun_path), "%s", AA_CTRL_SOCK);
-        }
-    }
-}
-
-static void aa_send_touch(uint8_t type, int x, int y) {
-    if (aa_sock < 0) return;
-    aa_touch_pkt_t pkt = { .type = type, .pad = {0,0,0},
-                           .x = (uint32_t)(x < 0 ? 0 : (x >= W ? W - 1 : x)),
-                           .y = (uint32_t)(y < 0 ? 0 : (y >= H ? H - 1 : y)) };
-    sendto(aa_sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&aa_sock_addr, sizeof(aa_sock_addr));
-}
 
 /* Phone companion link: state from apacheos-link (shm), commands via its control socket */
 static link_shm_t *link_shm = NULL;
@@ -263,7 +229,7 @@ static const link_shm_t *bike_live(void) {
     return link_shm;
 }
 
-/* Phone screen mirror (live Google Maps etc.), decoded by aa_receiver --mirror */
+/* Phone screen mirror (live Google Maps etc.), decoded by apacheos-mirror */
 static mirror_shm_t *mir_shm = NULL;
 static uint32_t mir_last_seq = 0;
 static uint64_t mir_last_ms = 0;
@@ -378,12 +344,7 @@ static void power_key_event(int down) {
     }
 }
 static int volume_pct = 100;
-static int volume_synced = 0;
 
-enum { MODE_RAIN = 0, MODE_ROAD = 1, MODE_DYNAMIC = 2, MODE_RACE = 3 };
-static int ride_mode = MODE_DYNAMIC;
-static const char *mode_names[4] = {"RAIN", "COMFORT", "xDRIVE", "SPORT+"};
-static const uint32_t mode_colors[4] = {COL_CYAN, COL_BMW_SKY, COL_BMW_SKY, COL_M_RED};
 
 /* Map camera (world-space offset of the screen's top-left corner) */
 #define MW 1600
@@ -417,10 +378,8 @@ static uint64_t toast_until = 0, toast_start = 0;
 static char toast_app[40], toast_title[96], toast_text[160];
 static int last_call_state = LINK_CALL_IDLE;
 static uint64_t call_t0 = 0;
-static int frame_aa_live = 0;
+static int call_silenced = 0, call_hidden = 0; /* ringer silenced from the call screen; call screen minimised */
 
-static int lap_running = 0;
-static int lap_ms = 0;
 
 /* ---- Typography ----
  * One table drives every text draw call. Sizes are em px in the 1024x600 logical space (the Mac
@@ -551,6 +510,8 @@ enum {
     FONT_MV_SPEED, FONT_MV_GEAR,
     FONT_MEDIA_TITLE, FONT_MEDIA_ARTIST, FONT_MEDIA_ALBUM, FONT_MEDIA_TIME, FONT_MEDIA_SPEED, FONT_MEDIA_SKIP,
     FONT_SEARCH_HINT, FONT_SEARCH_HEAD, FONT_MENU_TAB, FONT_MENU_LABEL, FONT_PH_META, FONT_PH_TAB, FONT_PH_EMPTY,
+    FONT_CALL_HERO, FONT_CALL_TIMER, FONT_CALL_NAME, FONT_CALL_CAP, FONT_CALL_BTN,
+    FONT_VA_LABEL, FONT_VA_WORDS,
     FONT_COUNT
 };
 static const TextStyle text_styles[FONT_COUNT] = {
@@ -564,6 +525,13 @@ static const TextStyle text_styles[FONT_COUNT] = {
     [FONT_PH_META]     = {FACE_REGULAR, 0,  13.0f, 0xFF9AA4B2, BODY_TRACK},      /* phone: "Private", "Today, 8:54" */
     [FONT_PH_TAB]      = {FACE_REGULAR, 0,  13.5f, COL_TXT_PRIMARY, BODY_TRACK}, /* phone: "All" / "Missed" */
     [FONT_PH_EMPTY]    = {FACE_REGULAR, 0,  18.0f, COL_TXT_PRIMARY, BODY_TRACK}, /* phone: "Phone not connected" */
+    [FONT_CALL_HERO]   = {FACE_LIGHT,   0,  44.0f, COL_TXT_PRIMARY, 2.5f},   /* call screen: "INCOMING CALL" */
+    [FONT_CALL_TIMER]  = {FACE_LIGHT,   1,  58.0f, COL_TXT_PRIMARY, 1.0f},   /* call screen: live timer */
+    [FONT_CALL_NAME]   = {FACE_REGULAR, 0,  20.0f, COL_TXT_PRIMARY, BODY_TRACK}, /* call screen: caller name */
+    [FONT_CALL_CAP]    = {FACE_REGULAR, 0,  12.5f, COL_TXT_SECONDARY, 2.0f}, /* call screen: "MOBILE", "ON CALL" */
+    [FONT_CALL_BTN]    = {FACE_REGULAR, 0,  14.0f, COL_TXT_SECONDARY, 0.0f}, /* call screen: button labels, number */
+    [FONT_VA_LABEL]    = {FACE_LIGHT,   0,  20.0f, COL_TXT_PRIMARY, 0.0f},   /* voice assistant: "Listening…" (tracked when drawn) */
+    [FONT_VA_WORDS]    = {FACE_LIGHT,   0,  18.0f, COL_TXT_PRIMARY, BODY_TRACK}, /* voice assistant: live transcript */
     [FONT_SECONDARY]   = {FACE_REGULAR, 0,  14.0f, COL_TXT_SECONDARY, 0.0f}, /* second lines: "Private", hints */
     [FONT_LABEL]       = {FACE_REGULAR, 0,  12.0f, COL_TXT_PRIMARY, 0.0f},   /* small labels, tabs "All / Missed" */
     [FONT_TEMP]        = {FACE_REGULAR, 1,  16.0f, COL_TXT_PRIMARY, 0.0f},   /* bottom-bar set-points "21.0" */
@@ -718,26 +686,6 @@ static void fill_rect_alpha(int x, int y, int w, int h, uint32_t col, uint8_t a)
     }
 }
 
-static void draw_circle_aa(int cx, int cy, float r, uint32_t col, uint8_t alpha) {
-    cx *= SS; cy *= SS; r *= SS;
-    int x0 = (int)(cx - r - 2), y0 = (int)(cy - r - 2);
-    int x1 = (int)(cx + r + 2), y1 = (int)(cy + r + 2);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= cv_w) x1 = cv_w - 1;
-    if (y1 >= cv_h) y1 = cv_h - 1;
-    for (int yy = y0; yy <= y1; yy++) {
-        float dy = (float)(yy - cy);
-        for (int xx = x0; xx <= x1; xx++) {
-            float dx = (float)(xx - cx);
-            float d = sqrtf(dx * dx + dy * dy);
-            if (d > r + 0.7f) continue;
-            float cov = (d > r - 0.7f) ? (r + 0.7f - d) / 1.4f : 1.0f;
-            if (cov > 0.0f) blend_px(xx, yy, col, (uint8_t)(cov * alpha));
-        }
-    }
-}
-
 /* Float-centred AA circle (sub-pixel positioning for small glyph details) */
 static void draw_circle_f(float cx, float cy, float r, uint32_t col, uint8_t alpha) {
     cx *= SS; cy *= SS; r *= SS;
@@ -781,10 +729,6 @@ static void draw_line_f(float fx0, float fy0, float fx1, float fy1, float thickn
             blend_px(xx, yy, col, (uint8_t)(cov * alpha));
         }
     }
-}
-
-static void draw_line_aa(int x0, int y0, int x1, int y1, float thickness, uint32_t col, uint8_t alpha) {
-    draw_line_f((float)x0, (float)y0, (float)x1, (float)y1, thickness, col, alpha);
 }
 
 /* Anti-aliased triangle rasterizer */
@@ -1092,39 +1036,6 @@ static void draw_frosted_card(int x, int y, int w, int h, int r,
                               uint32_t tint_top, uint32_t tint_bot,
                               uint8_t bg_alpha, uint32_t border_col, int has_accent) {
     draw_idrive_3d_card(x, y, w, h, r, tint_top, tint_bot, bg_alpha, border_col, has_accent);
-}
-
-static void draw_aa_arc(int cx, int cy, int r_outer, int thickness,
-                        float start_deg, float end_deg,
-                        uint32_t c_start, uint32_t c_end, uint8_t alpha) {
-    cx *= SS; cy *= SS; r_outer *= SS; thickness *= SS;
-    if (end_deg <= start_deg) return;
-    int r_inner = r_outer - thickness;
-    int pad = r_outer + 2;
-    int x0 = cx - pad < 0 ? 0 : cx - pad, y0 = cy - pad < 0 ? 0 : cy - pad;
-    int x1 = cx + pad >= cv_w ? cv_w - 1 : cx + pad, y1 = cy + pad >= cv_h ? cv_h - 1 : cy + pad;
-    float span = end_deg - start_deg;
-    for (int yy = y0; yy <= y1; yy++) {
-        int dy = yy - cy;
-        for (int xx = x0; xx <= x1; xx++) {
-            int dx = xx - cx;
-            float dist2 = (float)(dx * dx + dy * dy);
-            if (dist2 > (float)((r_outer + 1) * (r_outer + 1)) ||
-                dist2 < (float)((r_inner - 1) * (r_inner - 1))) continue;
-            float deg = atan2f((float)dy, (float)dx) * 180.0f / 3.14159265f;
-            if (deg < 0.0f) deg += 360.0f;
-            float rel = deg - start_deg;
-            if (rel < -90.0f) rel += 360.0f;
-            if (rel < 0.0f || rel > span) continue;
-            float dist = sqrtf(dist2), cov = 1.0f;
-            if (dist > (float)r_outer - 0.8f) cov = (float)r_outer + 0.5f - dist;
-            else if (dist < (float)r_inner + 0.8f) cov = dist - ((float)r_inner - 0.5f);
-            if (cov <= 0.0f) continue;
-            if (cov > 1.0f) cov = 1.0f;
-            uint32_t col = (c_start == c_end) ? c_start : lerp_col(c_start, c_end, rel / span);
-            blend_px(xx, yy, col, (uint8_t)(cov * alpha));
-        }
-    }
 }
 
 /* Font: FONT_UI_FAMILY Light / Regular / Medium, 2x oversampled, gamma-corrected, kerned, sub-pixel positioned */
@@ -1451,6 +1362,45 @@ static int read_sysfs_int(const char *path, int def_val) {
     return atoi(buf);
 }
 
+/* The MTK fuel gauge reports capacity -1 (Android computes it in userspace). Voltage alone is useless
+ * while charging (the charger lifts the terminal voltage far above the resting level), so the level is
+ * anchored once from voltage and then tracked by counting charge in and out of the 3500 mAh cell. */
+#define BATT_CAP_MAH 3500.0f
+static float batt_ocv_pct(float v) {
+    static const float ocv[11] = {3.40f, 3.68f, 3.74f, 3.77f, 3.79f, 3.82f, 3.87f, 3.92f, 3.98f, 4.06f, 4.18f};
+    if (v >= ocv[10]) return 100.0f;
+    for (int k = 0; k < 10; k++)
+        if (v >= ocv[k] && v < ocv[k + 1]) return (k + (v - ocv[k]) / (ocv[k + 1] - ocv[k])) * 10.0f;
+    return 0.0f;
+}
+
+static int batt_estimate(int volt_uv, int curr_ua, int charging, int full) {
+    static float soc = -1.0f;
+    static uint64_t last_ms = 0;
+    uint64_t now = mono_ms();
+    float amps = fabsf((float)curr_ua) / 1e6f;
+    if (amps > 6.0f) amps = 0.0f;
+    float vpct = batt_ocv_pct((float)volt_uv / 1e6f + (charging ? -amps * 0.30f : amps * 0.12f));
+    if (soc < 0.0f) {
+        soc = vpct;
+        last_ms = now;
+    }
+    float dt_h = (float)(now - last_ms) / 3.6e6f;
+    last_ms = now;
+    if (dt_h > 0.01f) {
+        if (!charging) soc = fminf(soc, vpct);
+    } else {
+        float d = amps * 1000.0f * dt_h / BATT_CAP_MAH * 100.0f;
+        soc += charging ? d * 0.95f : -d;
+        if (!charging && amps < 0.6f) soc += (vpct - soc) * fminf(1.0f, dt_h * 2.0f);
+    }
+    if (full) soc = 100.0f;
+    else if (charging && soc > 99.0f) soc = 99.0f;
+    if (soc < 0.0f) soc = 0.0f;
+    if (soc > 100.0f) soc = 100.0f;
+    return (int)(soc + 0.5f);
+}
+
 static void write_brightness(int val) {
     if (val < 20) val = 20;
     if (val > 255) val = 255;
@@ -1490,8 +1440,7 @@ static void poll_inputs(void) {
     if (touch_down && !prev_touch_down) touch_just_pressed = 1;
     touch_up_event = (!touch_down && prev_touch_down);
 }
-static void present_fb(void) { mac_present_fb(backbuf, PW, PH); }
-static void present_fb_region(int x0, int y0, int x1, int y1) { (void)x0; (void)y0; (void)x1; (void)y1; present_fb(); }
+static void present_raw(const uint32_t *src, int x0, int y0, int x1, int y1) { (void)x0; (void)y0; (void)x1; (void)y1; mac_present_fb(src, PW, PH); }
 #else
 static int init_fb(void) {
     const char *fb_paths[] = {"/dev/fb0", "/dev/graphics/fb0", NULL};
@@ -1597,14 +1546,14 @@ static int fb_other_page_stale = 0;
 
 /* Rotate in tiles so each framebuffer row is written front to back: the panel memory is
  * write-combined, and a column-at-a-time loop scatters every write 2.4 KB apart. */
-typedef struct { uint32_t *dst; uint32_t stride32; int x0, y0, y1, swap_rb; } rot_job;
+typedef struct { uint32_t *dst; const uint32_t *src; uint32_t stride32; int x0, y0, y1, swap_rb; } rot_job;
 static void rotate_cols(int i0, int i1, void *ctx) {
     const rot_job *r = (const rot_job *)ctx;
     for (int ty = r->y0; ty < r->y1; ty += 64) {
         int ty1 = ty + 64 < r->y1 ? ty + 64 : r->y1;
         for (int lx = r->x0 + i0; lx < r->x0 + i1; lx++) {
             uint32_t *drow = &r->dst[lx * r->stride32];
-            const uint32_t *src = &backbuf[lx];
+            const uint32_t *src = &r->src[lx];
             if (r->swap_rb) {
                 for (int ly = ty1 - 1; ly >= ty; ly--) {
                     uint32_t c = src[ly * W];
@@ -1617,7 +1566,7 @@ static void rotate_cols(int i0, int i1, void *ctx) {
     }
 }
 
-static void present_fb_region(int x0, int y0, int x1, int y1) {
+static void present_raw(const uint32_t *src, int x0, int y0, int x1, int y1) {
     if (!fb_mem) return;
     int portrait_hw = (vinfo.xres == 600 && vinfo.yres == 1024);
     int swap_rb = (vinfo.red.offset == 0 && vinfo.blue.offset == 16);
@@ -1643,12 +1592,12 @@ static void present_fb_region(int x0, int y0, int x1, int y1) {
         uint32_t stride32 = finfo.line_length / 4;
         uint32_t *dst = (uint32_t *)fb_mem + y_off * stride32;
         if (portrait_hw) {
-            rot_job rj = {dst, stride32, x0, y0, y1, swap_rb};
+            rot_job rj = {dst, src, stride32, x0, y0, y1, swap_rb};
             if ((x1 - x0) * (y1 - y0) > 40000) par_for(x1 - x0, rotate_cols, &rj);
             else rotate_cols(0, x1 - x0, &rj);
         } else {
             for (int ly = y0; ly < y1 && ly < (int)vinfo.yres; ly++) {
-                memcpy(&dst[ly * stride32 + x0], &backbuf[ly * W + x0], (size_t)(x1 - x0) * 4);
+                memcpy(&dst[ly * stride32 + x0], &src[ly * W + x0], (size_t)(x1 - x0) * 4);
             }
         }
     }
@@ -1659,7 +1608,27 @@ static void present_fb_region(int x0, int y0, int x1, int y1) {
     }
 }
 
+#endif
+
+/* Every present goes through the screen-lock layer, which draws its button (and, while locked, the
+ * frosted veil) on the way out without touching backbuf. */
+static void tl_present(int x0, int y0, int x1, int y1);
+static void present_fb_region(int x0, int y0, int x1, int y1) { tl_present(x0, y0, x1, y1); }
 static void present_fb(void) { present_fb_region(0, 0, W, H); }
+
+/* Idle wait: sleeps up to ms but returns as soon as touch or a key has input, so idle screens
+ * cost nothing between events and still react at once. */
+#ifdef __APPLE__
+static void wait_input(int ms) { usleep((useconds_t)ms * 1000); }
+#else
+static void wait_input(int ms) {
+    struct pollfd p[3];
+    int n = 0;
+    if (touch_fd >= 0) p[n++] = (struct pollfd){touch_fd, POLLIN, 0};
+    if (kpd_fd >= 0 && kpd_fd != touch_fd) p[n++] = (struct pollfd){kpd_fd, POLLIN, 0};
+    if (pwr_fd >= 0) p[n++] = (struct pollfd){pwr_fd, POLLIN, 0};
+    if (poll(p, (nfds_t)n, ms) < 0) {}
+}
 #endif
 
 /* =========================================================================
@@ -2206,17 +2175,8 @@ static void render_mirror_clip(int cx0, int cy0, int cx1, int cy1) {
 
 static void render_mirror(void) { render_mirror_clip(0, 0, W, H); }
 
-static void render_map(int aa_live) {
-    if (!aa_live && mirror_live()) { render_mirror(); return; }
-    if (aa_live) {
-        if (SS == 1) {
-            memcpy(backbuf, aa_shm->pixels, (size_t)W * H * sizeof(uint32_t));
-        } else {
-            for (int y = 0; y < PH; y++)
-                for (int x = 0; x < PW; x++) backbuf[y * PW + x] = aa_shm->pixels[(y / SS) * W + x / SS];
-        }
-        return;
-    }
+static void render_map(void) {
+    if (mirror_live()) { render_mirror(); return; }
     if (map_cam_x < 0) map_cam_x = 0;
     if (map_cam_x > MW - W) map_cam_x = MW - W;
     if (map_cam_y < 0) map_cam_y = 0;
@@ -2397,9 +2357,9 @@ static void st_avatar(float cx, float cy, float r) {
 }
 
 #define MS_X0 68 /* map search left column = status-bar title x */
-static int map_search_open;
+static int map_search_open, ms_contacts;
 static const char *app_title(int view, int *x) {
-    if (map_search_open) { *x = MS_X0; return "Maps"; }
+    if (map_search_open) { *x = MS_X0; return ms_contacts ? "Telephone" : "Maps"; }
     switch (view) {
     case VIEW_PHONE:   *x = 124; return "Telephone";
     case VIEW_MEDIA:   *x = 124; return (link_up() && media_app[0]) ? media_app : "Media";
@@ -2753,59 +2713,21 @@ static void build_view_bg(int media) {
 #define UNDERLINE_GAP        2.0f
 #define UNDERLINE_SPLIT_DX   72    /* blue/red split, from the "–" */
 
-#ifndef __APPLE__
-#include <sound/asound.h>
-#endif
-
-/* Driver-side group repurposed as the media volume: every "... Playback Volume" integer control on
- * sound card 0, scaled to its own range. write < 0 reads the first one back into volume_pct. */
-static void alsa_volume(int write) {
-#ifndef __APPLE__
-    int fd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
-    if (fd < 0) return;
-    struct snd_ctl_elem_list list;
-    memset(&list, 0, sizeof(list));
-    struct snd_ctl_elem_id *ids = NULL;
-    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list) == 0 && list.count > 0 &&
-        (ids = calloc(list.count, sizeof(*ids))) != NULL) {
-        list.space = list.count;
-        list.pids = ids;
-        if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list) == 0) {
-            for (unsigned i = 0; i < list.used; i++) {
-                if (!strstr((const char *)ids[i].name, "Playback Volume")) continue;
-                struct snd_ctl_elem_info info;
-                memset(&info, 0, sizeof(info));
-                info.id = ids[i];
-                if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &info) != 0 || info.type != SNDRV_CTL_ELEM_TYPE_INTEGER) continue;
-                long lo = info.value.integer.min, hi = info.value.integer.max;
-                if (hi <= lo) continue;
-                struct snd_ctl_elem_value v;
-                memset(&v, 0, sizeof(v));
-                v.id = ids[i];
-                if (write < 0) {
-                    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &v) == 0) {
-                        volume_pct = (int)((v.value.integer.value[0] - lo) * 100 / (hi - lo));
-                        break;
-                    }
-                    continue;
-                }
-                long val = lo + (hi - lo) * volume_pct / 100;
-                for (unsigned c = 0; c < info.count && c < 128; c++) v.value.integer.value[c] = val;
-                ioctl(fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &v);
-            }
-        }
-    }
-    free(ids);
-    close(fd);
-#else
-    (void)write;
-#endif
-}
+/* The volume controls drive the linked phone's media stream: the phone reports its level as
+ * media_vol_pct, and a local change wins for VOL_HOLD_MS so a slow echo can't snap the slider back. */
+#define VOL_HOLD_MS 1500u
+static uint64_t vol_set_ms = 0;
 
 static void volume_sync(void) {
-    if (volume_synced) return;
-    volume_synced = 1;
-    alsa_volume(-1);
+    if (!link_up() || link_shm->media_vol_pct < 0) return;
+    if (vol_set_ms && mono_ms() - vol_set_ms < VOL_HOLD_MS) return;
+    volume_pct = link_shm->media_vol_pct;
+}
+
+static void volume_set(int pct) {
+    volume_pct = pct;
+    vol_set_ms = mono_ms();
+    link_cmd("volume %d", pct);
 }
 
 /* 5 % steps, 0–100 */
@@ -2818,8 +2740,7 @@ static void volume_hits(int x0) {
     int pct = ((volume_pct + 2) / 5) * 5 + d;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    volume_pct = pct;
-    alsa_volume(1);
+    volume_set(pct);
 }
 
 /* Speaker: cone plus one or two sound waves by level, a cross when muted */
@@ -2965,16 +2886,14 @@ static void bar_more(float cx, float cy, uint32_t col, uint8_t a) {
     for (int b = -1; b <= 1; b++) draw_line_f(cx + (b * 8.6f - 1.6f) * k, cy, cx + (b * 8.6f + 1.6f) * k, cy, 3.8f * k, col, a);
 }
 
-static void request_projection(int aa_live) {
-    if (openauto_available) {
-        FILE *f = fopen("/tmp/launch_openauto", "w");
-        if (f) { fputs("1\n", f); fclose(f); }
-        launch_openauto = 1;
-        running = 0;
-    } else if (aa_live) {
-        aa_fullscreen = 1;
-    }
-}
+/* Voice assistant mic button (voice_assist.h): 56 px circle, 24 px in from the right edge on the dock's
+ * centre line, clear of the brightness stepper (its "+" ends at x 901) */
+#define VA_BTN_R   28
+#define VA_BTN_CX  (W - 24 - VA_BTN_R)
+#define VA_BTN_CY  BAR_CY
+#define VA_BTN_PAD 14 /* glow room around the circle */
+static void va_button_paint(void);
+static void va_button_hits(void);
 
 /* Dock: rendered into a cache only when its state changes (it used to cost 16 ms a frame); the
  * active-screen indicator is drawn on top and glides between icons. */
@@ -3051,6 +2970,7 @@ static inline uint32_t premul_over(uint32_t src, uint32_t dst);
  * line holds this frame's background (keep a copy); otherwise reuse the last copy (transitions). */
 static void dock_paint_ex(int fresh) {
     uint32_t key = 2166136261u;
+    volume_sync();
     int k[4] = {current_view, volume_pct, brightness_level, current_view == VIEW_HOME};
     for (int i = 0; i < 4; i++) key = (key ^ (uint32_t)k[i]) * 16777619u;
     if (key != dock_key) { dock_bake(); dock_key = key; }
@@ -3059,6 +2979,7 @@ static void dock_paint_ex(int fresh) {
         int o = BAR_TOP * SS * PW + k2;
         backbuf[o] = premul_over(dock_cache[k2], dock_bd[o]) | 0xFF000000u;
     }
+    va_button_paint();
     float target = -1.0f;
     for (int i = 0; i < DOCK_COUNT; i++) if (dock_active(i)) target = (float)DOCK_ICON_X(i);
     float dt = dock_ind_ms ? (float)(frame_ms - dock_ind_ms) / 1000.0f : 0.016f;
@@ -3092,6 +3013,7 @@ static void dock_hits(void) {
             if (i == 1) map_full = 0;
         }
     }
+    va_button_hits();
 }
 
 static void draw_dock(void) {
@@ -3356,6 +3278,9 @@ static void map_recentre_button(int x, int y) {
 enum { MS_K_SHIFT = 40, MS_K_SYM, MS_K_LANG, MS_K_SPACE, MS_K_OK, MS_K_BS };
 
 static int map_search_open = 0;
+static int ms_contacts = 0; /* the same overlay searching the phone's contacts */
+static int ms_hits[LINK_MAX_CONTACTS];
+static float ms_scroll = 0;
 static char ms_query[MS_MAX + 1];
 static int ms_len = 0;
 static char ms_recent[MS_RECENT][MS_MAX + 1];
@@ -3380,6 +3305,8 @@ static void ico_search(float cx, float cy, float s, uint32_t col, uint8_t a) {
 
 static void map_search_open_ui(void) {
     map_search_open = 1;
+    ms_contacts = 0;
+    ms_scroll = 0;
     ms_len = 0;
     ms_query[0] = '\0';
     ms_shift = ms_sym = 0;
@@ -3581,8 +3508,82 @@ static void ms_ico_clock(float cx, float cy) {
     draw_line_f(cx, cy, cx + 3.5f, cy, 1.5f, COL_WHITE, 230);
 }
 
+static void contact_search_open(void) {
+    map_search_open_ui();
+    ms_contacts = 1;
+    force_full = 1;
+}
+
+static void contact_search_pick(int ci);
+
+/* Contacts whose name holds the query, or whose number holds its digits */
+static int ms_contact_hits(void) {
+    char qd[MS_MAX + 1];
+    int ql = 0, n = 0;
+    for (const char *p = ms_query; *p; p++) if (*p >= '0' && *p <= '9') qd[ql++] = *p;
+    qd[ql] = 0;
+    int numq = ql && (int)strspn(ms_query, "0123456789+ -") == ms_len;
+    for (uint32_t i = 0; i < link_shm->contact_count && i < LINK_MAX_CONTACTS; i++) {
+        const link_contact_t *c = &link_shm->contacts[i];
+        char name[48], d[24];
+        LINK_TEXT(c->name, name);
+        int dl = 0;
+        for (const char *p = c->number; p < c->number + sizeof(c->number) && *p && dl < 23; p++)
+            if (*p >= '0' && *p <= '9') d[dl++] = *p;
+        d[dl] = 0;
+        if (ms_contains(name, ms_query) || (numq && strstr(d, qd)))
+            ms_hits[n++] = (int)i;
+    }
+    return n;
+}
+
+/* Right column while searching contacts: matches with their numbers, drag to scroll, tap to call */
+static void render_contact_hits(int cy) {
+    int n = ms_contact_hits();
+    char hdr[32];
+    if (ms_len) snprintf(hdr, sizeof(hdr), n == 1 ? "1 contact" : "%d contacts", n);
+    else snprintf(hdr, sizeof(hdr), "All contacts");
+    text_draw(FONT_SEARCH_HEAD, MS_RX0, text_top(FONT_SEARCH_HEAD, cy), hdr);
+    const int ly0 = cy + 18, ly1 = MS_KB_BOT;
+    if (!n) {
+        text_draw_ca(FONT_BODY, MS_RX0, text_top(FONT_BODY, ly0 + MS_RH / 2), link_shm->contact_count ? "No matches" : "No contacts synced", COL_WHITE, 140);
+        return;
+    }
+    float mx = (float)(n * MS_RH - (ly1 - ly0));
+    if (mx < 0) mx = 0;
+    if (touch_down && prev_touch_down && press_moved && press_x0 >= MS_RX0 && press_y0 >= ly0 && press_y0 < ly1)
+        ms_scroll -= (float)(touch_y - prev_touch_y);
+    static char last_q[MS_MAX + 1];
+    if (strcmp(last_q, ms_query)) { ms_scroll = 0; snprintf(last_q, sizeof(last_q), "%s", ms_query); }
+    if (ms_scroll < 0) ms_scroll = 0;
+    if (ms_scroll > mx) ms_scroll = mx;
+    clip_y0 = ly0 * SS; clip_y1 = ly1 * SS;
+    int first = (int)ms_scroll / MS_RH;
+    for (int k = first; k < n && k < first + (ly1 - ly0) / MS_RH + 2; k++) {
+        const link_contact_t *c = &link_shm->contacts[ms_hits[k]];
+        int ry = ly0 + k * MS_RH - (int)ms_scroll, rcy = ry + MS_RH / 2;
+        char name[48], num[24];
+        LINK_TEXT(c->name, name);
+        LINK_TEXT(c->number, num);
+        draw_icon(c->fav ? ICON_PH_FAV : ICON_PH_CARD, MS_RX0 + 9, rcy, c->fav ? 0xFF4FA3FF : COL_WHITE, 230);
+        int nw = num[0] && name[0] ? text_w(FONT_PH_META, num) : 0;
+        text_clip_x1 = MS_RX1 - (nw ? nw + 16 : 0); text_fade_w = 16;
+        text_draw_c(FONT_BODY, MS_RX0 + 34, text_top(FONT_BODY, rcy), name[0] ? name : num, COL_WHITE);
+        text_clip_x1 = 1 << 30; text_fade_w = 0;
+        if (nw) text_draw_ca(FONT_PH_META, MS_RX1 - nw, text_top(FONT_PH_META, rcy), num, COL_WHITE, 150);
+        fill_rect_alpha(MS_RX0 + 34, ry + MS_RH - 1, MS_RX1 - MS_RX0 - 34, 1, COL_WHITE, 20);
+        if (press_y0 >= ly0 && press_y0 < ly1 && tap_box(MS_RX0, ry, MS_RX1 - MS_RX0, MS_RH - 1) && num[0]) {
+            link_cmd("dial %s", num);
+            map_search_open = 0;
+            force_full = 1;
+            break;
+        }
+    }
+    clip_y0 = 0; clip_y1 = PH;
+}
+
 static void render_map_search(void) {
-    if (!mirror_live() && !ms_demo) { map_search_open = 0; force_full = 1; }
+    if (ms_contacts ? !link_up() : (!mirror_live() && !ms_demo)) { map_search_open = 0; force_full = 1; }
     if (!ms_bg_valid) { ms_build_bg(); ms_bg_valid = 1; }
     memcpy(backbuf, ms_bg, sizeof(ms_bg));
     ms_input_begin();
@@ -3602,11 +3603,11 @@ static void render_map_search(void) {
             draw_line_f(cx, cy - 10, cx, cy + 10, 1.5f, COL_WHITE, 255);
         }
     } else {
-        text_draw_ca(FONT_SEARCH_HINT, tx, text_top(FONT_SEARCH_HINT, cy), "Address, location, point of interest", COL_WHITE, 191);
+        text_draw_ca(FONT_SEARCH_HINT, tx, text_top(FONT_SEARCH_HINT, cy), ms_contacts ? "Name or number" : "Address, location, point of interest", COL_WHITE, 191);
     }
     ms_ico_mic(MS_X1 - 12, cy);
     if (tap_box(MS_X1 - 34, cy - 24, 44, 48)) {
-        snprintf(toast_app, sizeof(toast_app), "Maps");
+        snprintf(toast_app, sizeof(toast_app), ms_contacts ? "Telephone" : "Maps");
         snprintf(toast_title, sizeof(toast_title), "Voice search coming soon");
         toast_text[0] = '\0';
         toast_start = frame_ms;
@@ -3661,7 +3662,13 @@ static void render_map_search(void) {
     int ok = ms_key(MS_K_OK, ox, ky, ow, MS_KH, 0xFF000000, MS_A_DARK);
     ms_label(ox + ow / 2, kcy, "OK");
     if (ms_press == -2) ms_press = -1;
+    if (ok && ms_contacts) {
+        int n = ms_contact_hits();
+        if (n) contact_search_pick(ms_hits[0]);
+        return;
+    }
     if (ok) { map_search_submit(ms_query); return; }
+    if (ms_contacts) { render_contact_hits(cy); return; }
 
     /* Recent searches (filtered by the query while typing) */
     text_draw(FONT_SEARCH_HEAD, MS_RX0, text_top(FONT_SEARCH_HEAD, cy), "Recent searches");
@@ -3838,7 +3845,8 @@ static void render_map_full(int live_map) {
     int landscape = live_map && mirror_landscape();
     int on_ctl = (press_x0 >= (landscape ? 896 : 952) && press_y0 >= 8 && press_y0 <= 72) ||
                  (press_x0 >= 952 && press_y0 >= 228 && press_y0 <= 332) ||
-                 (map_recentre_shown() && press_y0 >= 528 && press_x0 >= 420 && press_x0 <= 604);
+                 (map_recentre_shown() && press_y0 >= 528 && press_x0 >= 420 && press_x0 <= 604) ||
+                 (press_x0 >= VA_BTN_CX - VA_BTN_R - 4 && press_y0 >= VA_BTN_CY - VA_BTN_R - 4);
     if (landscape) {
         map_gestures(!on_ctl);
     } else if (touch_down && prev_touch_down && !on_ctl) {
@@ -3857,6 +3865,8 @@ static void render_map_full(int live_map) {
         map_zoom_controls(960, 236);
         map_recentre_button(428, 536);
     }
+    va_button_paint();
+    va_button_hits();
 }
 
 
@@ -4336,6 +4346,7 @@ static float wg_deck_pos(void) {
 #define CLQ_W (WG_BW / LQ_CELL + 2)
 #define CLQ_H (WG_MAXBH / LQ_CELL + 2)
 static const int card_liquid_on = CARD_LIQUID_ALPHA > 0;
+#define HOME_LIQUID_MS 40 /* idle Home redraws only the cards' liquid, at 25 fps */
 static uint32_t wg_lq_grid[CLQ_W * CLQ_H];
 static uint32_t wg_lq[WG_BW * SS * WG_MAXBH * SS];
 static uint64_t wg_lq_ms = 0;
@@ -4498,8 +4509,7 @@ static void wg_fast_frame(void) {
     ov_present(WG_RX0, 44, WG_RX1, 512);
 }
 
-static void render_home(int aa_live) {
-    (void)aa_live;
+static void render_home(void) {
     /* Map drag-to-pan and recentre animation */
     int on_buttons = (touch_y >= 410 && touch_y <= 462 && ((touch_x >= 610 && touch_x <= 790) || touch_x >= 938));
     int live_map = mirror_live();
@@ -4988,13 +4998,12 @@ static void render_media(void) {
 #define MENU_TAB_HIT_H          44
 #define MENU_FAV_PATH_DEV  "/mnt/openauto/apacheos/favourites"
 
-enum { APP_NAVI, APP_MEDIA_A, APP_TEL, APP_NOTIF, APP_AA, APP_VEH, APP_SPORT_A, APP_CHG, APP_SET, APP_N };
+enum { APP_NAVI, APP_MEDIA_A, APP_TEL, APP_NOTIF, APP_VEH, APP_SPORT_A, APP_CHG, APP_SET, APP_N };
 static const struct { const char *name; uint32_t top, bot; } app_def[APP_N] = {
     [APP_NAVI]    = {"Navigation",    0xFFB79CF5, 0xFF7B6CF0},
     [APP_MEDIA_A] = {"Media",         0xFF4FA8FF, 0xFF2F6BEA},
     [APP_TEL]     = {"Telephone",     0xFF5ED3B5, 0xFF2E9C9A},
     [APP_NOTIF]   = {"Notifications", 0xFFF29BD2, 0xFF7C6CF0},
-    [APP_AA]      = {"Android Auto",  0xFF5CD0F7, 0xFF2F8EEA},
     [APP_VEH]     = {"My vehicle",    0xFFB9C8E6, 0xFF7F93BE},
     [APP_SPORT_A] = {"Sport",         0xFF6FA0FF, 0xFF3557D6},
     [APP_CHG]     = {"Charging",      0xFF5FD6E8, 0xFF2B9CC4},
@@ -5112,22 +5121,7 @@ static void apps_launch(int id) {
     case APP_SPORT_A: current_view = VIEW_SPORT; break;
     case APP_CHG:     open_charging(); break;
     case APP_SET:     current_view = VIEW_SYSTEM; break;
-    case APP_AA:
-        if (openauto_available || frame_aa_live) { request_projection(frame_aa_live); break; }
-        snprintf(toast_app, sizeof(toast_app), "Android Auto");
-        snprintf(toast_title, sizeof(toast_title), "No phone connected");
-        snprintf(toast_text, sizeof(toast_text), "Plug in your phone over USB to start Android Auto");
-        toast_start = frame_ms;
-        toast_until = frame_ms + 4000;
-        break;
     }
-}
-
-/* Android Auto mark: a tall white "A" chevron with a lighter inner wedge, k = tile scale */
-static void glyph_aa(float cx, float cy, float k, uint32_t bot) {
-    fill_tri_aa(cx, cy - 13.0f * k, cx + 13.0f * k, cy + 12.0f * k, cx - 13.0f * k, cy + 12.0f * k, COL_WHITE, 250);
-    fill_tri_aa(cx, cy + 2.0f * k, cx + 13.0f * k, cy + 12.0f * k, cx - 13.0f * k, cy + 12.0f * k, bot, 120);
-    fill_tri_aa(cx, cy - 2.0f * k, cx + 6.5f * k, cy + 10.0f * k, cx - 6.5f * k, cy + 10.0f * k, 0xFFD6ECFF, 255);
 }
 
 /* Rounded square with a diagonal gradient: c0 at the top-left corner, c1 at the bottom-right */
@@ -5200,7 +5194,6 @@ static void draw_app_tile(int id, int cx, int cy, int pressed) {
     case APP_MEDIA_A: draw_icon(ICON_APP_MUSIC, gx, gy, COL_WHITE, 255); break;
     case APP_TEL:     draw_icon(ICON_APP_PHONE, gx, gy, COL_WHITE, 255); break;
     case APP_NOTIF:   draw_icon(ICON_APP_BELL, gx, gy, COL_WHITE, 255); break;
-    case APP_AA:      glyph_aa(gx, gy, k * MENU_ICON_SIZE / 60.0f, bot); break;
     case APP_VEH:     draw_icon(ICON_APP_CAR, gx, gy, COL_WHITE, 255); break;
     case APP_SPORT_A: draw_icon(ICON_APP_GAUGE, gx, gy, COL_WHITE, 255); break;
     case APP_CHG:     draw_icon(ICON_APP_CHARGE, gx, gy, COL_WHITE, 255); break;
@@ -5431,6 +5424,9 @@ static void blit_premul(int x, int y, int w, int h, const uint32_t *src) {
 #define CAR_AUTO_DELAY   2500u   /* ms after a drag before it resumes */
 #define CAR_AUTO_RAMP    1200.0f /* ms to ease back up to full speed */
 
+#define HELMET_YAW      -65.0f  /* front three-quarter, visor to the left */
+static int car_auto_spin = 1;      /* the bike idles on a turntable; the helmet holds its pose */
+
 static void update_car_controls(void) {
     static uint64_t last_ms = 0, release_ms = 0;
     static float auto_dir = 1.0f;
@@ -5459,7 +5455,7 @@ static void update_car_controls(void) {
         return;
     }
     car_dragging = 0;
-    if (car_vyaw == 0.0f && now - release_ms > CAR_AUTO_DELAY) {
+    if (car_auto_spin && car_vyaw == 0.0f && now - release_ms > CAR_AUTO_DELAY) {
         float ramp = (float)(now - release_ms - CAR_AUTO_DELAY) / CAR_AUTO_RAMP;
         if (ramp > 1.0f) ramp = 1.0f;
         car_yaw += auto_dir * CAR_AUTO_DPS * ramp * ramp * dt;
@@ -5474,11 +5470,23 @@ static void update_car_controls(void) {
     if (car_yaw < -360.0f) car_yaw += 360.0f;
 }
 
-static void draw_car_stage(void) {
+static void draw_car_stage(int model) {
     if (car_gpu == -2) {
         car_gpu = car3d_init(CAR_SW * SS, CAR_SH * SS);
         if (getenv("APACHEOS_CAR_YAW")) car_yaw = (float)atof(getenv("APACHEOS_CAR_YAW"));
         if (getenv("APACHEOS_CAR_PITCH")) car_pitch = (float)atof(getenv("APACHEOS_CAR_PITCH"));
+    }
+    if (car3d_set_model(model)) {
+        static float bike_yaw = -38.0f;
+        if (model == CAR3D_HELMET) {
+            bike_yaw = car_yaw;
+            car_yaw = HELMET_YAW;
+        } else {
+            car_yaw = bike_yaw;
+        }
+        car_vyaw = 0.0f;
+        car_auto_spin = model != CAR3D_HELMET;
+        car_drawn_yaw = 1e9f;
     }
     if (car_gpu != 0) {
         draw_argb_sprite(626, 134, 320, 170, asset_car_320x170);
@@ -5577,7 +5585,7 @@ static void veh_glow(float cx, float cy, float rx, float ry, uint32_t col, float
 
 /* Vehicle: iDrive "My vehicle" layout - settings rail on the left, the bike on a lit stage, mode
  * buttons beneath it. Choices other than ride mode and display brightness are kept in the UI only. */
-enum { VP_ORCH, VP_INFO, VP_RIDES, VP_SERVICE, VP_COUNT };
+enum { VP_ORCH, VP_INFO, VP_RIDES, VP_SERVICE, VP_CONN, VP_COUNT };
 
 typedef struct {
     const char *menu, *title, *sub;
@@ -5590,6 +5598,7 @@ static const VehPage veh_pages[VP_COUNT] = {
     [VP_INFO]    = {"Info", "Info", "Engine, fuel and trip", ICON_VEH_INFO, 0, 0, {0}},
     [VP_RIDES]   = {"Ride statistics", "Ride statistics", "", ICON_VEH_RIDES, 0, 0, {0}},
     [VP_SERVICE] = {"Service", "Service", "Maintenance, repairs and fuel", -1, 0, 0, {0}},
+    [VP_CONN]    = {"Connectivity", "Connectivity", "SMK Typhoon helmet", ICON_VEH_CONNECT, 0, 0, {0}},
 };
 
 static void svc_wrench(float cx, float cy, float k, uint32_t col, uint8_t a);
@@ -5608,18 +5617,22 @@ static int veh_flat_page(void) { return veh_sel == VP_INFO || veh_sel == VP_RIDE
 #define VEH_ROW_H    42
 #define VEH_CX       668  /* centre of the content column */
 
-static void veh_menu(void) {
-    float max_scroll = (float)(VP_COUNT * VEH_ROW_H - (VEH_MENU_Y1 - VEH_MENU_Y0));
+/* Left rail shared by Vehicle and Settings: heading, icon rows with a lit selection, drag to scroll.
+ * An icon of -1 draws the service wrench. */
+typedef struct { const char *label; int icon; } RailItem;
+
+static void side_rail(const char *head, const RailItem *it, int n, int *sel, float *scroll) {
+    float max_scroll = (float)(n * VEH_ROW_H - (VEH_MENU_Y1 - VEH_MENU_Y0));
     if (max_scroll < 0.0f) max_scroll = 0.0f;
     if (touch_down && !touch_just_pressed && press_x0 >= VEH_MENU_X - 40 && press_x0 < VEH_MENU_X + VEH_MENU_W &&
         press_y0 >= VEH_MENU_Y0 && press_y0 < VEH_MENU_Y1)
-        veh_scroll -= (float)(touch_y - prev_touch_y);
-    if (veh_scroll < 0.0f) veh_scroll = 0.0f;
-    if (veh_scroll > max_scroll) veh_scroll = max_scroll;
+        *scroll -= (float)(touch_y - prev_touch_y);
+    if (*scroll < 0.0f) *scroll = 0.0f;
+    if (*scroll > max_scroll) *scroll = max_scroll;
 
-    text_draw(FONT_SECONDARY, VEH_MENU_X + 4, 70, "My vehicle");
-    for (int i = 0; i < VP_COUNT; i++) {
-        float top = VEH_MENU_Y0 + i * VEH_ROW_H - veh_scroll, cy = top + VEH_ROW_H / 2.0f;
+    text_draw(FONT_SECONDARY, VEH_MENU_X + 4, 70, head);
+    for (int i = 0; i < n; i++) {
+        float top = VEH_MENU_Y0 + i * VEH_ROW_H - *scroll, cy = top + VEH_ROW_H / 2.0f;
         if (top + VEH_ROW_H <= VEH_MENU_Y0 - 4 || top >= VEH_MENU_Y1) continue;
         /* rows fade out where the rail ends, like the cut-off last entry on iDrive */
         float a = 1.0f;
@@ -5627,25 +5640,31 @@ static void veh_menu(void) {
         if (cy < VEH_MENU_Y0 + 8) a = (cy - (VEH_MENU_Y0 - 14)) / 22.0f;
         if (a <= 0.02f) continue;
         if (a > 1.0f) a = 1.0f;
-        int sel = i == veh_sel;
-        if (sel) {
+        int on = i == *sel;
+        if (on) {
             fill_rounded_grad(VEH_MENU_X - 6, (int)top + 4, VEH_MENU_W, VEH_ROW_H - 8, 8, 0xFF16386E, 0xFF0D2348, (uint8_t)(200 * a));
             fill_rounded_pill(VEH_MENU_X - 6, (int)top + 12, 3, VEH_ROW_H - 24, 1, COL_TXT_ACTIVE, (uint8_t)(255 * a));
         }
-        uint32_t c = sel ? COL_SEL : COL_TXT_PRIMARY;
-        if (veh_pages[i].icon < 0) svc_wrench(VEH_MENU_X + 16, cy, 0.78f, c, (uint8_t)(235 * a));
-        else draw_icon(veh_pages[i].icon, VEH_MENU_X + 16, cy, c, (uint8_t)(235 * a));
-        text_draw_ca(FONT_BODY, VEH_MENU_X + 38, text_top(FONT_BODY, (int)cy), veh_pages[i].menu, c, (uint8_t)(255 * a));
-        if (tap_box(VEH_MENU_X - 6, (int)top, VEH_MENU_W, VEH_ROW_H) && cy > VEH_MENU_Y0 && cy < VEH_MENU_Y1) veh_sel = i;
+        uint32_t c = on ? COL_SEL : COL_TXT_PRIMARY;
+        if (it[i].icon < 0) svc_wrench(VEH_MENU_X + 16, cy, 0.78f, c, (uint8_t)(235 * a));
+        else draw_icon(it[i].icon, VEH_MENU_X + 16, cy, c, (uint8_t)(235 * a));
+        text_draw_ca(FONT_BODY, VEH_MENU_X + 38, text_top(FONT_BODY, (int)cy), it[i].label, c, (uint8_t)(255 * a));
+        if (tap_box(VEH_MENU_X - 6, (int)top, VEH_MENU_W, VEH_ROW_H) && cy > VEH_MENU_Y0 && cy < VEH_MENU_Y1) *sel = i;
     }
 
     if (max_scroll <= 0.0f) return;
     /* scroll track between the rail and the stage */
     const int tx = 322, ty = 116, th = 360;
     fill_rounded_pill(tx, ty, 2, th, 1, COL_WHITE, 34);
-    int thumb = th * (VEH_MENU_Y1 - VEH_MENU_Y0) / (VP_COUNT * VEH_ROW_H);
-    int off = max_scroll > 0 ? (int)((th - thumb) * veh_scroll / max_scroll) : 0;
+    int thumb = th * (VEH_MENU_Y1 - VEH_MENU_Y0) / (n * VEH_ROW_H);
+    int off = (int)((th - thumb) * *scroll / max_scroll);
     fill_rounded_pill(tx, ty + off, 2, thumb, 1, COL_WHITE, 150);
+}
+
+static void veh_menu(void) {
+    RailItem it[VP_COUNT];
+    for (int i = 0; i < VP_COUNT; i++) it[i] = (RailItem){veh_pages[i].menu, veh_pages[i].icon};
+    side_rail("My vehicle", it, VP_COUNT, &veh_sel, &veh_scroll);
 }
 
 static void veh_stage_light(void) {
@@ -6225,45 +6244,166 @@ static void render_vehicle(long uptime_s) {
         if (m >= 0 && m <= 2) veh_seg[VP_ORCH] = m;
     }
     if (veh_sel == VP_ORCH) veh_home_stats(); /* before the stage, so its cached background keeps the text */
-    draw_car_stage();
+    draw_car_stage(veh_sel == VP_CONN ? CAR3D_HELMET : CAR3D_BIKE);
+    if (veh_sel == VP_CONN) {
+        text_center_c(FONT_BODY, CAR_SX + CAR_SW / 2, text_top(FONT_BODY, 470), "Connect Helmet Intercom to your phone", COL_TXT_SECONDARY);
+        return;
+    }
 
     veh_segments(pg);
 }
 
-/* SYSTEM SETTINGS VIEW */
-static void render_system(void) {
-    draw_idrive_3d_card(32, 50, 960, 452, 22, 0xFF0D131D, 0xFF080B12, 228, COL_CARD_BORDER, 0);
-    text_draw_c(FONT_BUTTON, 68, 74, "SYSTEM SETTINGS", COL_SILVER);
-    char bbuf[64]; snprintf(bbuf, sizeof(bbuf), "DISPLAY BRIGHTNESS: %d%%", (brightness_level * 100) / 255);
-    text_draw(FONT_TITLE_L, 68, 128, bbuf);
-    int sx = 68, sy = 166, sw = 888, sh = 42;
-    draw_frosted_card(sx, sy, sw, sh, 12, 0xFF141D2B, 0xFF0C121C, 220, COL_CARD_BORDER, 0);
-    int fill = ((brightness_level - 20) * (sw - 8)) / (255 - 20); if (fill < 16) fill = 16;
-    fill_rounded_pill(sx + 4, sy + 4, fill, sh - 8, 10, COL_BMW_SKY, 230);
-    if (drag_box(sx, sy - 12, sw, sh + 24)) write_brightness(20 + ((touch_x - sx) * (255 - 20)) / sw);
+/* Settings: same rail and content column as Vehicle - Display, Sound, Hotspot, Power */
+enum { SP_DISPLAY, SP_SOUND, SP_HOTSPOT, SP_POWER, SP_COUNT };
 
-    text_draw_c(FONT_BUTTON, 68, 240, "xDRIVE DRIVING MODE", COL_SILVER);
-    for (int m = 0; m < 4; m++) {
-        int mx = 68 + m * 226, my = 272;
-        int active = (ride_mode == m);
-        draw_idrive_3d_card(mx, my, 210, 68, 16, 0xFF141D2B, 0xFF0C121C, 220, active ? mode_colors[m] : COL_CARD_BORDER, active ? 1 : 0);
-        text_center_c(FONT_TITLE_L, mx + 105, my + 24, mode_names[m], active ? mode_colors[m] : COL_SILVER);
-        if (hit_box(mx, my, 210, 68)) ride_mode = m;
+static const struct { const char *menu, *sub; int icon; } set_pages[SP_COUNT] = {
+    [SP_DISPLAY] = {"Display", "Screen brightness", ICON_VEH_DISPLAY},
+    [SP_SOUND]   = {"Sound", "Phone media volume", ICON_VEH_AUDIO},
+    [SP_HOTSPOT] = {"Hotspot", "Wi-Fi network for the phone link", ICON_VEH_CONNECT},
+    [SP_POWER]   = {"Power", "Restart or switch off ApacheOS", ICON_VEH_POWER},
+};
+
+static int set_sel = SP_DISPLAY;
+static float set_scroll = 0.0f;
+
+#define SET_PANEL_H  176
+#define SET_TRACK_H  8
+#define SET_KNOB_R   11.0f
+
+/* Glass panel with a big percentage and a draggable track; returns the dragged percentage or -1 */
+static int set_slider(int y, int icon, const char *cap, int pct) {
+    const int x = INFO_X0, w = INFO_W;
+    liquid_glass(x, y, w, SET_PANEL_H, 16, 0);
+    info_head(x, y, icon, cap);
+    char v[8];
+    snprintf(v, sizeof(v), "%d", pct);
+    info_value(FONT_GAUGE, FONT_MV_UNIT, x + 22, y + 104, v, "%", COL_TXT_PRIMARY, 1);
+
+    const int tx = x + 32, tw = w - 64, ty = y + 134;
+    int fw = tw * pct / 100;
+    fill_rounded_pill(tx, ty, tw, SET_TRACK_H, SET_TRACK_H / 2, COL_WHITE, 30);
+    if (fw > 0) {
+        fill_rounded_pill(tx - 3, ty - 3, fw + 6, SET_TRACK_H + 6, 6, COL_BMW_ICE, 24);
+        fill_rounded_grad(tx, ty, fw, SET_TRACK_H, SET_TRACK_H / 2, COL_BMW_ICE, COL_BMW_SKY, 240);
     }
+    draw_circle_f((float)(tx + fw), ty + SET_TRACK_H / 2.0f, SET_KNOB_R, COL_WHITE, 245);
 
-    draw_frosted_card(68, 388, 260, 72, 16, 0xFF142238, 0xFF0C1524, 230, COL_BMW_SKY, 1);
-    text_center(FONT_TITLE_L, 198, 414, "REBOOT SYSTEM");
-#ifndef __APPLE__
-    if (hit_box(68, 388, 260, 72)) { sync(); reboot(RB_AUTOBOOT); }
+    if (!drag_box(tx - 20, ty - 34, tw + 40, SET_TRACK_H + 60)) return -1;
+    int p = (touch_x - tx) * 100 / tw;
+    return p < 0 ? 0 : p > 100 ? 100 : p;
+}
+
+static void set_display(void) {
+    int p = set_slider(INFO_HERO_Y, ICON_VEH_DISPLAY, "BRIGHTNESS", brightness_pct());
+    if (p >= 0) write_brightness((p * 255 + 50) / 100);
+}
+
+static void set_sound(void) {
+    volume_sync();
+    int p = set_slider(INFO_HERO_Y, ICON_VEH_AUDIO, "VOLUME", volume_pct);
+    if (p >= 0 && p != volume_pct) volume_set(p);
+}
+
+/* Hotspot state is read from hostapd's control socket; a toggle shows the requested state until
+ * the script catches up (bring-up from cold can take several seconds) */
+#define HOTSPOT_SETTLE_S 15
+static int hotspot_want = -1;
+static time_t hotspot_t0;
+#ifdef __APPLE__
+static int hotspot_sim = 1;
 #endif
 
-    draw_frosted_card(352, 388, 260, 72, 16, 0xFF3A1016, 0xFF22090D, 230, COL_M_RED, 1);
-    text_center(FONT_TITLE_L, 482, 414, "POWER OFF");
-#ifndef __APPLE__
-    if (hit_box(352, 388, 260, 72)) { sync(); reboot(RB_POWER_OFF); }
+static int hotspot_running(void) {
+#ifdef __APPLE__
+    return hotspot_sim;
 #else
-    if (hit_box(352, 388, 260, 72)) { running = 0; }
+    return access("/run/hostapd/ap0", F_OK) == 0;
 #endif
+}
+
+static int hotspot_state(void) {
+    int on = hotspot_running();
+    if (hotspot_want >= 0 && (on == hotspot_want || time(NULL) - hotspot_t0 > HOTSPOT_SETTLE_S))
+        hotspot_want = -1;
+    return hotspot_want >= 0 ? hotspot_want : on;
+}
+
+static void hotspot_set(int on) {
+    hotspot_want = on;
+    hotspot_t0 = time(NULL);
+#ifdef __APPLE__
+    hotspot_sim = on;
+#else
+    pid_t p = fork();
+    if (p == 0) {
+        if (fork() == 0) {
+            setsid();
+            execl("/bin/sh", "sh", "/sbin/apacheos-hotspot.sh", on ? "on" : "off", (char *)NULL);
+        }
+        _exit(0);
+    }
+    if (p > 0) waitpid(p, NULL, 0);
+#endif
+}
+
+static void set_hotspot(void) {
+    const int x = INFO_X0, y = INFO_HERO_Y, w = INFO_W;
+    int on = hotspot_state(), pending = hotspot_want >= 0;
+    liquid_glass(x, y, w, SET_PANEL_H, 16, 0);
+    info_head(x, y, ICON_VEH_CONNECT, "WI-FI HOTSPOT");
+    text_draw(FONT_TITLE_L, x + 22, y + 74, "ApacheOS");
+    text_draw_c(FONT_SECONDARY, x + 22, y + 102,
+                pending ? (on ? "Turning on..." : "Turning off...")
+                        : (on ? "On - phone link available" : "Off - phone link disconnected"),
+                COL_TXT_SECONDARY);
+
+    const int sw = 88, sh = 48, sx = x + w - sw - 28, sy = y + (SET_PANEL_H - sh) / 2;
+    if (on) fill_rounded_grad(sx, sy, sw, sh, sh / 2, COL_BMW_ICE, COL_BMW_SKY, 240);
+    else    fill_rounded_pill(sx, sy, sw, sh, sh / 2, COL_WHITE, 30);
+    draw_circle_f(on ? sx + sw - sh / 2.0f : sx + sh / 2.0f, sy + sh / 2.0f, sh / 2.0f - 5.0f, COL_WHITE, 245);
+
+    if (tap_box(x, y, w, SET_PANEL_H)) hotspot_set(!on);
+}
+
+static void set_power(void) {
+    static const int icon[2] = {ICON_PWR_RESTART, ICON_PWR_OFF};
+    static const char *label[2] = {"Restart", "Power off"};
+    static const uint32_t tint[2] = {COL_BMW_SKY, COL_M_RED};
+    const int w = INFO_HERO_W, h = INFO_HERO_H;
+    for (int i = 0; i < 2; i++) {
+        int x = i ? INFO_X0 + INFO_W - w : INFO_X0, y = INFO_HERO_Y;
+        float cx = x + w / 2.0f, cy = y + 84.0f;
+        liquid_glass(x, y, w, h, 16, 0);
+        draw_circle_f(cx, cy, 36.0f, tint[i], 70);
+        draw_ring_arc(cx, cy, 35.25f, 1.5f, 0.0f, 360.0f, tint[i], 230);
+        draw_icon(icon[i], cx, cy, COL_WHITE, 255);
+        text_center(FONT_TITLE_L, (int)cx, y + 146, label[i]);
+        if (!tap_box(x, y, w, h)) continue;
+#ifndef __APPLE__
+        sync();
+        reboot(i ? RB_POWER_OFF : RB_AUTOBOOT);
+#else
+        if (i) running = 0;
+#endif
+    }
+}
+
+static void render_system(void) {
+    draw_icon(ICON_BACK, 66, 96, COL_WHITE, 235);
+    if (hit_box(34, 64, 64, 64)) current_view = VIEW_HOME;
+
+    RailItem it[SP_COUNT];
+    for (int i = 0; i < SP_COUNT; i++) it[i] = (RailItem){set_pages[i].menu, set_pages[i].icon};
+    side_rail("Settings", it, SP_COUNT, &set_sel, &set_scroll);
+    text_draw(FONT_HEADLINE, 352, 66, set_pages[set_sel].menu);
+    text_draw(FONT_SECONDARY, 352, 96, set_pages[set_sel].sub);
+
+    switch (set_sel) {
+    case SP_DISPLAY: set_display(); break;
+    case SP_SOUND:   set_sound(); break;
+    case SP_HOTSPOT: set_hotspot(); break;
+    default:        set_power(); break;
+    }
 }
 
 /* =========================================================================
@@ -6343,6 +6483,10 @@ static void link_frame(void) {
 
     int cs = link_shm->call_state;
     if (cs == LINK_CALL_ACTIVE && last_call_state != LINK_CALL_ACTIVE) call_t0 = frame_ms;
+    if (cs != last_call_state) {
+        if (cs == LINK_CALL_RINGING) call_silenced = 0;
+        if (cs == LINK_CALL_ACTIVE || cs == LINK_CALL_DIALING) call_hidden = 0;
+    }
     last_call_state = cs;
 
     int idx[LINK_MAX_NOTIFS];
@@ -6372,7 +6516,7 @@ static void draw_link_status(void) {
     int cx = W / 2 - cw / 2;
     st_phone(cx + 4.0f, STATUS_CY, STATUS_LAMP_COL, 255);
     text_draw(FONT_STATUS, cx + 18, text_top(FONT_STATUS, STATUS_CY), s);
-    if (hit_box(cx - 8, 0, cw + 16, 38)) current_view = VIEW_PHONE;
+    if (hit_box(cx - 8, 0, cw + 16, 38)) call_hidden = 0;
 }
 
 static void draw_not_linked(int cx, int cy) {
@@ -6384,6 +6528,7 @@ static void draw_not_linked(int cx, int cy) {
  * the iDrive X reference as proportions of its screen, converted to 1024x600. */
 #define PHONE_TOP_CY       96          /* back chevron, gear, filter tabs */
 #define PHONE_BACK_X       84
+#define PHONE_SEARCH_X     (PHONE_GEAR_X - 64) /* contact search, left of the gear */
 #define PHONE_GEAR_X       962
 #define PHONE_DEV_X        130         /* slim smartphone render */
 #define PHONE_DEV_Y        80
@@ -6551,6 +6696,14 @@ static int phone_find_contact(const char *num, const char *name) {
     return -1;
 }
 
+static void contact_search_pick(int ci) {
+    sel_contact = ci;
+    phone_tab = TAB_CONTACTS;
+    current_view = VIEW_PHONE;
+    map_search_open = 0;
+    force_full = 1;
+}
+
 static void render_phone(void) {
     draw_icon(ICON_PH_BACK, PHONE_BACK_X, PHONE_TOP_CY, COL_WHITE, 235);
     if (hit_box(PHONE_BACK_X - 30, PHONE_TOP_CY - 30, 60, 60)) current_view = VIEW_HOME;
@@ -6636,6 +6789,10 @@ static void render_phone(void) {
         char hdr[48];
         snprintf(hdr, sizeof(hdr), favs ? "%d favourites" : "%d contacts", n);
         text_draw_c(FONT_PH_TAB, TAB_X0, text_top(FONT_PH_TAB, PHONE_TOP_CY), hdr, PH_COL_TAB_OFF);
+        if (!favs && total) {
+            ico_search(PHONE_SEARCH_X, PHONE_TOP_CY, 10.0f, COL_WHITE, 240);
+            if (tap_box(PHONE_SEARCH_X - 26, PHONE_TOP_CY - 26, 52, 52)) { contact_search_open(); return; }
+        }
         if (n == 0) {
             text_center_c(FONT_BODY, empty_cx, text_top(FONT_BODY, empty_cy), favs ? "No favourites" : "No contacts", PH_COL_GREY);
             if (favs) text_center(FONT_PH_META, empty_cx, text_top(FONT_PH_META, empty_cy + 26), "Star contacts on your phone to see them here");
@@ -6760,35 +6917,309 @@ static void draw_toast(void) {
     text_clip_x1 = 1 << 30; text_fade_w = 0;
 }
 
-static int call_ringing(void) { return link_up() && link_shm->call_state == LINK_CALL_RINGING; }
+/* ---- Call screen: full-screen takeover in the iDrive X welcome style. A dark navy panel on the left
+ * holds the caller photo and name; a lighter blue panel on the right, split on a slanted seam, carries
+ * the state in light spaced caps ("INCOMING CALL", "CALLING", the live timer) and the call buttons.
+ * One photo serves every caller: CALL_AV_PATH (or $APACHEOS_CALLER) if present, else a drawn bust. ---- */
+#define CALL_SEAM_TOP     486      /* seam x at the top and bottom edges */
+#define CALL_SEAM_BOT     418
+#define CALL_AV_X         232      /* caller photo centre */
+#define CALL_AV_Y         262
+#define CALL_AV_R         66
+#define CALL_AV_RING      3.0f     /* white ring around the photo */
+#define CALL_AV_PATH      "/usr/share/apacheos/caller.jpg"
+#define CALL_RCX          742      /* right panel content centre */
+#define CALL_CAP_Y        190      /* small caps line above the headline, cap centre */
+#define CALL_HERO_Y       240      /* headline cap centre */
+#define CALL_SUB_Y        290
+#define CALL_BTN_Y        428
+#define CALL_KEY_R        34.0f
+#define CALL_BTN_DX       130      /* three buttons while ringing */
+#define CALL_BTN_DX2      84       /* two buttons in a call */
+#define CALL_COL_LEFT_T   0xFF0C1A34
+#define CALL_COL_LEFT_B   0xFF060D1B
+#define CALL_COL_LEFT_GL  0xFF15294B
+#define CALL_COL_RIGHT_T  0xFF1A55A0
+#define CALL_COL_RIGHT_B  0xFF0A2552
+#define CALL_COL_GLOW     0xFF45A2EE
+#define CALL_COL_SEAM     0xFF9FD0FF
+#define CALL_COL_TEXT     0xFFD8EEFF
+#define CALL_COL_CAP      0xFFA9D2F7
+#define CALL_COL_LABEL    0xFFC6DCF2
+#define CALL_COL_RED      0xFFE5484D
+#define CALL_COL_GREEN    0xFF22B45A
+#define CALL_COL_INK      0xFF0B2A5C   /* icon on a white button */
 
-#define CALL_BTN_Y 410
-static void incoming_call_hits(void) {
-    if (hit_box(400 - 56, CALL_BTN_Y - 56, 112, 112)) link_cmd("hangup");
-    if (hit_box(624 - 56, CALL_BTN_Y - 56, 112, 112)) link_cmd("answer");
+static int call_screen_on(void) {
+    if (!link_up()) return 0;
+    int cs = link_shm->call_state;
+    if (cs == LINK_CALL_RINGING) return 1;
+    return (cs == LINK_CALL_ACTIVE || cs == LINK_CALL_DIALING) && !call_hidden;
 }
 
-static void draw_incoming_call(void) {
-    char name[64], num[32];
+static float call_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+
+static float call_glow(float fx, float fy, float gx, float gy, float rx, float ry) {
+    float dx = (fx - gx) / rx, dy = (fy - gy) / ry;
+    return expf(-(dx * dx + dy * dy));
+}
+
+static uint32_t *call_bg = NULL;
+
+static void call_bg_rows(int i0, int i1, void *ctx) {
+    (void)ctx;
+    for (int y = i0; y < i1; y++) {
+        float fy = ((float)y + 0.5f) / PH;
+        float seam = (CALL_SEAM_TOP + (CALL_SEAM_BOT - CALL_SEAM_TOP) * fy) * SS;
+        uint32_t *row = &call_bg[y * PW];
+        for (int x = 0; x < PW; x++) {
+            float fx = ((float)x + 0.5f) / PW;
+            float dx = (float)x + 0.5f - seam;
+            uint32_t c;
+            if (dx < 1.0f) {
+                c = lerp_col(CALL_COL_LEFT_T, CALL_COL_LEFT_B, fy);
+                c = mix_px(c, CALL_COL_LEFT_GL, (uint32_t)(call_glow(fx, fy, 0.22f, 0.44f, 0.30f, 0.48f) * 0.70f * 255.0f));
+            } else {
+                c = 0;
+            }
+            if (dx > -1.0f) {
+                float t = call_clamp01(0.55f * fy + 0.60f * (fx - 0.42f));
+                uint32_t r = lerp_col(CALL_COL_RIGHT_T, CALL_COL_RIGHT_B, t);
+                r = mix_px(r, CALL_COL_GLOW, (uint32_t)(call_glow(fx, fy, 0.64f, 0.20f, 0.24f, 0.46f) * 0.78f * 255.0f));
+                float band = (dx - 170.0f * SS) / (110.0f * SS);
+                r = mix_px(r, CALL_COL_GLOW, (uint32_t)(expf(-band * band) * (1.0f - fy) * 0.16f * 255.0f));
+                r = mix_px(r, 0xFF061632, (uint32_t)(expf(-dx / (46.0f * SS)) * 0.30f * 255.0f));
+                float cov = call_clamp01(dx + 0.5f);
+                c = (dx < 1.0f) ? mix_px(c, r, (uint32_t)(cov * 255.0f)) : r;
+            }
+            float edge = fabsf(dx) / (1.1f * SS);
+            if (edge < 3.0f) c = mix_px(c, CALL_COL_SEAM, (uint32_t)(expf(-edge * edge) * 70.0f));
+            row[x] = c;
+        }
+    }
+}
+
+static void call_bg_build(void) {
+    call_bg = (uint32_t *)malloc(sizeof(uint32_t) * PW * PH);
+    if (call_bg) par_for(PH, call_bg_rows, NULL);
+}
+
+static float call_smin(float a, float b, float k) {
+    float h = call_clamp01(0.5f + 0.5f * (b - a) / k);
+    return b + (a - b) * h - k * h * (1.0f - h);
+}
+
+/* Default caller photo: a soft studio bust, head and shoulders parted by a thin gap; u, v in -1..1 */
+static uint32_t call_av_default(float u, float v, float px1) {
+    float gl = sqrtf((u + 0.25f) * (u + 0.25f) + (v + 0.45f) * (v + 0.45f));
+    uint32_t bg = lerp_col(0xFF8FA6C0, 0xFF34465E, call_clamp01(gl / 1.55f));
+    float hd = (sqrtf((u / 0.34f) * (u / 0.34f) + ((v + 0.20f) / 0.40f) * ((v + 0.20f) / 0.40f)) - 1.0f) * 0.34f;
+    float bd = (sqrtf((u / 0.82f) * (u / 0.82f) + ((v - 1.02f) / 0.66f) * ((v - 1.02f) / 0.66f)) - 1.0f) * 0.66f;
+    float nk = fmaxf(fabsf(u) - 0.13f, fabsf(v - 0.30f) - 0.14f);
+    float body = call_smin(bd, nk, 0.10f);
+    body = fmaxf(body, -(hd - 0.045f));
+    float sd = fminf(hd, body);
+    float cov = call_clamp01(0.5f - sd / px1);
+    uint32_t fig = lerp_col(0xFFF0F4F9, 0xFFB4C2D3, call_clamp01((v + 0.55f) / 1.5f + u * 0.18f));
+    return mix_px(bg, fig, (uint32_t)(cov * 255.0f));
+}
+
+static uint32_t *call_av = NULL;
+static int call_av_d = 0;
+
+static void call_av_build(void) {
+    int d = CALL_AV_R * 2 * SS;
+    call_av = (uint32_t *)calloc((size_t)(d * d), sizeof(uint32_t));
+    if (!call_av) return;
+    call_av_d = d;
+    int w = 0, h = 0, n = 0;
+    const char *path = getenv("APACHEOS_CALLER");
+    unsigned char *ph = stbi_load(path ? path : CALL_AV_PATH, &w, &h, &n, 3);
+    int side = w < h ? w : h;
+    int ox = (w - side) / 2, oy = h > w ? (h - side) / 5 : 0; /* portraits: keep the face, drop the chest */
+    float step = ph ? (float)side / d : 0.0f;
+    int k = (int)ceilf(step);
+    if (k < 1) k = 1;
+    if (k > 6) k = 6;
+    float r = d * 0.5f;
+    for (int y = 0; y < d; y++) {
+        for (int x = 0; x < d; x++) {
+            float px = (float)x + 0.5f - r, py = (float)y + 0.5f - r;
+            float cov = call_clamp01(r - sqrtf(px * px + py * py) + 0.5f);
+            if (cov <= 0.0f) continue;
+            uint32_t c;
+            if (ph) {
+                uint32_t sr = 0, sg = 0, sb = 0;
+                for (int sy = 0; sy < k; sy++) {
+                    for (int sx = 0; sx < k; sx++) {
+                        int ix = ox + (int)(((float)x + (sx + 0.5f) / k) * step);
+                        int iy = oy + (int)(((float)y + (sy + 0.5f) / k) * step);
+                        if (ix >= w) ix = w - 1;
+                        if (iy >= h) iy = h - 1;
+                        const unsigned char *q = &ph[(iy * w + ix) * 3];
+                        sr += q[0]; sg += q[1]; sb += q[2];
+                    }
+                }
+                uint32_t kk = (uint32_t)(k * k);
+                c = ((sr / kk) << 16) | ((sg / kk) << 8) | (sb / kk);
+            } else {
+                c = call_av_default(px / r, py / r, 1.0f / r) & 0xFFFFFFu;
+            }
+            call_av[y * d + x] = ((uint32_t)(cov * 255.0f) << 24) | c;
+        }
+    }
+    if (ph) stbi_image_free(ph);
+}
+
+static void call_draw_avatar(float cx, float cy, int ringing) {
+    if (!call_av) call_av_build();
+    float R = (float)CALL_AV_R;
+    for (int i = 0; i < 3; i++) draw_circle_f(cx, cy + 6.0f, R + 10.0f - i * 4.0f, 0xFF000000, 26);
+    if (ringing) {
+        for (int i = 0; i < 2; i++) {
+            float t = fmodf(anim_phase * 0.7f + i * 0.5f, 1.0f);
+            draw_ring_arc(cx, cy, R + 8.0f + t * 46.0f, 1.6f, 0, 360, CALL_COL_SEAM, (uint8_t)((1.0f - t) * (1.0f - t) * 170.0f));
+        }
+    }
+    draw_circle_f(cx, cy, R + CALL_AV_RING, COL_WHITE, 245);
+    if (!call_av) return;
+    int d = call_av_d;
+    int x0 = (int)lroundf(cx * SS) - d / 2, y0 = (int)lroundf(cy * SS) - d / 2;
+    for (int y = 0; y < d; y++) {
+        for (int x = 0; x < d; x++) {
+            uint32_t c = call_av[y * d + x];
+            if (c >> 24) blend_px(x0 + x, y0 + y, c | 0xFF000000u, (uint8_t)(c >> 24));
+        }
+    }
+}
+
+/* Handset at any angle; rot 0 is the classic answer pose, 135 the horizontal hang-up pose */
+static void ico_handset(float cx, float cy, float s, float rot, uint32_t col, uint8_t a) {
+    float rr = rot * 0.01745329f, cr = cosf(rr), sr = sinf(rr);
+    const float c = 0.7071f;
+    float ux = c * cr - c * sr, uy = c * sr + c * cr;
+    float nx = -c * cr - c * sr, ny = -c * sr + c * cr;
+    float ex = cx - ux * 6.5f * s, ey = cy - uy * 6.5f * s;
+    float mx = cx + ux * 6.5f * s, my = cy + uy * 6.5f * s;
+    float bx = cx + nx * 3.2f * s, by = cy + ny * 3.2f * s;
+    draw_line_f(ex + nx * 1.2f * s, ey + ny * 1.2f * s, bx, by, 3.4f * s, col, a);
+    draw_line_f(bx, by, mx + nx * 1.2f * s, my + ny * 1.2f * s, 3.4f * s, col, a);
+    draw_line_f(ex + nx * 1.5f * s, ey + ny * 1.5f * s, ex - nx * 2.8f * s, ey - ny * 2.8f * s, 4.6f * s, col, a);
+    draw_line_f(mx + nx * 1.5f * s, my + ny * 1.5f * s, mx - nx * 2.8f * s, my - ny * 2.8f * s, 4.6f * s, col, a);
+}
+
+/* Hang-up handset: a shallow arch with the earpiece and mouthpiece pointing down */
+static void ico_hangup(float cx, float cy, float s, uint32_t col, uint8_t a) {
+    float r = 10.5f * s, oy = cy + 7.0f * s;
+    draw_ring_arc(cx, oy, r, 3.6f * s, 208.0f, 124.0f, col, a);
+    for (int i = -1; i <= 1; i += 2) {
+        float ex = cx + i * r * 0.883f, ey = oy - r * 0.469f;
+        draw_line_f(ex, ey, ex + i * 1.2f * s, ey + 4.2f * s, 5.0f * s, col, a);
+    }
+}
+
+static void ico_bell_off(float cx, float cy, float s, uint32_t col, uint32_t cut, uint8_t a) {
+    draw_ring_arc(cx, cy - 1.0f * s, 5.5f * s, 1.8f * s, 180.0f, 180.0f, col, a);
+    draw_line_f(cx - 5.5f * s, cy - 1.0f * s, cx - 6.5f * s, cy + 4.0f * s, 1.8f * s, col, a);
+    draw_line_f(cx + 5.5f * s, cy - 1.0f * s, cx + 6.5f * s, cy + 4.0f * s, 1.8f * s, col, a);
+    draw_line_f(cx - 7.5f * s, cy + 4.5f * s, cx + 7.5f * s, cy + 4.5f * s, 1.8f * s, col, a);
+    draw_circle_f(cx, cy + 7.0f * s, 1.6f * s, col, a);
+    draw_line_f(cx - 8.0f * s, cy - 8.0f * s, cx + 8.0f * s, cy + 8.0f * s, 3.6f * s, cut, 255);
+    draw_line_f(cx - 8.0f * s, cy - 8.0f * s, cx + 8.0f * s, cy + 8.0f * s, 1.8f * s, col, a);
+}
+
+static void ico_chevron_down(float cx, float cy, float s, uint32_t col, uint8_t a) {
+    draw_line_f(cx - 8.0f * s, cy - 4.0f * s, cx, cy + 4.0f * s, 2.2f * s, col, a);
+    draw_line_f(cx, cy + 4.0f * s, cx + 8.0f * s, cy - 4.0f * s, 2.2f * s, col, a);
+}
+
+/* Solid (fill != 0) or frosted-glass round button with its label underneath */
+static void call_button(float cx, float cy, uint32_t fill, const char *label) {
+    float R = CALL_KEY_R;
+    if (fill) {
+        draw_circle_f(cx, cy + 4.0f, R + 3.0f, 0xFF000000, 46);
+        draw_circle_f(cx, cy, R, fill, 255);
+        draw_ring_arc(cx, cy, R - 1.0f, 1.2f, 200.0f, 140.0f, COL_WHITE, 60);
+    } else {
+        draw_circle_f(cx, cy, R, COL_WHITE, 34);
+        draw_ring_arc(cx, cy, R - 0.75f, 1.5f, 0, 360, COL_WHITE, 96);
+    }
+    text_center_c(FONT_CALL_BTN, (int)cx, text_top(FONT_CALL_BTN, (int)(cy + R + 22.0f)), label, CALL_COL_LABEL);
+}
+
+static void call_screen_hits(void) {
+    int h = (int)CALL_KEY_R + 16, y = CALL_BTN_Y - h;
+    if (link_shm->call_state == LINK_CALL_RINGING) {
+        if (hit_box(CALL_RCX - CALL_BTN_DX - h, y, 2 * h, 2 * h)) link_cmd("hangup");
+        else if (hit_box(CALL_RCX - h, y, 2 * h, 2 * h) && !call_silenced) { link_cmd("silence"); call_silenced = 1; }
+        else if (hit_box(CALL_RCX + CALL_BTN_DX - h, y, 2 * h, 2 * h)) link_cmd("answer");
+    } else {
+        if (hit_box(CALL_RCX - CALL_BTN_DX2 - h, y, 2 * h, 2 * h)) call_hidden = 1;
+        else if (hit_box(CALL_RCX + CALL_BTN_DX2 - h, y, 2 * h, 2 * h)) link_cmd("hangup");
+    }
+}
+
+static void draw_call_screen(void) {
+    char name[64], num[32], dev[48], hero[24];
     LINK_TEXT(link_shm->call_name, name);
     LINK_TEXT(link_shm->call_number, num);
-    fill_rect_alpha(0, 0, W, H, 0xFF05070F, 175);
-    draw_idrive_3d_card(262, 100, 500, 400, 26, 0xFF14213A, 0xFF0B1324, 242, COL_GREEN, 1);
-    text_center_c(FONT_BUTTON, 512, 126, "INCOMING CALL", COL_GREEN);
-    float pulse = 0.5f + 0.5f * sinf(anim_phase * 5.0f);
-    draw_ring_arc(512.0f, 214.0f, 54.0f + 8.0f * pulse, 2.0f, 0, 360, COL_GREEN, (uint8_t)(160 * (1.0f - pulse)));
-    draw_avatar(512.0f, 214.0f, 46.0f, name[0] ? name : num, FONT_DISPLAY);
-    text_clip_x1 = 740; text_fade_w = 20;
-    text_center(FONT_HEADLINE_L, 512, 280, name[0] ? name : "Unknown caller");
-    text_clip_x1 = 1 << 30; text_fade_w = 0;
-    if (num[0] && strcmp(num, name)) text_center_c(FONT_BUTTON, 512, 318, num, COL_TXT_SECONDARY);
+    LINK_TEXT(link_shm->device, dev);
+    int cs = link_shm->call_state, ringing = cs == LINK_CALL_RINGING;
 
-    draw_circle_f(400.0f, (float)CALL_BTN_Y, 36.0f, COL_M_RED, 255);
-    ico_phone(400.0f, (float)CALL_BTN_Y, COL_WHITE, 255);
-    text_center_c(FONT_SECONDARY, 400, CALL_BTN_Y + 44, "Decline", COL_TEXT_2);
-    draw_circle_f(624.0f, (float)CALL_BTN_Y, 36.0f, 0xFF16A34A, 255);
-    ico_phone(624.0f, (float)CALL_BTN_Y, COL_WHITE, 255);
-    text_center_c(FONT_SECONDARY, 624, CALL_BTN_Y + 44, "Answer", COL_TEXT_2);
+    if (!call_bg) call_bg_build();
+    if (call_bg) memcpy(backbuf, call_bg, sizeof(uint32_t) * PW * PH);
+    else fill_rect(0, 0, W, H, CALL_COL_LEFT_B);
+
+    /* Left: photo, name, number */
+    call_draw_avatar((float)CALL_AV_X, (float)CALL_AV_Y, ringing);
+    int lw = (CALL_SEAM_BOT - 40) - 24;
+    text_clip_x0 = CALL_AV_X - lw / 2; text_clip_x1 = CALL_AV_X + lw / 2; text_fade_w = 24;
+    const char *who = name[0] ? name : num[0] ? num : "Unknown caller";
+    int ny = CALL_AV_Y + CALL_AV_R + 34;
+    int nw = text_w(FONT_CALL_NAME, who);
+    text_draw(FONT_CALL_NAME, nw > lw ? CALL_AV_X - lw / 2 : CALL_AV_X - nw / 2, text_top(FONT_CALL_NAME, ny), who);
+    text_clip_x0 = -(1 << 30); text_clip_x1 = 1 << 30; text_fade_w = 0;
+    if (name[0] && num[0] && strcmp(name, num))
+        text_center_c(FONT_CALL_BTN, CALL_AV_X, text_top(FONT_CALL_BTN, ny + 26), num, COL_TXT_SECONDARY);
+
+    /* Right: state in light caps, then the buttons */
+    const char *cap = ringing ? (call_silenced ? "SILENCED" : "MOBILE") : cs == LINK_CALL_ACTIVE ? "ON CALL" : "OUTGOING";
+    text_center_c(FONT_CALL_CAP, CALL_RCX, text_top(FONT_CALL_CAP, CALL_CAP_Y), cap, CALL_COL_CAP);
+    if (cs == LINK_CALL_ACTIVE) {
+        fmt_dur(frame_ms - call_t0, hero, sizeof(hero));
+        text_center_c(FONT_CALL_TIMER, CALL_RCX, text_top(FONT_CALL_TIMER, CALL_HERO_Y), hero, CALL_COL_TEXT);
+    } else {
+        snprintf(hero, sizeof(hero), "%s", ringing ? "INCOMING CALL" : "CALLING");
+        text_center_c(FONT_CALL_HERO, CALL_RCX, text_top(FONT_CALL_HERO, CALL_HERO_Y), hero, CALL_COL_TEXT);
+    }
+    if (dev[0]) {
+        char via[64];
+        snprintf(via, sizeof(via), "via %s", dev);
+        text_center_c(FONT_CALL_BTN, CALL_RCX, text_top(FONT_CALL_BTN, CALL_SUB_Y), via, CALL_COL_LABEL);
+    }
+
+    float by = (float)CALL_BTN_Y;
+    if (ringing) {
+        float xd = (float)(CALL_RCX - CALL_BTN_DX), xs = (float)CALL_RCX, xa = (float)(CALL_RCX + CALL_BTN_DX);
+        call_button(xd, by, CALL_COL_RED, "Decline");
+        ico_hangup(xd, by, 1.3f, COL_WHITE, 255);
+        if (call_silenced) {
+            call_button(xs, by, COL_WHITE, "Silenced");
+            ico_bell_off(xs, by - 1.0f, 1.35f, CALL_COL_INK, COL_WHITE, 255);
+        } else {
+            call_button(xs, by, 0, "Silence");
+            ico_bell_off(xs, by - 1.0f, 1.35f, COL_WHITE, 0xFF2A5A96, 255);
+        }
+        call_button(xa, by, CALL_COL_GREEN, "Answer");
+        float wob = sinf(anim_phase * 18.0f) * (fmodf(anim_phase, 1.4f) < 0.5f ? 9.0f : 0.0f);
+        ico_handset(xa, by, 1.45f, wob, COL_WHITE, 255);
+    } else {
+        float xh = (float)(CALL_RCX - CALL_BTN_DX2), xe = (float)(CALL_RCX + CALL_BTN_DX2);
+        call_button(xh, by, 0, "Minimise");
+        ico_chevron_down(xh, by, 1.4f, COL_WHITE, 255);
+        call_button(xe, by, CALL_COL_RED, "End call");
+        ico_hangup(xe, by, 1.3f, COL_WHITE, 255);
+    }
 }
 
 /* =========================================================================
@@ -7316,19 +7747,44 @@ static int splash_render(uint32_t t) {
 }
 
 /* Power key: blank the panel and stop drawing; the next press wakes into the splash */
+static uint64_t screen_off_ms = 0;
+
 static void screen_sleep(void) {
     screen_off = 1;
+    screen_off_ms = mono_ms();
     splash_active = 0;
     memset(backbuf, 0, sizeof(backbuf));
     present_fb();
 #ifndef __APPLE__
     int fd = open("/sys/class/leds/lcd-backlight/brightness", O_WRONLY);
     if (fd >= 0) { if (write(fd, "0", 1) < 0) {} close(fd); }
+    /* power the panel and display pipeline down, not just the backlight */
+    ioctl(fb_fd, FBIOBLANK, FB_BLANK_POWERDOWN);
+#endif
+}
+
+/* After SUSPEND_AFTER_MS with the screen off and no charger, suspend to RAM until the power key.
+ * On a charger (or the dev USB cable) it stays awake so the serial shell and phone link keep running. */
+#define SUSPEND_AFTER_MS 10000
+static void screen_off_idle(void) {
+#ifndef __APPLE__
+    static uint64_t last_try = 0;
+    uint64_t now = mono_ms();
+    if (now - screen_off_ms < SUSPEND_AFTER_MS || (last_try && now - last_try < 30000)) return;
+    if (read_sysfs_int("/sys/class/power_supply/usb/online", 0) || read_sysfs_int("/sys/class/power_supply/ac/online", 0)) return;
+    last_try = now;
+    int fd = open("/sys/power/state", O_WRONLY);
+    if (fd < 0) return;
+    if (write(fd, "mem", 3) < 0) {} /* blocks until resume; the power key event is then read by poll_inputs */
+    close(fd);
 #endif
 }
 
 static void screen_wake(void) {
     screen_off = 0;
+#ifndef __APPLE__
+    ioctl(fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
+#endif
     memset(backbuf, 0, sizeof(backbuf));
     present_fb();
     write_brightness(brightness_level);
@@ -7525,6 +7981,8 @@ static void preview_dump_modal(void) {
 #endif
 }
 
+#include "voice_assist.h"
+
 int main(void) {
 #ifndef __APPLE__
     /* The rootfs ships no zoneinfo and the RTC runs on UTC: pin the clock to India Standard Time */
@@ -7538,10 +7996,8 @@ int main(void) {
     init_font();
     init_vignette();
     bake_world_map();
-    init_aa_ipc();
     init_link_ipc();
     init_mirror_ipc();
-    openauto_available = (access("/mnt/openauto/usr/local/bin/autoapp", X_OK) == 0);
     write_brightness(225);
     splash_start();
 #ifdef __APPLE__
@@ -7549,7 +8005,33 @@ int main(void) {
     if (getenv("APACHEOS_POWER") && !strcmp(getenv("APACHEOS_POWER"), "lock")) lock_enter();
 #endif
 
+#ifdef __APPLE__
+    if (getenv("APACHEOS_CALL")) { /* "ringing|active|dialing[|name|number|silenced]" fakes a call for frame dumps */
+        static link_shm_t fake;
+        char tmp[200], *f[4] = {0};
+        snprintf(tmp, sizeof(tmp), "%s", getenv("APACHEOS_CALL"));
+        char *sp = tmp;
+        for (int i = 0; i < 4 && sp; i++) { f[i] = strsep(&sp, "|"); }
+        fake.magic = LINK_SHM_MAGIC;
+        fake.connected = 1;
+        fake.media_vol_pct = -1;
+        fake.call_state = !strcmp(f[0], "active") ? LINK_CALL_ACTIVE : !strcmp(f[0], "dialing") ? LINK_CALL_DIALING : LINK_CALL_RINGING;
+        snprintf(fake.call_name, sizeof(fake.call_name), "%s", f[1] ? f[1] : "");
+        snprintf(fake.call_number, sizeof(fake.call_number), "%s", f[2] ? f[2] : "");
+        snprintf(fake.device, sizeof(fake.device), "My Phone");
+        link_shm = &fake;
+        last_call_state = fake.call_state;
+        call_t0 = mono_ms() - 125000;
+        call_silenced = f[3] != NULL;
+    }
+#endif
     if (getenv("APACHEOS_VIEW")) current_view = atoi(getenv("APACHEOS_VIEW"));
+#ifdef __APPLE__
+    if (getenv("APACHEOS_VOICE")) { /* connecting|listening|thinking|responding|error opens the voice overlay for frame dumps */
+        static const char *vs[5] = {"connecting", "listening", "thinking", "responding", "error"};
+        for (int i = 0; i < 5; i++) if (!strcmp(getenv("APACHEOS_VOICE"), vs[i])) va_demo = i;
+    }
+#endif
     if (getenv("APACHEOS_SEARCH")) { /* "query|recent 1|recent 2..." opens map search without a phone */
         char tmp[256];
         snprintf(tmp, sizeof(tmp), "%s", getenv("APACHEOS_SEARCH"));
@@ -7561,15 +8043,38 @@ int main(void) {
         while ((tok = strsep(&rest, "|")) && ms_recent_n < MS_RECENT) snprintf(ms_recent[ms_recent_n++], MS_MAX + 1, "%s", tok);
     }
 #ifdef __APPLE__
+    if (getenv("APACHEOS_CSEARCH")) { /* "query|name,number|..." opens contact search over fake contacts */
+        static link_shm_t fake;
+        static char tmp[1024];
+        snprintf(tmp, sizeof(tmp), "%s", getenv("APACHEOS_CSEARCH"));
+        fake.magic = LINK_SHM_MAGIC;
+        fake.connected = 1;
+        fake.media_vol_pct = -1;
+        snprintf(fake.device, sizeof(fake.device), "My Phone");
+        char *rest = tmp, *q = strsep(&rest, "|"), *tok;
+        while ((tok = strsep(&rest, "|")) && fake.contact_count < LINK_MAX_CONTACTS) {
+            char *num = strchr(tok, ',');
+            if (num) *num++ = 0;
+            link_contact_t *c = &fake.contacts[fake.contact_count++];
+            snprintf(c->name, sizeof(c->name), "%s", tok);
+            snprintf(c->number, sizeof(c->number), "%s", num ? num : "");
+            c->fav = tok[0] == 'A';
+        }
+        link_shm = &fake;
+        current_view = VIEW_PHONE;
+        phone_tab = TAB_CONTACTS;
+        contact_search_open();
+        snprintf(ms_query, sizeof(ms_query), "%s", q);
+        ms_len = (int)strlen(ms_query);
+    }
     if (getenv("APACHEOS_WG_SCROLL")) wg_scroll = wg_target = (float)atof(getenv("APACHEOS_WG_SCROLL"));
 #endif
 
-    int aa_poll_div = 0;
+    int ipc_poll_div = 0;
     while (running) {
-        ++aa_poll_div;
-        if (!aa_shm && (aa_poll_div % 30) == 0) init_aa_ipc();
-        if (!link_shm && (aa_poll_div % 30) == 0) init_link_ipc();
-        if (!mir_shm && (aa_poll_div % 30) == 15) init_mirror_ipc();
+        ++ipc_poll_div;
+        if (!link_shm && (ipc_poll_div % 30) == 0) init_link_ipc();
+        if (!mir_shm && (ipc_poll_div % 30) == 15) init_mirror_ipc();
         poll_inputs();
         update_gestures();
         frame_ms = mono_ms();
@@ -7586,7 +8091,7 @@ int main(void) {
                 screen_sleep();
             }
         }
-        if (screen_off) { usleep(50000); continue; }
+        if (screen_off) { screen_off_idle(); wait_input(1000); continue; }
         if (splash_active) {
             uint32_t st = (uint32_t)(frame_ms - splash_t0);
 #ifdef __APPLE__
@@ -7620,6 +8125,7 @@ int main(void) {
             else { splash_reveal = 1; force_full = 1; }
             frame_ms = mono_ms();
         }
+        if (va_on && locked) va_abort();
         if (pmenu_on) {
             pmenu_frame();
             if (pmenu_on) usleep(16000);
@@ -7627,19 +8133,31 @@ int main(void) {
             continue;
         }
         if (locked) {
+            /* the lock screen only changes with a drag, its fade-in or the clock */
+            static uint64_t lock_drawn_ms = 0;
+            int lock_busy = touch_down || touch_just_pressed || touch_up_event || touch_released || lock_dragging ||
+                            lock_drag > 0.0f || lock_drawn_ms < lock_t0 || frame_ms - lock_t0 < (uint64_t)LOCK_IN_MS + 50 ||
+                            frame_ms - lock_drawn_ms >= 1000;
+            if (!lock_busy) { wait_input(50); continue; }
+            lock_drawn_ms = frame_ms;
             if (lock_frame()) { splash_reveal = 1; force_full = 1; }
             else usleep(lock_dragging || lock_drag > 0.0f ? 8000 : 33000);
             preview_dump_modal();
             continue;
         }
+        if (va_on) {
+            va_frame();
+            if (va_on) usleep(16000);
+            preview_dump_modal();
+            continue;
+        }
         anim_phase += 0.016f;
-        if (lap_running) lap_ms += 16;
 
         /* Overlays take their taps first so nothing underneath reacts */
         link_frame();
-        int ringing = call_ringing();
+        int ringing = call_screen_on();
         if (ringing) {
-            incoming_call_hits();
+            call_screen_hits();
             touch_just_pressed = 0;
             touch_released = 0;
         } else if (toast_visible() && hit_box(262, 44, 500, 84)) {
@@ -7655,31 +8173,25 @@ int main(void) {
         g_bat_pct = bat_pct; g_charging = 1; g_fast = 1;
         long uptime_s = (long)anim_phase;
 #else
-        int bat_pct = read_sysfs_int("/sys/class/power_supply/battery/capacity", 0);
-        int volt_uv = read_sysfs_int("/sys/class/power_supply/battery/voltage_now", 0);
-        int curr_ua = read_sysfs_int("/sys/class/power_supply/battery/current_now", 0);
-        int temp_d = read_sysfs_int("/sys/class/power_supply/battery/temp", 300);
-        int charging = 0;
-        {
+        /* The fuel gauge sits behind I2C: charge state once a second, the readings every 5 s */
+        static int bat_pct = 0, volt_uv = 0, curr_ua = 0, temp_d = 300, charging = 0, full = 0;
+        static uint64_t bat_ms = 0, chg_ms = 0;
+        if (!bat_ms || frame_ms - bat_ms >= 5000) {
+            bat_ms = frame_ms;
+            bat_pct = read_sysfs_int("/sys/class/power_supply/battery/capacity", 0);
+            volt_uv = read_sysfs_int("/sys/class/power_supply/battery/voltage_now", 0);
+            curr_ua = read_sysfs_int("/sys/class/power_supply/battery/current_now", 0);
+            temp_d = read_sysfs_int("/sys/class/power_supply/battery/temp", 300);
+        }
+        if (!chg_ms || frame_ms - chg_ms >= 1000) {
+            chg_ms = frame_ms;
             char st[16] = "";
             FILE *sf = fopen("/sys/class/power_supply/battery/status", "r");
             if (sf) { if (!fgets(st, sizeof(st), sf)) st[0] = 0; fclose(sf); }
-            charging = !strncmp(st, "Charging", 8) || !strncmp(st, "Full", 4);
+            full = !strncmp(st, "Full", 4);
+            charging = full || !strncmp(st, "Charging", 8);
         }
-        /* This kernel's fuel gauge reports capacity -1 (Android computes it in userspace), so
-         * estimate from the cell voltage, corrected for the charge/discharge current. */
-        if (bat_pct < 0 || bat_pct > 100) {
-            static const float ocv[11] = {3.40f, 3.68f, 3.74f, 3.77f, 3.79f, 3.82f, 3.87f, 3.92f, 3.98f, 4.06f, 4.18f};
-            float v = (float)volt_uv / 1e6f, i = fabsf((float)curr_ua) / 1e6f;
-            v += charging ? -i * 0.12f : i * 0.12f;
-            float pct = 0.0f;
-            if (v >= ocv[10]) pct = 100.0f;
-            else for (int k = 0; k < 10; k++)
-                if (v >= ocv[k] && v < ocv[k + 1]) pct = (k + (v - ocv[k]) / (ocv[k + 1] - ocv[k])) * 10.0f;
-            static float smooth = -1.0f;
-            smooth = smooth < 0.0f ? pct : smooth + (pct - smooth) * 0.02f;
-            bat_pct = (int)(smooth + 0.5f);
-        }
+        if (bat_pct < 0 || bat_pct > 100) bat_pct = batt_estimate(volt_uv, curr_ua, charging, full);
         g_bat_pct = bat_pct;
         g_charging = charging;
         g_fast = charging && abs(curr_ua) > 1500000;
@@ -7693,9 +8205,6 @@ int main(void) {
         sysinfo(&si);
         long uptime_s = si.uptime;
 #endif
-
-        int aa_live = (aa_shm && aa_shm->magic == AA_SHM_MAGIC && aa_shm->active == 1);
-        frame_aa_live = aa_live;
 
         /* Screen change in progress: composite the two snapshots; a touch finishes it at once */
         if (trans_active) {
@@ -7712,7 +8221,7 @@ int main(void) {
         if (touch_just_pressed && !ringing) ripple_start(touch_x, touch_y);
 
         /* Charging screen animates every frame on its own; a tap returns to where you were */
-        if (current_view == VIEW_CHARGING && drawn_view == VIEW_CHARGING && !aa_live && !ringing && !force_full &&
+        if (current_view == VIEW_CHARGING && drawn_view == VIEW_CHARGING && !ringing && !force_full &&
             !trans_active) {
             if (touch_just_pressed) chg_press_ok = 1;
             if (touch_released && chg_press_ok) {
@@ -7725,12 +8234,17 @@ int main(void) {
             }
         }
 
+        va_button_tick(ringing || trans_active || current_view == VIEW_CHARGING || drawn_view != current_view);
+#ifdef __APPLE__
+        if (va_demo >= 0 && !va_on && drawn_view >= 0) { static int once; if (!once++) va_open(); }
+#endif
+
         /* Widget swipe fast path: a press in the stack (or its snap animation) redraws only the column */
         {
             int in_col = press_x0 >= WG_X - 16 && press_x0 <= WG_X + WG_W + 8 && press_y0 >= 44 && press_y0 < 508;
             int col_active = (touch_down && in_col) || (!touch_down && wg_animating());
             if (wg_fast_ok && !force_full && col_active && !touch_released && current_view == VIEW_HOME && !map_full && !map_search_open &&
-                !aa_live && !aa_fullscreen && !ringing
+                !ringing
 #ifdef __APPLE__
                 && !getenv("APACHEOS_DUMP")
 #endif
@@ -7745,7 +8259,7 @@ int main(void) {
             static uint64_t last_full_ms = 0;
             static int last_full_live_home = 0;
             static uint32_t drawn_seq = 0;
-            int live = !aa_live && !aa_fullscreen && mirror_live() && !map_search_open;
+            int live = mirror_live() && !map_search_open;
             int quiet = !touch_down && !touch_just_pressed && !touch_up_event && !ringing && !wg_animating() && !force_full;
             int mode = map_full ? 2 : (current_view == VIEW_HOME ? 1 : 0);
             if (live) {
@@ -7780,13 +8294,13 @@ int main(void) {
         }
         {
             static uint64_t car_full_ms = 0;
-            int on_car = current_view == VIEW_VEHICLE && !veh_flat_page() && car_gpu == 0 && car_bg_valid && !aa_fullscreen && !ringing && !toast_visible();
+            int on_car = current_view == VIEW_VEHICLE && !veh_flat_page() && car_gpu == 0 && car_bg_valid && !ringing && !toast_visible();
             int in_stage = touch_x >= CAR_SX && touch_x < CAR_SX + CAR_SW && touch_y >= CAR_SY && touch_y < CAR_SY + CAR_SH;
             int moving = car_dragging || car_vyaw != 0.0f || (touch_just_pressed && in_stage);
             int tap_elsewhere = (touch_just_pressed || touch_up_event) && !in_stage && !car_dragging;
             if (on_car && !splash_reveal && !tap_elsewhere && (moving || frame_ms - car_full_ms < 1000)) {
                 car_fast_frame();
-                usleep(moving ? 2000 : 16000);
+                usleep(moving ? 2000 : 33000); /* the idle turntable spin looks the same at 30 fps */
                 continue;
             }
             car_full_ms = frame_ms;
@@ -7796,46 +8310,76 @@ int main(void) {
          * the overlays (ripple, toast) animate. */
         {
             static uint64_t last_full_ms = 0;
-            static uint32_t last_lseq = 0;
+            static uint32_t last_lseq = 0, last_fseq = 0;
+            static long last_min = -1;
             uint32_t lseq = link_shm ? link_shm->seq : 0;
-            int idle_view = !aa_live && (map_search_open || (!map_full &&
-                            (current_view == VIEW_MEDIA || current_view == VIEW_PHONE || current_view == VIEW_NOTIFS)));
+            uint32_t fseq = link_shm ? link_shm->bike_seq + link_shm->nav_seq : 0; /* bike + nav feeds */
+            long now_min = (long)(time(NULL) / 60);
+            static uint64_t home_lq_ms = 0;
+            int cv_ = current_view;
+            int home_idle = cv_ == VIEW_HOME && !mirror_live() && !map_recentering && !wg_animating();
+            int view_idle = cv_ == VIEW_MEDIA || cv_ == VIEW_PHONE || cv_ == VIEW_NOTIFS || cv_ == VIEW_SYSTEM ||
+                            cv_ == VIEW_SPORT || home_idle ||
+                            (cv_ == VIEW_APPS && !menu_dragging && menu_scroll == (float)menu_page) ||
+                            (cv_ == VIEW_VEHICLE && (veh_flat_page() ? svc_vel == 0.0f : car_gpu != 0 && car_gpu != -2));
+            int idle_view = map_search_open || (!map_full && view_idle);
+            /* Each full frame costs tens of ms, so static screens refresh when the clock's minute
+             * turns, at most once a second for phone data, and every 5 s for battery and temperature.
+             * Media keeps its marquee/progress rate, a live call its seconds, Sport every bike packet. */
+            int playing = link_shm && link_shm->media_playing;
+            uint32_t period = cv_ == VIEW_MEDIA ? (media_anim ? 33u : 500u) : map_search_open ? 500u :
+                              (cv_ == VIEW_PHONE || (cv_ == VIEW_HOME && playing)) ? 1000u : 5000u;
+            int shows_phone = cv_ == VIEW_HOME || cv_ == VIEW_MEDIA || cv_ == VIEW_PHONE || cv_ == VIEW_NOTIFS || map_search_open;
+            int data_due = (lseq != last_lseq || fseq != last_fseq) && frame_ms - last_full_ms >= (shows_phone ? 1000u : 5000u);
             int need = force_full || !idle_view || touch_down || touch_just_pressed || touch_up_event || ringing ||
-                       lseq != last_lseq || frame_ms - last_full_ms >= (current_view == VIEW_MEDIA ? (media_anim ? 33u : 500u) : map_search_open ? 500u : 1000u) ||
-                       dock_indicator_moving();
+                       data_due || (cv_ == VIEW_SPORT && fseq != last_fseq) || now_min != last_min ||
+                       frame_ms - last_full_ms >= period || cv_ != drawn_view || dock_indicator_moving();
             if (!need) {
-                if (ov_animating()) ov_present(0, 0, 0, 0);
-                else usleep(8000);
+                /* Home's cards keep their liquid flowing by redrawing only the card column */
+                int home_lq = home_idle && !map_search_open && card_liquid_on && wg_fast_ok;
+                if (home_lq && frame_ms - home_lq_ms >= HOME_LIQUID_MS) {
+                    home_lq_ms = frame_ms;
+                    wg_fast_frame();
+                    continue;
+                }
+                if (ov_animating()) { ov_present(0, 0, 0, 0); continue; }
+                int w = 50, left = (int)(period - (frame_ms - last_full_ms));
+                if (left < w) w = left;
+                if (home_lq && (int)(HOME_LIQUID_MS - (frame_ms - home_lq_ms)) < w) w = (int)(HOME_LIQUID_MS - (frame_ms - home_lq_ms));
+                wait_input(w < 1 ? 1 : w);
                 continue;
             }
             last_full_ms = frame_ms;
             last_lseq = lseq;
+            last_fseq = fseq;
+            last_min = now_min;
             force_full = 0;
         }
         int render_view = current_view, render_full = map_full;
-        int view_change = drawn_view >= 0 && (render_view != drawn_view || render_full != drawn_full) && !ringing && !aa_live;
+        va_btn_valid = 0; /* this frame repaints the button if it shows it */
+        int view_change = drawn_view >= 0 && (render_view != drawn_view || render_full != drawn_full) && !ringing;
         if (splash_reveal) view_change = !ringing; /* backbuf still holds the splash's last (black) frame */
         if (view_change) {
             memcpy(snap_old, backbuf, sizeof(backbuf));
             ov[0].on = ov[0].dirty = 0;
         }
         wg_fast_ok = 0; /* set again below if this full frame is Home */
-        int app_bg = !aa_live && !map_full && (current_view == VIEW_MEDIA || current_view == VIEW_PHONE || current_view == VIEW_APPS || current_view == VIEW_VEHICLE);
-        int chg_view = !aa_live && current_view == VIEW_CHARGING;
+        int app_bg = !map_full && (current_view == VIEW_MEDIA || current_view == VIEW_PHONE || current_view == VIEW_APPS || current_view == VIEW_VEHICLE || current_view == VIEW_SYSTEM);
+        int chg_view = current_view == VIEW_CHARGING;
         if (chg_view) {
             render_charging();
         } else if (app_bg) {
-            build_view_bg(current_view == VIEW_PHONE || current_view == VIEW_VEHICLE ? 3 : current_view == VIEW_APPS ? 2 : current_view == VIEW_MEDIA);
+            build_view_bg(current_view == VIEW_PHONE || current_view == VIEW_VEHICLE || current_view == VIEW_SYSTEM ? 3 : current_view == VIEW_APPS ? 2 : current_view == VIEW_MEDIA);
             memcpy(backbuf, view_bg, sizeof(backbuf));
             if (current_view == VIEW_VEHICLE && !veh_flat_page()) veh_black_stage();
             else if (current_view != VIEW_PHONE && current_view != VIEW_APPS) apply_edge_vignette_px(0, PW, 0, PH);
         } else {
-            render_map(aa_live);
+            render_map();
         }
 
         if (chg_view) {
             /* drawn above */
-        } else if (map_search_open && !aa_live) {
+        } else if (map_search_open) {
             int ms_view = current_view, ms_full = map_full, ms_dock = 0;
             if (!map_full) apply_vignette();
             render_map_search();
@@ -7845,25 +8389,14 @@ int main(void) {
             draw_link_status();
             draw_dock();
             if (ms_dock || current_view != ms_view || map_full != ms_full) { map_search_open = 0; force_full = 1; }
-        } else if (map_full && !aa_live) {
+        } else if (map_full) {
             render_map_full(mirror_live());
-        } else if (aa_live && aa_fullscreen) {
-            /* Fullscreen Android Auto with floating return pill */
-            if (hit_box(884, 14, 126, 36)) {
-                aa_fullscreen = 0;
-            } else {
-                if (touch_just_pressed) aa_send_touch(0, touch_x, touch_y);
-                else if (touch_down && (touch_x != prev_touch_x || touch_y != prev_touch_y)) aa_send_touch(2, touch_x, touch_y);
-                else if (!touch_down && prev_touch_down) aa_send_touch(1, touch_x, touch_y);
-            }
-            draw_frosted_card(884, 14, 126, 36, 18, 0xFF0A1D42, 0xFF06122B, 220, COL_BMW_SKY, 0);
-            text_center(FONT_BUTTON, 947, text_top(FONT_BUTTON, 32), "iDrive");
         } else {
             if (!app_bg) apply_vignette();
             draw_status_bar(bat_pct, temp_d / 10.0f);
             draw_link_status();
 
-            if (current_view == VIEW_HOME) { render_home(aa_live); wg_fast_ok = !map_full; }
+            if (current_view == VIEW_HOME) { render_home(); wg_fast_ok = !map_full; }
             else if (current_view == VIEW_SPORT) render_sport(temp_d / 10.0f);
             else if (current_view == VIEW_MEDIA) render_media();
             else if (current_view == VIEW_APPS) render_apps();
@@ -7875,18 +8408,18 @@ int main(void) {
             draw_dock();
         }
         if (ringing) {
-            draw_incoming_call();
+            draw_call_screen();
             present_fb();
         } else if (view_change) {
             memcpy(snap_new, backbuf, sizeof(backbuf));
             trans_dir = (render_view == VIEW_HOME && !render_full) ? -1 : 1;
             trans_fade_only = render_full != drawn_full;
             trans_dock_live = !render_full && !drawn_full && render_view != VIEW_CHARGING && drawn_view != VIEW_CHARGING;
-            /* iDrive's warp for opening the full map or the charging screen; leaving the full map warps back */
-            trans_kind = 0;
-            trans_ms = TRANS_MS;
-            if ((render_full && !drawn_full) || render_view == VIEW_CHARGING) { trans_kind = 1; trans_ms = WARP_MS; trans_dir = 1; }
-            else if (drawn_full && !render_full) { trans_kind = 1; trans_ms = 600; trans_dir = -1; }
+            /* iDrive's warp for opening any screen; leaving the full map warps back */
+            trans_kind = 1;
+            trans_ms = WARP_MS;
+            trans_dir = 1;
+            if (drawn_full && !render_full) { trans_ms = 600; trans_dir = -1; }
             if (splash_reveal) { trans_kind = 0; trans_ms = SPLASH_REVEAL_MS; trans_fade_only = 1; trans_dock_live = 0; }
             trans_active = 1;
             trans_t0 = mono_ms();
@@ -7926,5 +8459,5 @@ int main(void) {
     if (fb_mem && fb_mem != MAP_FAILED) munmap(fb_mem, fb_size);
     if (fb_fd >= 0) close(fb_fd);
 #endif
-    return launch_openauto ? 42 : 0;
+    return 0;
 }

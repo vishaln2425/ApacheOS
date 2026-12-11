@@ -10,7 +10,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.media.projection.MediaProjectionManager
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
@@ -23,7 +22,6 @@ class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var statusView: TextView
     private lateinit var checklistView: TextView
-    private lateinit var mirrorButton: Button
 
     private val refresh = object : Runnable {
         override fun run() {
@@ -56,13 +54,9 @@ class MainActivity : Activity() {
                 Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
             )
         })
-        mirrorButton = button("Mirror map to tablet") {
-            if (MirrorService.isRunning) MirrorService.stop(this)
-            else startActivityForResult(
-                getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), REQ_MIRROR,
-            )
-        }
-        root.addView(mirrorButton)
+        root.addView(button("4. Allow opening the voice assistant (display over other apps)") {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        })
         root.addView(button("Resync with tablet") { LinkService.instance?.resync() })
         setContentView(root)
     }
@@ -77,14 +71,6 @@ class MainActivity : Activity() {
         main.removeCallbacks(refresh)
     }
 
-    @Deprecated("Activity result API is not used in this dependency-free app")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_MIRROR && resultCode == RESULT_OK && data != null) {
-            MirrorService.start(this, resultCode, data)
-        }
-    }
-
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         LinkService.instance?.resync()
@@ -93,17 +79,17 @@ class MainActivity : Activity() {
 
     private fun render() {
         val linked = LinkService.instance?.isLinked() == true
-        statusView.text = (if (linked) "● " else "○ ") + LinkService.status +
-            if (MirrorService.isRunning) "\n▶ " + MirrorService.status else ""
-        mirrorButton.text = if (MirrorService.isRunning) "Stop map mirroring" else "Mirror map to tablet"
+        statusView.text = (if (linked) "● " else "○ ") + LinkService.status
         val missing = PERMISSIONS.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         val listener = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
             ?.contains(ComponentName(this, LinkService::class.java).flattenToString()) == true
         val battery = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+        val assistant = Settings.canDrawOverlays(this)
         checklistView.text = listOf(
             mark(missing.isEmpty()) + " Permissions" + if (missing.isEmpty()) "" else " (${missing.size} missing)",
             mark(listener) + " Notification access",
             mark(battery) + " Background running allowed",
+            mark(assistant) + " Voice assistant launch allowed",
         ).joinToString("\n")
     }
 
@@ -117,7 +103,6 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val REQ_MIRROR = 7
         private val PERMISSIONS = arrayOf(
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.READ_CALL_LOG,

@@ -11,7 +11,7 @@
 #define MIRROR_BUF_SZ   (MIRROR_MAX_DIM * MIRROR_MAX_DIM * 3 / 2)
 
 /*
- * Phone screen mirror, written by aa_receiver --mirror, read by apacheos-ui.
+ * Phone screen mirror, written by apacheos-mirror (tools/mirror_receiver.c), read by apacheos-ui.
  * Double-buffered planar YUV 4:2:0: buf[cur] holds Y (w*h), then U and V ((w/2)*(h/2) each).
  */
 typedef struct {
