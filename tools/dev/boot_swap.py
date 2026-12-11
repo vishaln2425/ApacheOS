@@ -2,6 +2,7 @@
 """Replace or add files in an Android v0/v1 boot image's ramdisk, keeping kernel and header as-is.
 
   boot_swap.py IN.img OUT.img usr/bin/apacheos-ui=ui/apacheos-ui [more ramdisk/path=local/file ...]
+  boot_swap.py IN.img OUT.img -usr/bin/old_binary   (a leading "-" removes that ramdisk entry)
   boot_swap.py IN.img --list
 
 Ramdisk compression (xz or gzip) is kept. Entry order and metadata are preserved, so swapping a
@@ -139,6 +140,12 @@ def main():
             return e
 
         for s in swaps:
+            if s.startswith("-"):
+                name = s[1:].lstrip("/")
+                if name in by:
+                    entries.remove(by.pop(name))
+                    print(f"remove  {name}")
+                continue
             name, path = s.split("=", 1)
             name = name.lstrip("/")
             parts_ = name.split("/")
