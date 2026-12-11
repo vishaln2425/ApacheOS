@@ -80,7 +80,30 @@ int mac_init_window(int w, int h, int pw, int ph, const char *title) {
     return 0;
 }
 
-int mac_power_key = 0;
+int mac_power_dn = 0, mac_power_up = 0;
+
+/* APACHEOS_TAPS="frame:x,y;frame:x,y>x2,y2" scripts taps (and drags) for frame-dump tests: a tap holds
+ * for 2 frames, a drag moves over 10 frames, all in logical px. */
+static void mac_scripted_touch(int *tx, int *ty, int *tdown) {
+    static int frame = 0;
+    const char *env = getenv("APACHEOS_TAPS");
+    frame++;
+    if (!env) return;
+    for (const char *p = env; *p;) {
+        int f = 0, x = 0, y = 0, x2 = -1, y2 = -1, n = 0;
+        if (sscanf(p, "%d:%d,%d%n", &f, &x, &y, &n) < 3) break;
+        p += n;
+        if (*p == '>') { sscanf(p + 1, "%d,%d%n", &x2, &y2, &n); p += 1 + n; }
+        int len = x2 >= 0 ? 10 : 2;
+        if (frame >= f && frame < f + len) {
+            float t = x2 >= 0 ? (float)(frame - f) / (len - 1) : 0.0f;
+            *tx = x + (int)((x2 - x) * t);
+            *ty = y + (int)((y2 - y) * t);
+            *tdown = 1;
+        }
+        if (*p == ';') p++;
+    }
+}
 
 void mac_poll_inputs(int *tx, int *ty, int *tdown, int *running_flag) {
     @autoreleasepool {
@@ -92,7 +115,8 @@ void mac_poll_inputs(int *tx, int *ty, int *tdown, int *running_flag) {
             if (ev.type == NSEventTypeKeyDown && ev.keyCode == 53) { /* Esc */
                 *running_flag = 0;
             }
-            if (ev.type == NSEventTypeKeyDown && ev.keyCode == 37 && !ev.isARepeat) mac_power_key = 1; /* L = power key */
+            if (ev.type == NSEventTypeKeyDown && ev.keyCode == 37 && !ev.isARepeat) mac_power_dn = 1; /* L = power key */
+            if (ev.type == NSEventTypeKeyUp && ev.keyCode == 37) mac_power_up = 1;
             [NSApp sendEvent:ev];
         }
         [NSApp updateWindows];
@@ -100,6 +124,7 @@ void mac_poll_inputs(int *tx, int *ty, int *tdown, int *running_flag) {
         *tx = g_view.touchX;
         *ty = g_view.touchY;
         *tdown = g_view.touchDown;
+        mac_scripted_touch(tx, ty, tdown);
     }
 }
 

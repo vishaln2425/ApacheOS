@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.text.format.DateUtils
@@ -29,6 +30,10 @@ import android.telecom.TelecomManager
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.URL
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 
 /**
  * Runs for as long as notification access is enabled. It owns the tablet connection and mirrors
@@ -44,6 +49,8 @@ class LinkService : NotificationListenerService() {
     private var dialedNumber = ""
     private var lastMediaJson = ""
     private var lastArtKey = ""
+    private var artGen = 0
+    private val artWorker = Executors.newSingleThreadExecutor()
 
     private val component by lazy { ComponentName(this, LinkService::class.java) }
     private val sessions by lazy { getSystemService(MediaSessionManager::class.java) }
@@ -307,31 +314,73 @@ class LinkService : NotificationListenerService() {
         }
     }
 
-    /** Album art as raw RGB at ART_DIM square, sent once per track (the tablet has no image decoder). */
+    /**
+     * Album art as a square ART_DIM JPEG, sent once per change. Sources in order: the embedded
+     * bitmaps, then the URI keys (many apps only publish a URI), loaded off the main thread.
+     */
     private fun sendArt(md: MediaMetadata?) {
         val bmp = md?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: md?.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: md?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
-        val key = if (bmp == null) "none" else "${System.identityHashCode(bmp)}:${bmp.generationId}:${md?.getString(MediaMetadata.METADATA_KEY_TITLE)}"
+        val uri = if (bmp != null) null else ART_URI_KEYS.firstNotNullOfOrNull { k -> md?.getString(k)?.takeIf { it.isNotBlank() } }
+        val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE)
+        val key = when {
+            bmp != null -> "b:${System.identityHashCode(bmp)}:${bmp.generationId}:$title"
+            uri != null -> "u:$uri"
+            else -> "none"
+        }
         if (key == lastArtKey) return
         lastArtKey = key
-        if (bmp == null) {
+        val gen = ++artGen
+        if (bmp == null && uri == null) {
             link.send(JSONObject().put("t", "art").put("w", 0).put("h", 0))
             return
         }
-        val scaled = Bitmap.createScaledBitmap(bmp.copy(Bitmap.Config.ARGB_8888, false), ART_DIM, ART_DIM, true)
-        val px = IntArray(ART_DIM * ART_DIM)
-        scaled.getPixels(px, 0, ART_DIM, 0, 0, ART_DIM, ART_DIM)
-        val rgb = ByteArray(px.size * 3)
-        for (i in px.indices) {
-            rgb[i * 3] = (px[i] shr 16).toByte()
-            rgb[i * 3 + 1] = (px[i] shr 8).toByte()
-            rgb[i * 3 + 2] = px[i].toByte()
+        artWorker.execute {
+            val jpeg = runCatching { (bmp ?: loadArtUri(Uri.parse(uri)))?.let { encodeArt(it) } }.getOrNull()
+            main.post {
+                if (gen != artGen) return@post
+                if (jpeg == null) {
+                    link.send(JSONObject().put("t", "art").put("w", 0).put("h", 0))
+                    return@post
+                }
+                link.send(
+                    JSONObject().put("t", "art").put("fmt", "jpeg").put("w", ART_DIM).put("h", ART_DIM)
+                        .put("len", jpeg.size).put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))
+                )
+            }
         }
-        link.send(
-            JSONObject().put("t", "art").put("w", ART_DIM).put("h", ART_DIM)
-                .put("rgb", Base64.encodeToString(rgb, Base64.NO_WRAP))
-        )
+    }
+
+    private fun loadArtUri(uri: Uri): Bitmap? {
+        val src = when (uri.scheme) {
+            "http", "https" -> {
+                val conn = URL(uri.toString()).openConnection().apply { connectTimeout = 4000; readTimeout = 4000 }
+                ImageDecoder.createSource(ByteBuffer.wrap(conn.getInputStream().use { it.readBytes() }))
+            }
+            else -> {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+                ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+            }
+        }
+        return ImageDecoder.decodeBitmap(src) { dec, info, _ ->
+            dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val m = minOf(info.size.width, info.size.height)
+            var sample = 1
+            while (m / (sample * 2) >= ART_DIM) sample *= 2
+            dec.setTargetSampleSize(sample)
+        }
+    }
+
+    /** Centre-crop to a square, scale to ART_DIM, JPEG-encode. */
+    private fun encodeArt(src: Bitmap): ByteArray {
+        val soft = if (src.config == Bitmap.Config.HARDWARE) src.copy(Bitmap.Config.ARGB_8888, false) else src
+        val s = minOf(soft.width, soft.height)
+        val square = Bitmap.createBitmap(soft, (soft.width - s) / 2, (soft.height - s) / 2, s, s)
+        val scaled = Bitmap.createScaledBitmap(square, ART_DIM, ART_DIM, true)
+        val out = ByteArrayOutputStream(48 * 1024)
+        scaled.compress(Bitmap.CompressFormat.JPEG, ART_JPEG_QUALITY, out)
+        return out.toByteArray()
     }
 
     /** Recent calls, newest first, with the time already formatted for the tablet's list. */
@@ -379,7 +428,7 @@ class LinkService : NotificationListenerService() {
         val y = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
         val d = Calendar.getInstance().apply { timeInMillis = ms }
         if (y.get(Calendar.YEAR) == d.get(Calendar.YEAR) && y.get(Calendar.DAY_OF_YEAR) == d.get(Calendar.DAY_OF_YEAR)) return "Yesterday, $time"
-        return SimpleDateFormat("d MMM, H:mm", Locale.getDefault()).format(ms)
+        return SimpleDateFormat("d MMM", Locale.getDefault()).format(ms)
     }
 
     private fun signalLevel(): Int = runCatching {
@@ -398,7 +447,13 @@ class LinkService : NotificationListenerService() {
     companion object {
         private const val MAX_CONTACTS = 1000
         private const val MAX_CALLS = 40
-        private const val ART_DIM = 192
+        private const val ART_DIM = 400
+        private const val ART_JPEG_QUALITY = 85
+        private val ART_URI_KEYS = arrayOf(
+            MediaMetadata.METADATA_KEY_ALBUM_ART_URI,
+            MediaMetadata.METADATA_KEY_ART_URI,
+            MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI,
+        )
 
         @Volatile var instance: LinkService? = null
         @Volatile var status: String = "Notification access not enabled"

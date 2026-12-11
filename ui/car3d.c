@@ -868,7 +868,7 @@ static const uint32_t *gpu3d_render(float yaw_deg, float pitch_deg, int async)
     float cy = cosf(yaw), sy = sinf(yaw);
     float model[16] = {cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1};
 
-    const float dist = is_bike ? 4.1f : 8.3f, tgt_y = is_bike ? 0.56f : 0.60f;
+    const float dist = is_bike ? 3.8f : 8.3f, tgt_y = is_bike ? 0.56f : 0.60f;
     float eye[3] = {0, tgt_y + dist * sinf(pitch), dist * cosf(pitch)};
     float f[3] = {0 - eye[0], tgt_y - eye[1], 0 - eye[2]};
     norm3(f);

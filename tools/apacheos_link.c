@@ -24,7 +24,11 @@
 
 #include "link_shm.h"
 
-#define RX_MAX (256 * 1024) /* album art arrives as one ~150 KB base64 line */
+#define RX_MAX (1024 * 1024) /* album art arrives as one base64 line: ~60 KB as JPEG, 640 KB as raw RGB */
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 /* macOS test builds; SIGPIPE is ignored anyway */
+#endif
 
 static link_shm_t *g = NULL;
 static int g_client = -1;
@@ -172,17 +176,7 @@ static void recount_notifs(void) {
     g->notif_count = c;
 }
 
-/* {"t":"art","w":192,"h":192,"rgb":"<base64 RGB888>"}; w 0 clears the art. */
-static void handle_art(const char *js) {
-    int w = (int)json_num(js, "w", 0), h = (int)json_num(js, "h", 0);
-    if (w <= 0 || h <= 0 || w > LINK_ART_DIM || h > LINK_ART_DIM) {
-        g->art_w = g->art_h = 0;
-        __sync_fetch_and_add(&g->art_seq, 1);
-        return;
-    }
-    const char *p = find_key(js, "rgb");
-    if (!p || *p != '"') return;
-    p++;
+static size_t b64_decode(const char *p, uint8_t *out, size_t cap) {
     static const signed char dec[256] = {
         ['A'] = 0, ['B'] = 1, ['C'] = 2, ['D'] = 3, ['E'] = 4, ['F'] = 5, ['G'] = 6, ['H'] = 7, ['I'] = 8, ['J'] = 9,
         ['K'] = 10, ['L'] = 11, ['M'] = 12, ['N'] = 13, ['O'] = 14, ['P'] = 15, ['Q'] = 16, ['R'] = 17, ['S'] = 18,
@@ -192,24 +186,49 @@ static void handle_art(const char *js) {
         ['u'] = 46, ['v'] = 47, ['w'] = 48, ['x'] = 49, ['y'] = 50, ['z'] = 51, ['0'] = 52, ['1'] = 53, ['2'] = 54,
         ['3'] = 55, ['4'] = 56, ['5'] = 57, ['6'] = 58, ['7'] = 59, ['8'] = 60, ['9'] = 61, ['+'] = 62, ['/'] = 63,
     };
-    static uint8_t rgb[LINK_ART_DIM * LINK_ART_DIM * 3];
-    size_t need = (size_t)w * (size_t)h * 3, n = 0;
+    size_t n = 0;
     uint32_t acc = 0;
     int bits = 0;
-    for (; *p && *p != '"' && n < need; p++) {
+    for (; *p && *p != '"' && n < cap; p++) {
         unsigned char ch = (unsigned char)*p;
         if (ch == '=' || ch == '\\') continue;
         if (ch != 'A' && dec[ch] == 0) continue;
         acc = (acc << 6) | (uint32_t)dec[ch];
         bits += 6;
-        if (bits >= 8) { bits -= 8; rgb[n++] = (uint8_t)(acc >> bits); }
+        if (bits >= 8) { bits -= 8; out[n++] = (uint8_t)(acc >> bits); }
     }
-    if (n < need) return;
-    for (int i = 0; i < w * h; i++) g->art[i] = ((uint32_t)rgb[i * 3] << 16) | ((uint32_t)rgb[i * 3 + 1] << 8) | rgb[i * 3 + 2];
+    return n;
+}
+
+static void clear_art(void) {
+    g->art_fmt = LINK_ART_NONE;
+    g->art_w = g->art_h = g->art_len = 0;
+    __sync_fetch_and_add(&g->art_seq, 1);
+}
+
+/* {"t":"art","fmt":"jpeg","w":400,"h":400,"len":N,"data":"<base64 JPEG>"}, or the older
+ * {"t":"art","w":192,"h":192,"rgb":"<base64 RGB888>"}; w 0 clears the art. The UI decodes. */
+static void handle_art(const char *js) {
+    int w = (int)json_num(js, "w", 0), h = (int)json_num(js, "h", 0);
+    char fmt[8] = "";
+    json_str(js, "fmt", fmt, sizeof(fmt));
+    int jpeg = !strcmp(fmt, "jpeg");
+    const char *p = find_key(js, jpeg ? "data" : "rgb");
+    if (w <= 0 || h <= 0 || !p || *p != '"' || (!jpeg && (size_t)w * (size_t)h * 3 > LINK_ART_BYTES)) {
+        clear_art();
+        return;
+    }
+    static uint8_t buf[LINK_ART_BYTES];
+    size_t need = jpeg ? (size_t)json_num(js, "len", 0) : (size_t)w * (size_t)h * 3;
+    if (need == 0 || need > LINK_ART_BYTES) { clear_art(); return; }
+    if (b64_decode(p + 1, buf, need) < need) return;
+    memcpy(g->art_data, buf, need);
+    g->art_fmt = jpeg ? LINK_ART_JPEG : LINK_ART_RGB;
     g->art_w = (uint32_t)w;
     g->art_h = (uint32_t)h;
+    g->art_len = (uint32_t)need;
     __sync_fetch_and_add(&g->art_seq, 1);
-    printf("link: album art %dx%d\n", w, h);
+    printf("link: album art %dx%d %s, %zu bytes\n", w, h, jpeg ? "jpeg" : "rgb", need);
 }
 
 static void handle_msg(const char *js) {
@@ -275,6 +294,29 @@ static void handle_msg(const char *js) {
         }
     } else if (!strcmp(t, "contacts_end")) {
         printf("link: %u contacts synced\n", g->contact_count);
+    } else if (!strcmp(t, "bike")) {
+        g->bike_on = (uint8_t)json_num(js, "on", 0);
+        if (g->bike_on) {
+            g->bike_speed_kmh = (int32_t)json_num(js, "spd", 0);
+            g->bike_rpm = (int32_t)json_num(js, "rpm", 0);
+            g->bike_gear = (int8_t)json_num(js, "gear", -1);
+            g->bike_mode = (int8_t)json_num(js, "mode", -1);
+            g->bike_drive_gear = (int8_t)json_num(js, "dg", 0);
+            g->bike_temp_c = (int32_t)json_num(js, "temp", 0);
+            g->bike_fuel_bars = (int32_t)json_num(js, "fuel", -1);
+            g->bike_avg_kmpl = (int32_t)json_num(js, "avg", 0);
+            g->bike_trip_min = (int32_t)json_num(js, "tmin", -1);
+            g->bike_range_km = (int32_t)json_num(js, "range", -1);
+            g->bike_top_kmh = (int32_t)json_num(js, "top", 0);
+            g->bike_odo_km = (float)json_dbl(js, "odo", -1);
+            g->bike_batt_v = (float)json_dbl(js, "batt", 0);
+            g->bike_trip_km = (float)json_dbl(js, "trip", -1);
+            g->bike_kw = (float)json_dbl(js, "kw", 0);
+            g->bike_nm = (float)json_dbl(js, "nm", 0);
+            g->bike_peak_kw = (float)json_dbl(js, "pkw", 0);
+            g->bike_peak_nm = (float)json_dbl(js, "pnm", 0);
+        }
+        __sync_fetch_and_add(&g->bike_seq, 1);
     } else if (!strcmp(t, "nav")) {
         g->nav_active = (uint8_t)json_num(js, "active", 0);
         g->nav_maneuver = (uint8_t)json_num(js, "m", NAV_UNKNOWN);
@@ -449,7 +491,7 @@ int main(int argc, char **argv) {
                 g->notif_count = 0;
                 g->contact_count = 0;
                 g->call_count = 0;
-                g->art_w = g->art_h = 0;
+                clear_art();
                 g->connected = 1;
                 bump();
                 printf("link: phone connected from %s\n", inet_ntoa(peer.sin_addr));

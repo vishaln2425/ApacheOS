@@ -5,14 +5,17 @@
 
 #define LINK_SHM_PATH   "/tmp/link_state"
 #define LINK_CTRL_SOCK  "/tmp/link_ctrl.sock"
-#define LINK_SHM_MAGIC  0x4C4E4B31u /* "LNK1" */
+#define LINK_SHM_MAGIC  0x4C4E4B33u /* "LNK3": adds the bike feed */
 #define LINK_PORT       5300
-#define LINK_NAV_PORT   5302 /* UDP: {"t":"nav",...} turn-by-turn from the phone */
+#define LINK_NAV_PORT   5302 /* UDP: {"t":"nav",...} turn-by-turn and {"t":"bike",...} from RTR Dash */
 
 #define LINK_MAX_NOTIFS   16
 #define LINK_MAX_CONTACTS 1000
 #define LINK_MAX_CALLS    40
-#define LINK_ART_DIM      192
+#define LINK_ART_DIM      400 /* the phone sends a 400 px square */
+#define LINK_ART_BYTES    (LINK_ART_DIM * LINK_ART_DIM * 3) /* room for raw RGB at full size */
+
+enum { LINK_ART_NONE = 0, LINK_ART_RGB = 1, LINK_ART_JPEG = 2 };
 
 /* Same order as RTR Dash's Maneuver enum. */
 enum {
@@ -97,10 +100,26 @@ typedef struct {
     uint32_t call_count;
     link_calllog_t calls[LINK_MAX_CALLS];
 
-    /* Album art, RGB packed 0x00RRGGBB, art_w x art_h (0 when none); art_seq bumps on change */
+    /* Live bike readings relayed by RTR Dash, about five a second while it is linked to the bike.
+     * bike_seq bumps on every packet so a reader can tell a live feed from a stale one; power and
+     * torque are RTR Dash's estimate at the crank. */
+    volatile uint32_t bike_seq;
+    uint8_t bike_on;      /* RTR Dash has a live link to the bike */
+    int8_t bike_gear;     /* the cluster's gear, 0 neutral, -1 not reported yet */
+    int8_t bike_mode;     /* RTR Dash ride mode raw value, -1 unknown */
+    int8_t bike_drive_gear; /* gear driving the wheel, 0 when neutral or the clutch is in */
+    int32_t bike_speed_kmh, bike_rpm, bike_temp_c, bike_fuel_bars, bike_avg_kmpl, bike_trip_min;
+    int32_t bike_range_km, bike_top_kmh;
+    float bike_odo_km, bike_batt_v, bike_trip_km;
+    float bike_kw, bike_nm, bike_peak_kw, bike_peak_nm;
+
+    /* Album art as the phone sent it: a JPEG (art_len bytes) or raw RGB888 (art_w x art_h). art_fmt is
+     * LINK_ART_NONE when there is none; art_seq bumps after every change, once the bytes are in place. */
     volatile uint32_t art_seq;
+    uint32_t art_fmt;
     uint32_t art_w, art_h;
-    uint32_t art[LINK_ART_DIM * LINK_ART_DIM];
+    uint32_t art_len;
+    uint8_t art_data[LINK_ART_BYTES];
 } link_shm_t;
 
 #endif
